@@ -406,7 +406,7 @@ function showPaths(data, selectedVersion) {
     const input = element('input');
     input.name = key;
     input.maxLength = 520;
-    input.placeholder = phrase(config?.paths[key], 520);
+    input.placeholder = phrase(config?.paths[key], 520) || 'G:\\Worldanalysis\\…';
     field.append(input);
     return field;
   }));

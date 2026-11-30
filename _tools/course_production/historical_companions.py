@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote, unquote
 
 from course_companions import PREVIEW_MANIFEST, companion_hashes, image_outputs
-from independent_facts import configured_reviewer
+import historical_media
 from project import ENTRY, copy_file, local_child, put, read, sha
 from scope_review import publication_scope
 from source_coverage import validate_source_coverage
@@ -88,6 +88,9 @@ def check_delta(parent, child, sources):
 
 def check_reviewed_delta(parent, child, revision):
     """Squash exact reviewed companion and figure edits back to the accepted teaching prose."""
+    if revision.get("historical_media"):
+        historical_media.check_delta(parent, child, revision["historical_media"])
+        return
     if not revision.get("document_edition"):
         check_delta(parent, child, revision["materials"])
         return
@@ -137,6 +140,8 @@ def check_reviewed_delta(parent, child, revision):
 
 
 def figure_hashes(project, revision, root):
+    if revision.get("historical_media"):
+        return historical_media.figure_hashes(project, revision["historical_media"], root)
     figure = revision.get("extra_figure")
     if not figure:
         return {}
@@ -193,10 +198,11 @@ def verify_revision(project, record, digest):
         raise ValueError("历史配套版原范围、配图、来源或分析日期已变化")
     check_reviewed_delta(parent["body"], record["body"], revision)
     approved, reader = archived_review(project, digest, revision)
-    # Older revisions froze the approved receipt hash without a separate reviewer field.
-    expected_reviewer = revision.get("reviewer_thread_id", approved["reviewer"]["thread_id"])
-    check_independent(approved, reader, revision, digest, assets, image_outputs(record),
-                      project.folder.name, expected_reviewer)
+    media = revision.get("historical_media")
+    playback = historical_media.verify_videos(project, media, project.folder) if media else {}
+    if media and assets != historical_media.asset_hashes(media):
+        raise ValueError("历史媒体发布资产与已签收的原片和兼容播放文件不一致")
+    check_independent(approved, reader, revision, digest, assets, image_outputs(record), project.folder.name, playback)
     validate_source_coverage(parent["body"], parent["review"]["source_scope"], parent["review"], allow_legacy=True)
     check_render(record["obsidian"], digest, companions=assets)
 
@@ -212,16 +218,19 @@ def archived_review(project, digest, revision):
     return values
 
 
-def check_independent(approval, render, revision, digest, assets, figures, folder, expected_reviewer):
+def check_independent(approval, render, revision, digest, assets, figures, folder, playback=None):
     from datetime import datetime
+    from independent_facts import configured_reviewer
 
     reviewer = approval["reviewer"]
-    if (not isinstance(expected_reviewer, str) or not expected_reviewer.strip()
-            or approval.get("decision") != "通过" or reviewer.get("role") != "测试agent"
+    expected_reviewer = configured_reviewer()
+    if (not expected_reviewer or approval.get("decision") != "通过" or reviewer.get("role") != "测试agent"
             or reviewer.get("thread_id") != expected_reviewer
             or datetime.fromisoformat(reviewer["reviewed_at"]).utcoffset() is None):
         raise ValueError("缺实际具名独立签收")
     signed = next(row for row in review_items(approval) if row["sequence"] == revision["sequence"])
+    if signed.get("historical_media") != revision.get("historical_media"):
+        raise ValueError("裁图、内嵌原片和兼容播放须绑定当版具名签收")
     if revision.get("extra_figure") and (signed.get("extra_figure") != revision["extra_figure"]
                                            or signed.get("signed_exercise") != revision.get("signed_exercise")):
         raise ValueError("补图及练习文字须绑定当版具名签收")
@@ -230,6 +239,7 @@ def check_independent(approval, render, revision, digest, assets, figures, folde
     if (signed.get("decision") != "通过" or signed["parent_note_sha256"] != revision["parent_body_sha256"]
             or signed["candidate_note_sha256"] != digest or signed["reader"]["sha256"] != revision["reader_sha256"]
             or main.get("document_sha256") != digest or main.get("reopened") is not True
+            or (revision.get("historical_media") and main.get("mode") != "preview")
             or main.get("reachedBottom") is not True or main.get("horizontalOverflow") is not False
             or main.get("visibleCitations") != [] or main.get("missingRawLinks") != []
             or {img["name"] for img in main["images"] if img.get("fit") is True} != {Path(name).name for name in figures}):
@@ -250,6 +260,8 @@ def check_independent(approval, render, revision, digest, assets, figures, folde
                 locations = [row for row in locations if row.get("mode") == "pdf" and row.get("mounted") is True]
             if not locations:
                 raise ValueError(f"原格式或 PDF 阅读版未按同一实体读取 {relative}")
+            if relative in (playback or {}):
+                historical_media.check_playback(locations, target, fingerprint, playback[relative], note)
 
 
 def review_items(approval):
@@ -290,6 +302,11 @@ def prepare(project, workspace, sequence, signed_path):
     candidate_course = note.parent.parent
     sources = registry["materials"]
     expected = {}
+    media = candidate.get("historical_media")
+    if media:
+        if not document_edition or sources or candidate.get("extra_figure") or candidate.get("signed_exercise"):
+            raise ValueError("局部媒体候选须单独核对，保留旧正文及现有材料范围")
+        expected = historical_media.asset_hashes(media)
     for row in sources:
         expected[row["original"]] = row["source_sha256"]
         expected[row["preview"]] = row["preview_sha256"]
@@ -313,22 +330,27 @@ def prepare(project, workspace, sequence, signed_path):
         raise ValueError("正式库已有用户编辑或缺入口")
     delivery_status(project, current, required=True)
     parent_record = local_child(project.ledger, f"publications/{current_digest}.json")
-    expected_reviewer = configured_reviewer(workspace=workspace)
     revision = {"sequence": sequence, "parent_body_sha256": current_digest, "parent_record_sha256": sha(parent_record),
-                "signed_sha256": sha(signed_path), "reader_sha256": sha(reader_path), "materials": sources,
-                "reviewer_thread_id": expected_reviewer}
+                "signed_sha256": sha(signed_path), "reader_sha256": sha(reader_path), "materials": sources}
     if document_edition:
         revision["document_edition"] = True
+        if media:
+            revision["historical_media"] = media
         if candidate.get("extra_figure"):
             revision["extra_figure"] = candidate["extra_figure"]
             revision["signed_exercise"] = candidate.get("signed_exercise")
     added = figure_hashes(project, revision, candidate_course)
     if set(added) & set(current["outputs"]):
         raise ValueError("补图不得覆盖旧已签图片")
+    if media and any(sha(local_child(candidate_course, name)) != current["outputs"][name]
+                     for name in image_outputs(current)):
+        raise ValueError("独立阅读候选的既有配图与签收父版不一致")
     check_reviewed_delta(current["body"], body, revision)
+    playback = historical_media.verify_videos(project, media, candidate_course) if media else {}
     check_independent(approval, reader, revision, digest, assets, set(image_outputs(current)) | set(added),
-                      project.folder.name, expected_reviewer)
-    for row in sources:
+                      project.folder.name, playback)
+    source_files = [*media["figures"], *media["videos"]] if media else sources
+    for row in source_files:
         raw = local_child(project.folder, ORIGINAL + row["source"])
         reader_raw = local_child(Path(state["entry"]).parent.parent, ORIGINAL + row["source"])
         if sha(raw) != row["source_sha256"] or sha(reader_raw) != row["source_sha256"]:

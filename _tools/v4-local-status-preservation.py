@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from runpy import run_path
 import sys
 
 
@@ -19,6 +20,8 @@ REGISTRY = RESULTS / ".course-dispatch/分类索引.json"
 PRODUCTION = RESULTS / "生产控制/上线状态.json"
 DATE_INDEX = Path(".obsidian/worldanalysis-project-dates.json")
 FORMAL_CODE = ROOT / ".runtime/course-production-worktree/_tools/course_production"
+CATALOG_CODE = ROOT / "_ingest/wangzjk-to-pan/v4-review"
+UNIFIED_LAYOUT = "unified_version_container"
 LEGACY_STATE = ROOT / "_ingest/wangzjk-to-pan/state"
 SGT = timezone(timedelta(hours=8))
 SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -98,17 +101,65 @@ def named_child(root, name):
     return safe_path(root / name, root)
 
 
+def reading_folder(root, name, *, version=None):
+    if not isinstance(name, str):
+        return None
+    parts = name.split("/")
+    if (not 1 <= len(parts) <= 3 or len(parts) == 3 and parts[1] != version
+            or any(not part or part.startswith(".") or part.endswith((".", " "))
+                   or any(c in part for c in '\\:*?"<>|') or any(ord(c) < 32 for c in part) for part in parts)):
+        return None
+    return safe_path(root.joinpath(*parts), root)
+
+
+def unified_source(source, row):
+    name = row.get("name")
+    parts = name.split("/") if isinstance(name, str) else ()
+    if len(parts) != 2 or not re.fullmatch(r"rv_[a-f0-9]{64}", parts[0]) or parts[1] != row.get("project_name"):
+        return None, None
+    folder = reading_folder(source, name)
+    return (folder, parts[0]) if folder else (None, None)
+
+
+@lru_cache(maxsize=1)
+def business_categories():
+    path = safe_path(CATALOG_CODE / "catalog_topics.py", ROOT)
+    if not path or not path.is_file():
+        return frozenset()
+    saved_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(path.parent))
+    try:
+        return frozenset(run_path(str(path))["BUSINESS_CATEGORIES"].values())
+    except (ImportError, OSError, SyntaxError, KeyError):
+        return frozenset()
+    finally:
+        sys.path.pop(0)
+        sys.dont_write_bytecode = saved_bytecode
+
+
+def unified_archive(vault, row, version):
+    folder = reading_folder(vault, row.get("course_folder"), version=version)
+    if folder and version:
+        parts = folder.relative_to(vault).parts
+        if len(parts) in (2, 3) and parts[0] in business_categories() and parts[-1] == row.get("project_name"):
+            return folder, parts[0]
+    return None, None
+
+
 def file_evidence(value, root=ROOT):
     path = safe_path(value, root)
     return path.as_posix() if path and path.is_file() else None
 
 
-def matching_note(path, vault):
+def matching_note(path, vault, *, version=None):
     note = safe_path(path, vault)
     if note is None:
         return None
     parts = note.relative_to(vault).parts
-    if len(parts) == 3 and parts[1] == "课件" and parts[2] == f"{parts[0]}.md":
+    if ((len(parts) in (3, 4) or len(parts) == 5 and parts[1] == version)
+            and not any(part.startswith(".") for part in parts[:-1])
+            and parts[-2] == "课件" and parts[-1] == f"{parts[-3]}.md"):
         return note
     return None
 
@@ -121,12 +172,11 @@ def checked_hash(path, limit=NOTE_LIMIT):
         return None
 
 
-def note_state(row, vault, unique_folder):
+def note_state(row, vault, folder, *, version=None):
     publication = obj(row.get("publication"))
-    registered_entry = matching_note(publication.get("entry"), vault)
+    registered_entry = matching_note(publication.get("entry"), vault, version=version)
     reuse = row["status"] == "同源复用"
-    folder = named_child(vault, row.get("course_folder")) if unique_folder else None
-    own_note = matching_note(folder / "课件" / f"{folder.name}.md", vault) if folder else None
+    own_note = matching_note(folder / "课件" / f"{folder.name}.md", vault, version=version) if folder else None
     entry = registered_entry if reuse else own_note
     if not entry or not entry.is_file():
         return {"state": "missing" if publication else "unregistered", "entry": None,
@@ -164,7 +214,7 @@ def formal_edition_reader():
         sys.dont_write_bytecode = saved_bytecode
 
 
-def preservation_state(row, textbook, vault, package):
+def preservation_state(row, textbook, vault, package, *, version=None):
     """Read a signed derivative only for the current, owned, registered note."""
     textbook["preservation"] = {"state": "unknown", "evidence": None}
     cleanup = {"state": "unknown", "physical_state": "unknown", "post_cleanup_reader_state": "unknown",
@@ -174,7 +224,7 @@ def preservation_state(row, textbook, vault, package):
         return cleanup
     parent = textbook["registered_sha256"]
     child = textbook["current_sha256"]
-    entry = matching_note(textbook["entry"], vault)
+    entry = matching_note(textbook["entry"], vault, version=version)
     directory = safe_path(package / ".course/ledger/preservation" / child, package)
     install = file_evidence(directory / "install.json", directory) if directory else None
     if not entry or not install or not (same_edition := formal_edition_reader()):
@@ -279,7 +329,7 @@ def match_progress(status, project):
     progress = obj(status.get("next_production"))
     version = project["source_version"]
     if (status.get("category"), status.get("current_sequence"), progress.get("sequence")) != (
-        project["category"], project["sequence"], project["sequence"]
+        project.get("registry_category", project["category"]), project["sequence"], project["sequence"]
     ) or project["batch_status"] != "处理中":
         return None
     for key in ("source_sha256", "content_sha256"):
@@ -329,19 +379,31 @@ def category_projects(category, binding):
         except (OSError, ValueError):
             date_state = "unavailable"
     folders = Counter(row.get("course_folder") for row in rows)
+    unified = binding.get("layout") == UNIFIED_LAYOUT and queue.get("dispatch_layout") == UNIFIED_LAYOUT
     projects = []
     for row in rows:
         status = row["status"]
-        textbook = note_state(row, vault, folders[row.get("course_folder")] == 1)
+        if unified:
+            original, version = unified_source(source, row)
+            registered_folder, business_category = unified_archive(vault, row, version)
+            title = label(row.get("project_name"))
+        else:
+            original, version = named_child(source, row.get("name")), None
+            registered_folder = reading_folder(vault, row.get("course_folder"))
+            business_category = category
+            title = label(registered_folder.name if registered_folder else None) or label(row.get("name"))
+        own_folder = registered_folder if folders[row.get("course_folder")] == 1 else None
+        textbook = note_state(row, vault, own_folder, version=version)
         package = safe_path(row.get("package"), RESULTS)
-        cleanup = preservation_state(row, textbook, vault, package)
-        original = named_child(source, row.get("name"))
+        cleanup = preservation_state(row, textbook, vault, package, version=version)
+        if unified and (status not in ACCEPTED or textbook["state"] not in OWN_EDITIONS):
+            business_category = None
         present = original.is_dir() if original else None
         files = row.get("metadata")
         gaps = row.get("scope_gaps")
         projects.append({
-            "local_project_id": row["id"], "category": category, "sequence": row["sequence"],
-            "title": label(row.get("course_folder")) or label(row.get("name")),
+            "local_project_id": row["id"], "category": business_category, "sequence": row["sequence"],
+            **({"registry_category": category} if unified else {}), "title": title,
             "batch_status": label(status, 60),
             "source_version": {key: digest(row.get(key)) for key in ("source_sha256", "content_sha256")},
             "download": {"directory": original.as_posix() if present else None, "directory_present": present,

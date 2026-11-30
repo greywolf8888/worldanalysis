@@ -79,8 +79,11 @@ def source_path(queue, row):
 
 
 def observe_folder(source, path, sequence):
-    row = {"sequence": sequence, "id": digest([str(source), path.name]),
-           "name": path.name, "metadata": [], "status": PENDING}
+    relative = path.relative_to(source).as_posix()
+    row = {"sequence": sequence, "id": digest([str(source), relative]),
+           "name": relative, "metadata": [], "status": PENDING}
+    if relative != path.name:
+        row["project_name"] = path.name
     try:
         row["metadata"] = metadata(path)
         if not row["metadata"]:
@@ -178,10 +181,9 @@ def find_duplicates(queue, row, identity):
 
 
 def check_course_folder(name):
-    if (not isinstance(name, str) or not name.strip() or name in (".", "..")
-            or name.startswith(".") or any(ch in name for ch in '<>:"/\\|?*')
-            or name.endswith((" ", "."))):
-        raise ValueError(f"日常库项目名须为普通的一级目录名 {name}")
+    from vault_delivery import course_folder_parts
+
+    course_folder_parts(name)
     return name
 
 
@@ -519,17 +521,33 @@ def finish(queue, row, package):
         raise ValueError("请先领取该项目并完成课程制作")
     package = safe_path(package)
     folder = row["course_folder"]
-    check_target(queue, row, package, folder)
+    project = None
+    from batch_dispatch import UNIFIED_LAYOUT
+    if queue.get("dispatch_layout") == UNIFIED_LAYOUT and not row.get("publication"):
+        from vault_delivery import delivery, validate_unified_archive_folder
+
+        project = CourseProject.open(package)
+        installed = delivery(project)
+        if not installed or Path(installed["vault"]) != Path(queue["vault"]):
+            raise ValueError("请先在已绑定的正式阅读库归档并完成同版阅读")
+        folder = installed["folder"]
+        validate_unified_archive_folder(Path(queue["dispatch_registry"]).parents[2], row, folder)
+        check_target(queue, {**row, "course_folder": None}, package, folder)
+    else:
+        check_target(queue, row, package, folder)
     source, originals, identity = identify(queue, row)
     duplicates = find_duplicates(queue, row, identity)
     if duplicates and (not row.get("duplicate_decision") or not set(duplicates).issubset(row.get("duplicates", []))):
         raise ValueError(f"原件集合与第 {duplicates} 项完全一致。请补记单独保留项目的依据")
-    project = CourseProject.open(package)
+    project = project or CourseProject.open(package)
     with project.locked():
         snapshot = verify_identity(project, source, originals, row)
         legacy = (row.get("publication") or {}).get("sha256")
         publication = current_delivery(queue, project, folder, legacy)
         require_gap_disposition(row, publication)
+        if registry := queue.get("dispatch_registry"):
+            handoff.require_full_publication_scope(Path(registry).parents[2], source, snapshot,
+                                                   publication.get("scope_status"))
         check_current_metadata(queue, row)
         if row.get("supplemented_origin"):
             identity["supplemented_sha256"] = source_fingerprint(snapshot)
@@ -538,7 +556,7 @@ def finish(queue, row, package):
         scope_fields = ({"scope_status": scope, "scope_gaps": publication["scope_gaps"],
                          "scope_resolutions": publication.get("scope_resolutions", [])}
                         if scope is not None else {})
-        change(row, state, **identity, package_ready=True, publication=publication, duplicates=duplicates,
+        change(row, state, **identity, package_ready=True, publication=publication, duplicates=duplicates, course_folder=folder,
                reason=None, **scope_fields, **close_re_review(row, state))
         synchronize_aliases(queue, row)
 
@@ -837,6 +855,7 @@ def refresh(queue):
 
 def describe_row(queue, row):
     return {**{key: value for key, value in row.items() if key not in ("metadata", "history")},
+            "name": row.get("project_name", row["name"]),
             "original_folder": str(Path(queue["source"]) / row["name"])}
 
 
@@ -856,7 +875,8 @@ def status(queue, *, scan=False, manifest=None):
         registered = {row["name"] for row in rows}
         if queue.get("dispatch_registry"):
             from batch_dispatch import candidates
-            present = {path.name for path in candidates(source, queue.get("dispatch_layout"), registered)}
+            present = {path.relative_to(source).as_posix()
+                       for path in candidates(source, queue.get("dispatch_layout"), registered)}
         else:
             present = {path.name for path in source.iterdir()} if source.is_dir() else set()
         result["new"] = sorted(present - registered - set(queue["unassigned"]), key=natural)

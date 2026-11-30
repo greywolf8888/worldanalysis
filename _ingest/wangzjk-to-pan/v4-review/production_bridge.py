@@ -6,23 +6,27 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from shutil import disk_usage
 import subprocess
 import sys
 from threading import Lock
 from time import monotonic
 from urllib.parse import quote, unquote
-from course_completion import completion_fields, current_received_issue, verified_companion_install
+from course_completion import checked_file, completion_fields, current_received_issue, verified_companion_install
 from course_followups import CourseFollowups
-from catalog_model import ROOT, SITE, exact_root_fact, now, read_bound, safe_text, source_key
+from catalog_model import ROOT, SITE, digest, exact_root_fact, now, read_bound, safe_text, source_key
+from workspace_paths import INPUT, RESULTS, inspect_path, normalize_path, path_bindings, read_bindings, read_object, reader_roots
 
 BASE=ROOT.parents[2]
-CONTRACT=BASE/'_exchange/control/decisions/v4-local-integration-20261126-r3.json'
-CONTRACT_SHA='4b1c112b2daa3356808dac676e88594dde6fd27cb5a3adba0e1cca7404b615ff'
+CONTRACT=BASE/'_exchange/control/decisions/v4-local-integration-classified-r4.json'
 SCRIPT=BASE/'_tools/v4-local-status-preservation.py'
-SCRIPT_SHA='9de1256e2f9cb8012ea201fd931090de3c1362950ae95e5724b58aad7e6fcf69'
+SCRIPT_SHA='30b8458147708e429d3a7d6ef3f2a553576bd3c9f6f97f9af5b86a10f5f8a680'
+PREVIOUS_SCRIPT=BASE/'.runtime/formal-projection-v2/v4-local-status-preservation.py'
+PREVIOUS_SCRIPT_SHA='7d158324f54a9401fc20aab241a5f8f50c1a9dac1b5ce95bf3737ae5892c0f96'
 HISTORICAL_SCRIPT = BASE / '.runtime/course-production-worktree/_tools/course_production/history_inventory.py'
 HEX=re.compile(r'[a-f0-9]{64}\Z')
 PROJECTION_CACHE_SECONDS = 25
+MAX_DOWNLOAD_METADATA_BYTES = 8_388_608
 OVERVIEW_LINK = re.compile(r'^- \[.*\]\(\.\./([^()]+)\) · 分析 ')
 
 
@@ -85,9 +89,9 @@ def overview_textbook_order(overview, root):
         except ValueError:
             continue
         relative = Path(decoded)
-        if (relative.is_absolute() or relative.as_posix() != decoded or len(relative.parts) != 3
-                or relative.parts[0].startswith('.') or relative.parts[1] != '课件'
-                or relative.parts[2] != relative.parts[0] + '.md' or any(c in decoded for c in '\\:\0')):
+        if (relative.is_absolute() or relative.as_posix() != decoded or len(relative.parts) not in (3, 4)
+                or any(part.startswith('.') for part in relative.parts[:-1]) or relative.parts[-2] != '课件'
+                or relative.parts[-1] != relative.parts[-3] + '.md' or any(c in decoded for c in '\\:\0')):
             continue
         order.append(root / relative)
     return list(dict.fromkeys(order))
@@ -125,10 +129,12 @@ def legacy_reuse_textbooks(projects, roots, overview_paths):
     return items
 
 
-def formal_review_stage(project, data):
+def formal_review_stage(project, data, *, package_pending=None):
     analysis = project.get('analysis') or {}
     if analysis.get('state') != 'in_progress':
         return project
+    if package_pending is not None:
+        return {**project, 'analysis': {**analysis, 'state': 'awaiting_acceptance'}} if package_pending else project
     progress = data.get('current_production') or {}
     paths = progress.get('evidence') or {}
     body_sha = progress.get('candidate_sha256')
@@ -152,15 +158,78 @@ def formal_review_stage(project, data):
     return {**project, 'analysis': {**analysis, 'state': 'awaiting_acceptance'}}
 
 
+def bound_course_review_stage(workspace, project, registration, source, package):
+    """Recognize the current review stage without implying a formal delivery."""
+    if (package is None or package == source or registration.get('status') != '处理中'
+            or registration.get('package_ready') is not True or current_received_issue(project, workspace)):
+        return None
+    state = package / '.course'
+    work = state / 'work'
+    try:
+        marker, _ = read_bound(state / 'project.json', 16_000)
+        if marker.get('schema') != 1 or Path(marker['origin']) != source:
+            return None
+        request_path = work / '独立事实核验待查.json'
+        request, request_hash = read_bound(request_path, 16_000_000)
+        roles, _ = read_bound(workspace / '整理结果/生产控制/上线状态.json', 1_000_000)
+        reviewer, analyst = roles.get('test_thread'), roles.get('analysis_thread')
+        if (request.get('schema') != 1 or request.get('decision') != '' or not reviewer or not analyst
+                or reviewer == analyst or request.get('expected_reviewer_thread_id') != reviewer):
+            return None
+        review, review_hash = read_bound(work / '验收记录.json', 16_000_000)
+        template, _ = read_bound(work / '验收填写模板.json', 16_000_000)
+        snapshot = template['snapshot']
+        preview = work / '阅读预览/课件/00 开始学习.md'
+        body_sha = sha256(checked_file(preview, work, 4_000_000)).hexdigest()
+        received_fields = ('snapshot', 'source_coverage', 'episodes', 'documents', 'supplements', 'follow_along')
+        if (review.get('snapshot') != snapshot or review.get('source_scope') != template['source_scope']
+                or body_sha != snapshot.get('text_sha256') or body_sha != request.get('body_sha256')
+                or request.get('companions') != snapshot.get('companions')
+                or request.get('scope_sha256') != digest(review['source_scope'])
+                or request.get('received_review_sha256') != digest({key: review.get(key) for key in received_fields})
+                or review.get('reader_task') and request.get('reader_task_sha256') != digest(review['reader_task'])):
+            return None
+        identity = {key: request[key] for key in ('schema', 'body_sha256', 'scope_sha256', 'facts_sha256')}
+        for key in ('companions', 'scope_review_sha256', 'received_review_sha256', 'reader_task_sha256'):
+            if key in request:
+                identity[key] = request[key]
+        receipts = workspace / '.runtime/independent-fact-reviews'
+        receipt = receipts / f'{digest(identity)}.json'
+        if Path(request['receipt_path']) != receipt or receipts.resolve(strict=True) != receipts:
+            return None
+        stage = 'review'
+        if receipt.exists() or receipt.is_symlink():
+            resolution, _ = read_bound(receipt, 16_000_000)
+            if (resolution.get('decision') != '通过' or (resolution.get('reviewer') or {}).get('thread_id') != reviewer
+                    or any(resolution.get(key) != value for key, value in identity.items())):
+                return None
+            stage = 'archive_pending'
+        requested_at = request_path.stat().st_mtime_ns
+        draft = work / '教材.md'
+        declaration = work / '范围验收.json'
+        if (all(path.resolve(strict=True) == path and path.is_file() and path.stat().st_mtime_ns <= requested_at
+                for path in (draft, declaration, work / '验收记录.json', preview))
+                and read_bound(request_path, 16_000_000)[1] == request_hash
+                and read_bound(work / '验收记录.json', 16_000_000)[1] == review_hash):
+            return stage
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
 def projection_snapshot():
-    contract,ch=read_bound(CONTRACT,80_000)
-    spec=contract['projection']
-    if (ch!=CONTRACT_SHA or contract.get('revision')!=3 or spec['sha256']!=SCRIPT_SHA
-        or Path(spec['path'])!=SCRIPT or spec['read_only'] is not True
-        or spec['command']!=['python','-B','-X','utf8',SCRIPT.as_posix()]):
-        raise ValueError('invalid pinned local projection contract')
+    if CONTRACT.exists() or CONTRACT.is_symlink():
+        contract, _ = read_bound(CONTRACT, 80_000)
+        spec = contract['projection']
+        path = Path(spec['path'])
+        supported = {(SCRIPT, SCRIPT_SHA), (PREVIOUS_SCRIPT, PREVIOUS_SCRIPT_SHA)}
+        if (contract.get('revision') != 4 or (path, spec['sha256']) not in supported
+                or spec['read_only'] is not True
+                or spec['command'] != ['python', '-B', '-X', 'utf8', path.as_posix()]):
+            raise ValueError('invalid pinned local projection contract')
     def pinned():
-        if SCRIPT.resolve(strict=True)!=SCRIPT or not SCRIPT.is_file() or SCRIPT.stat().st_size>100_000 or sha256(SCRIPT.read_bytes()).hexdigest()!=SCRIPT_SHA:
+        if (SCRIPT.resolve(strict=True)!=SCRIPT or not SCRIPT.is_file() or SCRIPT.stat().st_size>100_000
+                or sha256(SCRIPT.read_bytes().replace(b'\r\n', b'\n')).hexdigest()!=SCRIPT_SHA):
             raise ValueError('projection script drift')
     pinned()
     res=subprocess.run([sys.executable,'-B','-X','utf8',str(SCRIPT),'--with-legacy-links'],cwd=BASE,
@@ -219,6 +288,132 @@ def preservation_view(book, cleanup, body_bytes_match=True):
             'local_cleanup_scope':'one_reading_vault_copy'}
 
 
+def batch_directory(workspace, value, roots):
+    try:
+        path = normalize_path(workspace, value)
+        if (any(path != root and path.is_relative_to(root) for root in roots)
+                and inspect_path(path, 'directory')[0] == 'observed' and path.resolve(strict=True) == path):
+            return path
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def batch_reference(workspace, prefix, reference, *, max_bytes=65_536):
+    from transfer_requests import read_record
+
+    if not isinstance(reference, dict) or not isinstance(reference.get('path'), str):
+        raise ValueError('缺少该资料版本的文件记录')
+    row, seen = read_record(workspace, prefix, Path(reference['path']).stem, max_bytes=max_bytes)
+    if seen != reference:
+        raise ValueError('该资料版本的文件记录已变化')
+    return row
+
+
+def batch_intake(workspace, request, request_ref, item):
+    from transfer_requests import DECISIONS, TASKS, ranked_task_id, read_record
+
+    queue_item = item['queue_item_id']
+    intake, _ = read_record(workspace, '_exchange/codex/intake/', queue_item, missing=True)
+    allowed_tasks = {request['record_id'], ranked_task_id(request['record_id'], item['item_rank'])}
+    if (not intake or intake.get('producer') != 'codex-course' or intake.get('record_type') != 'local_intake'
+            or intake.get('state') != 'matched' or intake.get('record_id') != queue_item
+            or intake.get('queue_item_id') != queue_item or intake.get('batch_id') not in allowed_tasks
+            or intake.get('resource_version_id') != item['resource_version_id']
+            or any(item.get(key) and item[key] != intake.get(key) for key in ('source_id', 'source_revision'))):
+        return None, None
+    task, task_ref = read_record(workspace, TASKS, intake['batch_id'])
+    task_inputs = task.get('inputs') or {}
+    selection = batch_reference(workspace, DECISIONS, task_inputs.get('frozen_selection_ref'))
+    matching = [row for row in selection.get('items', []) if row.get('queue_item_id') == queue_item]
+    authorization_ref = intake.get('download_authorization_ref')
+    auth = batch_reference(workspace, '_exchange/control/download-authorizations/', authorization_ref)
+    receipt = batch_reference(workspace, '_exchange/dsh/download-receipts/', intake.get('download_receipt_ref'),
+                              max_bytes=MAX_DOWNLOAD_METADATA_BYTES)
+    if (task.get('execution_allowed') is not True or task_inputs.get('transfer_request_ref') != request_ref
+            or task_inputs.get('request_item_rank', item['item_rank']) != item['item_rank']
+            or len(matching) != 1 or any(matching[0].get(key) != intake.get(key) for key in
+                ('resource_version_id', 'range_manifest_ref', 'source_id', 'source_revision'))
+            or auth.get('transfer_task_ref') != task_ref
+            or ('range_manifest_ref' in auth and auth['range_manifest_ref'] != intake.get('range_manifest_ref'))
+            or auth.get('output_folder') != intake.get('source_folder') or auth.get('execution_allowed') is not True
+            or receipt.get('producer') != 'dsh' or receipt.get('record_type') != 'dsh_download_receipt'
+            or receipt.get('authorization_ref') != authorization_ref or receipt.get('task_id') != auth.get('authorized_task_id')
+            or receipt.get('session_id') != task.get('target_session_id')):
+        return None, None
+    root = normalize_path(workspace, (task_inputs.get('intake_binding') or {}).get('root', workspace / INPUT))
+    source = batch_directory(workspace, intake.get('source_folder'), (root,))
+    return intake, source
+
+
+def received_file_facts(workspace, folder, files):
+    if folder is None or not isinstance(files, list) or not files:
+        return None
+    bytes_present, paths = 0, set()
+    try:
+        for row in files:
+            if not isinstance(row, dict) or not isinstance(row.get('file'), str) or Path(row['file']).anchor:
+                return None
+            path = normalize_path(workspace, folder / row['file'])
+            if not path.is_relative_to(folder) or path in paths or inspect_path(path, 'file')[0] != 'observed':
+                return None
+            info = path.lstat()
+            if (info.st_size, info.st_mtime_ns) != (row.get('bytes'), row.get('mtime_ns')):
+                return None
+            paths.add(path)
+            bytes_present += info.st_size
+        return {'files': len(paths), 'bytes': bytes_present, 'free_bytes': disk_usage(folder).free}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def signed_reader_files(workspace, package, entry, publication):
+    """Measure only current local files named by this edition's existing publication receipt."""
+    expected = publication.get('sha256')
+    if package is None or not isinstance(expected, str) or not HEX.fullmatch(expected):
+        return {}
+    if Path(publication.get('entry') or '.') != entry:
+        return {}
+    record = package / '.course/ledger/publications' / (expected + '.json')
+    try:
+        if inspect_path(record, 'file')[0] != 'observed':
+            return {}
+        signed = read_object(record)
+        outputs = signed['outputs']
+        snapshot = signed['review']['snapshot']
+        if (signed['schema'] != 1 or snapshot['text_sha256'] != expected
+                or not isinstance(outputs, dict) or not outputs or len(outputs) > 2000):
+            return {}
+        counts = Counter()
+        paths = set()
+        for name, digest in outputs.items():
+            relative = Path(name)
+            if (relative.anchor or '..' in relative.parts or len(relative.parts) < 2
+                    or relative.as_posix() != name or ':' in name or not isinstance(digest, str) or not HEX.fullmatch(digest)):
+                return {}
+            parts = relative.parts
+            if parts[0] == '课件' and len(parts) == 2 and relative.suffix == '.md' and digest == expected:
+                target, kind = entry, 'body'
+            elif parts[:2] == ('课件', '原图'):
+                target, kind = entry.parent.joinpath(*parts[1:]), 'images'
+            elif parts[0] == '配套资料':
+                target, kind = entry.parent.parent / relative, 'companions'
+            else:
+                return {}
+            path = normalize_path(workspace, target)
+            if path in paths or inspect_path(path, 'file')[0] != 'observed':
+                return {'files_needing_review': True}
+            paths.add(path)
+            counts['bytes'] += path.lstat().st_size
+            counts[kind] += 1
+        if counts['body'] != 1:
+            return {}
+        return {'files': len(paths), 'bytes': counts['bytes'], 'free_bytes': disk_usage(entry.parent).free,
+                'images': counts['images'], 'companions': counts['companions']}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'files_needing_review': True}
+
+
 class LocalProjection:
     def __init__(self, lib, load=projection_snapshot):
         self.lib=lib;self.load=load;self.guard=Lock();self.last_good=None;self.loaded_at=-10000000
@@ -270,8 +465,8 @@ class LocalProjection:
                 if p.is_absolute() and p.is_relative_to(BASE) and p.resolve(strict=True)==p and p.is_dir():roots.append(p)
             except (OSError,ValueError):pass
         return roots
-    def project_view(self,p,d,basis):
-        p=formal_review_stage(p,d)
+    def project_view(self,p,d,basis,*,package_pending=None):
+        p=formal_review_stage(p,d,package_pending=package_pending)
         dw=p.get('download') or {};an=p.get('analysis') or {};ac=p.get('acceptance') or {};bk=p.get('textbook') or {};cl=p.get('cleanup') or {};curr=p.get('dates') or {}
         f=file_inside(bk.get('entry'),self.roots(d)); verified_hash=bk.get('current_sha256'); expected_hash=bk.get('registered_sha256')
         same_bytes=False
@@ -297,6 +492,158 @@ class LocalProjection:
                 'acceptance_state':ac.get('state'),'textbook_state':bk.get('state'),'textbook_integrity':integrity,'obsidian_href':href,
                 'analysis_date':curr.get('analysis'),'production_date':curr.get('production'),
                 'course_completion':completion,**preservation}
+
+    def batch_items(self, workspace, request, report):
+        """Project exact request items from existing intake and formal course records."""
+        from transfer_requests import REQUESTS, read_record
+
+        observed, request_ref = read_record(workspace, REQUESTS, request['record_id'])
+        if observed != request:
+            raise ValueError('原申请已变化')
+        rows = []
+        for item in request['items']:
+            try:
+                intake, source = batch_intake(workspace, request, request_ref, item)
+            except (OSError, ValueError, KeyError, TypeError):
+                intake, source = None, None
+            rows.append((item, intake, source))
+        snapshot = self.get() if any(intake for _, intake, _ in rows) else {}
+        data = (snapshot.get('data') or {}) if snapshot.get('sync_state') in ('live', 'partial') else {}
+        try:
+            _, bindings = read_bindings(workspace) if data.get('projects') else (None, [])
+        except (OSError, ValueError, KeyError, TypeError):
+            bindings = []
+        projects = {row['local_project_id']: row for row in data.get('projects', [])}
+        return [self.batch_item(workspace, item, intake, source, projects, data, bindings, report, request_ref=request_ref)
+                for item, intake, source in rows]
+
+    def batch_item(self, workspace, item, intake, source, projects, data, bindings, report, *, request_ref=None):
+        rank = item['item_rank']
+        active = bool(report) and rank == report.get('active_item_rank', 1)
+        resource = self.lib.by_id.get(item['resource_version_id']) or {}
+        result = {'item_rank': rank, 'resource_version_id': item['resource_version_id'],
+                  'title': safe_text(resource.get('title'), 500) or f'第 {rank} 项资料',
+                  'phase': 'checking' if active else 'waiting', 'folders': {}}
+        state = report.get('state')
+        if active and state in ('execution_notification_accepted', 'project_folder_authorized', 'authorized_for_dsh'):
+            result['phase'] = 'transfer'
+        elif active and state in ('execution_blocked_before_save', 'execution_scope_blocked',
+                                  'execution_reconcile_required', 'authorization_expired'):
+            result['phase'] = 'transfer_review'
+        elif active and state == 'execution_response_received':
+            result['phase'] = 'download'
+            download = report.get('download') or {}
+            if report.get('item_count') != 1 and not report.get('active_task_id'):
+                download = {}  # A legacy multi-item aggregate cannot identify this item's files.
+            if type(download.get('progress_percent')) is int and 0 <= download['progress_percent'] <= 100:
+                result['progress_percent'] = download['progress_percent']
+            if download.get('state') == 'partial':
+                result['phase'] = 'partial'
+            elif download.get('state') in ('needs_review', 'stalled', 'paused'):
+                result['phase'] = 'download_review'
+        if not intake:
+            return result
+        result['project_id'] = intake.get('local_project_id')
+        facts = received_file_facts(workspace, source, intake.get('files'))
+        if facts is not None:
+            result['folders']['source'] = {'path': source.as_posix(), **facts}
+            result['phase'] = 'intake' if intake.get('download_complete') is True else 'partial'
+            result['download_complete'] = intake.get('download_complete') is True
+        else:
+            result['phase'] = 'files_review'
+            result['files_needing_review'] = True
+        project = projects.get(intake.get('local_project_id'))
+        if not project or not source:
+            return result
+        projected_source = (project.get('download') or {}).get('directory')
+        if projected_source and Path(projected_source) != source:
+            return result
+        result['title'] = safe_text(project.get('title'), 500) or result['title']
+        binding = next((row for row in bindings if row.get('state') == 'observed'
+                        and Path(row['manifest']) == Path((project.get('evidence') or {}).get('manifest') or '.')), None)
+        if binding is None:
+            return result
+        try:
+            manifest = read_object(Path(binding['manifest']))
+            matches = [row for row in manifest.get('projects', []) if row.get('id') == intake['local_project_id']
+                       and (row.get('v4_order') or {}).get('queue_item_id') == item['queue_item_id']
+                       and Path(manifest['source']) / row['name'] == source and row.get('metadata') == intake.get('files')]
+            if len(matches) != 1:
+                return result
+            registration = matches[0]
+            roots = [workspace / RESULTS, Path(binding['analysis_work'])]
+            try:
+                configured = path_bindings(workspace=workspace, category=binding['category'])['paths']['analysis_work']
+                if configured:
+                    roots.append(Path(configured))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            package = batch_directory(workspace, registration.get('package'), roots)
+            if package is not None and package != source:
+                result['folders']['work'] = {'path': package.as_posix()}
+        except (OSError, ValueError, KeyError, TypeError):
+            return result
+        if facts is not None and registration.get('status') == '留档' and request_ref is not None:
+            reference = self.batch_resource_ref(workspace, request_ref, rank)
+            if reference:
+                result.update(phase='resource_archived', resource_entry=True)
+                return result
+        unified = manifest.get('dispatch_layout') == 'unified_version_container'
+        package_stage = bound_course_review_stage(workspace, project, registration, source, package) if unified and facts is not None else None
+        view = self.project_view(project, data, 'exact_request_version_and_intake',
+                                 package_pending=package_stage is not None if unified else None)
+        course = view.get('course_completion') or {}
+        if (view.get('obsidian_href') and course.get('received_analysis') == 'accepted_for_edition'
+                and course.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')):
+            result['phase'] = 'delivered'
+            result['reader_href'] = view['obsidian_href']
+            result['scope'] = course.get('originals')
+            roots = reader_roots(workspace, self.roots(data))
+            location = file_inside((project.get('textbook') or {}).get('entry'), roots)
+            reader = batch_directory(workspace, location.parent, roots) if location else None
+            reader_facts = signed_reader_files(workspace, package, location, registration.get('publication') or {}) if reader else {}
+            if reader_facts.pop('files_needing_review', False):
+                result['phase'] = 'reader_review'
+                result.pop('reader_href')
+            if reader and reader.as_posix() not in {row['path'] for row in result['folders'].values()}:
+                result['folders']['reader'] = {'path': reader.as_posix(), **reader_facts}
+        elif facts is not None and view.get('analysis_state') == 'in_progress':
+            result['phase'] = 'analysis'
+        elif facts is not None and view.get('analysis_state') == 'awaiting_acceptance':
+            result['phase'] = package_stage or 'review'
+        return result
+
+    @staticmethod
+    def batch_resource_ref(workspace, request_ref, rank):
+        from transfer_requests import delivery_helper
+
+        try:
+            entry = delivery_helper(workspace).get('ranked_resource_entry')
+            return entry(workspace, request_ref, rank) if entry else None
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return None
+
+    def batch_resource(self, workspace, request, rank):
+        from transfer_requests import REQUESTS, read_record
+
+        actual, request_ref = read_record(workspace, REQUESTS, request['record_id'])
+        reference = self.batch_resource_ref(workspace, request_ref, rank) if actual == request else None
+        if not reference:
+            raise ValueError('资源说明尚未验收或已经变化')
+        path = normalize_path(workspace, reference['path'])
+        if path.suffix.lower() != '.md' or inspect_path(path, 'file')[0] != 'observed' or path.resolve(strict=True) != path:
+            raise ValueError('资源说明尚未核实或已经变化')
+        return path
+
+    def batch_folder(self, workspace, request, rank, area):
+        item = next((row for row in self.batch_items(workspace, request, {}) if row['item_rank'] == rank), None)
+        folder = (item or {}).get('folders', {}).get(area)
+        if not folder:
+            raise ValueError('此位置尚未核实或已经变化')
+        path = normalize_path(workspace, folder['path'])
+        if inspect_path(path, 'directory')[0] != 'observed' or path.resolve(strict=True) != path:
+            raise ValueError('此位置已经变化，请刷新')
+        return path
     def exact_targets(self,row):
         found=set(); roots=set(); histories=set()
         for source in row.get('sources',[]):

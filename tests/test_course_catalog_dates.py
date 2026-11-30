@@ -136,7 +136,7 @@ class DateCatalogTest(unittest.TestCase):
         self.assertIn("制作 待核实", self.page())
 
     def test_publication_stamp_only_on_new_semantic_edition(self):
-        from acceptance import commit
+        from acceptance import commit, edition_snapshot
         from source_coverage import CLAIMS_VERSION
         source = self.root / "新稿原件"
         write(source / "资料.txt", "课源")
@@ -144,7 +144,7 @@ class DateCatalogTest(unittest.TestCase):
         body = "# 内容\n\n## 学习\n\n原件正文。\n"
         write(project.preview / ENTRY, body)
         digest = sha(project.preview / ENTRY)
-        review = {"schema": 2, "source_scope": {"fixture": True},
+        review = {"schema": 2, "snapshot": edition_snapshot(project.preview, body), "source_scope": {"fixture": True},
                   "source_coverage": {"claims_version": CLAIMS_VERSION},
                   "scope_status": "完整验收", "scope_gaps": [], "scope_resolutions": []}
         render = {"checks": [{"document_sha256": digest, "mode": "preview", "reachedBottom": True,

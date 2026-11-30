@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from project import ReceivedCoverageError, local_child, read
+from reader_review import chapters, reader_text, validate_reader_task
 from source_coverage import (CLAIMS_VERSION, SCOPE_BLOCK, SCOPE_END, SCOPE_START, citation_syntax, cite_tokens,
                              claim_blocks, document_locator_valid, intersects, substantive_note,
                              unit_matches, video_covers)
@@ -11,6 +12,8 @@ from source_coverage import (CLAIMS_VERSION, SCOPE_BLOCK, SCOPE_END, SCOPE_START
 
 DECLARATION = "范围验收.json"
 SCHEMA = 1
+TEACHING_SCHEMA = 2
+SCOPE_SCHEMAS = (SCHEMA, TEACHING_SCHEMA)
 STATES = {"完整验收", "配套待补", "核心待补"}
 GAP_FIELDS = {"item", "kind", "source", "impact", "obtain"}
 TEACHING_FIELDS = {"source", "anchor", "observation"}
@@ -18,6 +21,8 @@ RESOLUTION_FIELDS = {"item", "source", "resolution", "note"}
 RESOLUTIONS = {"已取得并核实", "经复核原缺件不成立", "经复核改为非核心"}
 SCOPE_FIELDS = ("scope_review_schema", "scope_status", "scope_gaps", "scope_teaching", "scope_resolutions",
                 "scope_document_candidates", "scope_prior")
+READER_NOTE_FIELDS = {"item", "chapter", "note"}
+DOCUMENT_RELEVANCE = ("核心教学", "作者案例与必要资源", "相关补充", "分发站务", "重复")
 POINTER_SUFFIXES = {".url", ".lnk", ".webloc", ".website"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 URL = re.compile(r"https?://\S+|(?:www\.|(?:pan|yun)\.baidu\.|[\w-]+\.feishu\.)\S+", re.I)
@@ -64,15 +69,37 @@ def validate_declaration(declaration):
         for row in teaching
     ):
         raise ValueError("必须登记已收到且确有教学内容的真实原件位置、正文要点及实际观察，单独指针不能出版")
+    schema = declaration.get("scope_review_schema", SCHEMA)
+    if type(schema) is not int or schema not in SCOPE_SCHEMAS:
+        raise ValueError("范围验收版本无效")
+    if schema == TEACHING_SCHEMA:
+        notes = declaration.get("scope_reader_notes")
+        if not isinstance(notes, list) or any(not isinstance(row, dict) or set(row) != READER_NOTE_FIELDS
+                or any(not single_line(row[key]) for key in READER_NOTE_FIELDS) for row in notes):
+            raise ValueError("读者所需的缺件限制须登记受影响章节和正文短句")
+        names = {row["item"] for row in notes}
+        if (len(names) != len(notes) or names - {row["item"] for row in gaps}
+                or any(row["kind"] == "核心" and row["item"] not in names for row in gaps)):
+            raise ValueError("每个核心缺件须在受影响章节说明其学习限制")
 
 
-def declaration_from_project(project):
+def declaration_from_project(project, *, read_file=read):
     path = project.work / DECLARATION
     if not path.is_file():
         return None
-    declaration = read(path)
+    declaration = read_file(path)
+    if isinstance(declaration, dict) and ("scope_review_schema" not in declaration
+            or type(declaration["scope_review_schema"]) is int and declaration["scope_review_schema"] == SCHEMA):
+        prior = project.work / "验收填写模板.json"
+        template = read(prior) if prior.is_file() else None
+        if not isinstance(template, dict) or template.get("scope_review_schema") != SCHEMA:
+            declaration = {"scope_reader_notes": [], **declaration, "scope_review_schema": TEACHING_SCHEMA}
     validate_declaration(declaration)
     return declaration
+
+
+def scope_fields(review):
+    return SCOPE_FIELDS + (("scope_reader_notes",) if review.get("scope_review_schema") == TEACHING_SCHEMA else ())
 
 
 def md_text(text):
@@ -124,11 +151,24 @@ def add_scope_summary(body, declaration):
         raise ValueError("验收范围说明由出版程序生成，工作稿不得自带范围控制标记")
     if declaration is None:
         return body
+    if declaration.get("scope_review_schema") == TEACHING_SCHEMA:
+        validate_declaration(declaration)
+        validate_visible_summary(body, declaration)
+        return body
     heading, _, rest = body.partition("\n")
     return heading + "\n\n" + scope_summary(declaration) + "\n\n" + rest.lstrip("\n")
 
 
 def validate_visible_summary(body, declaration):
+    if declaration.get("scope_review_schema") == TEACHING_SCHEMA:
+        if SCOPE_START in body or SCOPE_END in body:
+            raise ValueError("新版教材把缺件限制写在相关章节，勿插入旧范围列表")
+        sections = chapters(body)
+        for row in declaration["scope_reader_notes"]:
+            section = reader_text(sections.get(row["chapter"], ""), include_code=False)
+            if section.count(row["note"]) != 1:
+                raise ValueError(f"读者缺件限制须在实际受影响章节可见 {row['item']}")
+        return
     summaries = SCOPE_BLOCK.findall(body)
     if (body.count(SCOPE_START) != 1 or body.count(SCOPE_END) != 1
             or len(summaries) != 1
@@ -186,7 +226,7 @@ def source_token(scope, source):
 
 
 def validate_scope_review(body, review):
-    if review.get("scope_review_schema") != SCHEMA or any(field not in review for field in SCOPE_FIELDS):
+    if review.get("scope_review_schema") not in SCOPE_SCHEMAS or any(field not in review for field in scope_fields(review)):
         raise ValueError(f"新出版须先填写 {DECLARATION}，明确已收到范围和未收到缺件")
     validate_declaration(review)
     validate_visible_summary(body, review)
@@ -251,6 +291,30 @@ def validate_scope_review(body, review):
                 for row in checked)
         if not good:
             raise ValueError(f"当前范围未证明该项实际教学原件和可见正文的对应关系（单独指针不得出版） {proof['source']}")
+    if review["scope_review_schema"] == TEACHING_SCHEMA:
+        from course_companions import course_file_references
+
+        task = review.get("reader_task")
+        validate_reader_task(body, task, review["snapshot"].get("companions", {}))
+        for locator in (*task["sources"], *(entry["source"] for entry in task["core_inputs"])):
+            source_token(scope, locator)
+        references = set(course_file_references(body))
+        for document in review["documents"]:
+            relevance = document.get("relevance")
+            name = document["source"]
+            if relevance not in DOCUMENT_RELEVANCE:
+                raise ValueError(f"已收附件须按实际学习用途登记 {name}")
+            units = document_reviews[document["id"]]["units"]
+            if relevance == "核心教学" and not any(row["outcome"] == "正文已覆盖" for row in units):
+                raise ValueError(f"已收核心教学附件须有实际内容进入正文 {name}")
+            kept_internally = document["use"] in {"原样存档", "重复"} or (
+                relevance == "重复" and document["use"] == "用作转写")
+            if relevance in {"分发站务", "重复"} and (
+                not kept_internally
+                or f"原始资料/{name}" in references
+                or any(row["outcome"] != "无独立教学" for row in units)
+            ):
+                raise ValueError(f"分发站务和重复附件仅登记存档，实质教学内容仍须入正文 {name}")
 
 
 def publication_scope(record):
@@ -262,10 +326,10 @@ def publication_scope(record):
         return {"scope_status": None, "scope_gaps": [], "scope_resolutions": []}
     validate_declaration(review)
     validate_visible_summary(record["body"], review)
-    if (review.get("schema") != 2 or review.get("scope_review_schema") != SCHEMA
+    if (review.get("schema") != 2 or review.get("scope_review_schema") not in SCOPE_SCHEMAS
             or not isinstance(review.get("source_coverage"), dict)
             or review["source_coverage"].get("claims_version") != CLAIMS_VERSION
-            or any(field not in review for field in SCOPE_FIELDS)
+            or any(field not in review for field in scope_fields(review))
             or any(field not in review or record.get(field) != review[field] for field in ("scope_status", "scope_gaps", "scope_resolutions"))):
         raise ValueError("出版回执中的范围状态或未到手缺件与同版验收不一致")
     from independent_facts import validate_independent_receipt

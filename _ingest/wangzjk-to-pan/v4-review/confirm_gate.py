@@ -39,6 +39,18 @@ def fresh(proof,maximum,clock):
     return bool(t and 0<=(clock-t).total_seconds()<=maximum)
 
 
+def valid_browser_binding(browser, *, share_required=True):
+    if not isinstance(browser, dict):
+        return False
+    required = {'browserSession', 'accountTab', 'panTab'} if share_required else {'browserSession', 'accountTab'}
+    if not required <= browser.keys() <= {'browserSession', 'accountTab', 'panTab', 'siteTab'}:
+        return False
+    if any(not isinstance(value, str) or not 0 < len(value) <= 128 for value in browser.values()):
+        return False
+    tabs = [value for name, value in browser.items() if name != 'browserSession']
+    return len(tabs) == len(set(tabs))
+
+
 def inspect_for_original_executor(plan,auth_bytes,*,host_attestation_id=None,trusted_host_check=None,load_manifest=None,observe_exact=None,capacity=None,
                                   duplicate_block=None,crawl=None,clock=None,floor=100_000_000_000):
     """Validate a frozen invocation only; neither claim nor call the original runner.

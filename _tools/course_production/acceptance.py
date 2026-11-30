@@ -11,10 +11,10 @@ from course_companions import companion_hashes, verify_published_companions
 from embedded_media import DIRECTORY as EMBEDDED_MEDIA_DIR
 from independent_facts import load_independent_receipt, validate_independent_receipt
 from project import ENTRY, RECOVERY_DIR, copy_file, local_child, put, read, recovery_files, sha, write
-from reader_review import IMAGE, ITEMS, chapters, markdown_segments, snapshot, validate_cases
+from reader_review import IMAGE, ITEMS, chapters, markdown_segments, reader_task_template, snapshot, validate_cases
 from publish import timecode
-from scope_review import (DECLARATION, SCHEMA as SCOPE_REVIEW_SCHEMA, SCOPE_FIELDS, document_teaching_candidates,
-                          publication_scope, validate_scope_review)
+from scope_review import (DECLARATION, SCHEMA as LEGACY_SCOPE_SCHEMA, TEACHING_SCHEMA, declaration_from_project,
+                          document_teaching_candidates, publication_scope, scope_fields, validate_scope_review)
 from source_coverage import CLAIMS_VERSION, NON_TEACHING, build_source_manifest, coverage_review_template, fingerprint as source_scope_digest
 from source_coverage import validate_source_coverage
 from transcript import timeline_paths, update_timeline, validate_proof
@@ -129,13 +129,16 @@ def prepare_review(project, body, ordered, receipt, *, scope_declaration=None):
     evidence.update(coverage_evidence)
     declared = {}
     if scope_declaration is not None:
-        if evidence_from(project.work / DECLARATION) != scope_declaration:
+        if declaration_from_project(project, read_file=evidence_from) != scope_declaration:
             raise ValueError("范围验收声明在预览期间已变更，请重新预览")
-        declared = {"scope_review_schema": SCOPE_REVIEW_SCHEMA,
+        declared = {"scope_review_schema": scope_declaration.get("scope_review_schema", LEGACY_SCOPE_SCHEMA),
                     **{field: scope_declaration[field] for field in ("scope_status", "scope_gaps", "scope_teaching")},
                     "scope_resolutions": scope_declaration.get("scope_resolutions", []),
                     "scope_prior": previous_scope_context(project, body, evidence_from),
                     "scope_document_candidates": document_teaching_candidates(project)}
+    new_teaching = declared.get("scope_review_schema") == TEACHING_SCHEMA
+    if new_teaching:
+        declared.update(scope_reader_notes=scope_declaration["scope_reader_notes"], reader_task=reader_task_template())
     return {
         "schema": 2, "snapshot": {**edition_snapshot(project.preview, body), "evidence": evidence,
                                   "source_scope_sha256": source_scope_digest(source_scope)},
@@ -145,11 +148,12 @@ def prepare_review(project, body, ordered, receipt, *, scope_declaration=None):
         "episodes": episodes,
         "documents": [{"id": row["id"], "source": row["file"], "sha256": row["sha256"],
                        "use": "引用" if row["id"] in receipt["document_refs"] else "",
+                       **({"relevance": ""} if new_teaching else {}),
                        "inspected_at": "", "note": ""}
                       for row in manifest],
         "supplements": supplements,
-        "follow_along": [{"goal": "", "chapter": "", "checks": dict.fromkeys(ITEMS, ""),
-                          "sources": [], "figures": [], "visual_note": ""}],
+        **({} if new_teaching else {"follow_along": [{"goal": "", "chapter": "", "checks": dict.fromkeys(ITEMS, ""),
+                                                       "sources": [], "figures": [], "visual_note": ""}]}),
     }
 
 
@@ -396,16 +400,17 @@ def validate_review(body, figures, review, template):
 
     validate_supplements(body, template.get("supplements", []), review.get("supplements", []))
 
-    cases = review.get("follow_along")
-    validate_cases(body, cases)
-    for case in cases:
-        text = sections[case["chapter"]]
-        visible = COMMENT.sub("", text)
-        if any(case["checks"][key] not in visible for key in ITEMS):
-            raise ValueError(f"跟做内容需要写在可见正文 {case['goal']}")
-        hidden = " ".join(map(unescape, PARAGRAPH_SOURCE.findall(text)))
-        if any(source not in hidden for source in case["sources"]):
-            raise ValueError(f"跟做案例的出处需要定位到同节的隐藏注释 {case['goal']}")
+    if template.get("scope_review_schema") != TEACHING_SCHEMA:
+        cases = review.get("follow_along")
+        validate_cases(body, cases)
+        for case in cases:
+            text = sections[case["chapter"]]
+            visible = COMMENT.sub("", text)
+            if any(case["checks"][key] not in visible for key in ITEMS):
+                raise ValueError(f"跟做内容需要写在可见正文 {case['goal']}")
+            hidden = " ".join(map(unescape, PARAGRAPH_SOURCE.findall(text)))
+            if any(source not in hidden for source in case["sources"]):
+                raise ValueError(f"跟做案例的出处需要定位到同节的隐藏注释 {case['goal']}")
     if "source_scope" in template:
         if review.get("source_scope") != template["source_scope"]:
             raise ValueError("验收记录的来源范围与当前原件清单不一致，请从预览模板更新")
@@ -414,7 +419,7 @@ def validate_review(body, figures, review, template):
 
 
 def validate_scope_against_template(body, review, template):
-    if any(field not in template or field not in review or review[field] != template[field] for field in SCOPE_FIELDS):
+    if any(field not in template or field not in review or review[field] != template[field] for field in scope_fields(template)):
         raise ValueError(f"范围验收与当前已收到原件及预览不一致，请填写 {DECLARATION} 后重新预览")
     validate_scope_review(body, review)
 

@@ -1,13 +1,13 @@
 from copy import deepcopy
 from hashlib import sha256
-import os
 from pathlib import Path
 import runpy
+from shutil import copyfile
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REVIEW = Path(__file__).resolve().parents[1]
 WORKSPACE = REVIEW.parents[2]
@@ -31,12 +31,19 @@ class CourseFollowupsTest(unittest.TestCase):
                 'revision': 1, 'observed_at': '2026-11-28T04:00:00+08:00'}
 
     def test_verified_intake_survives_root_alias_only_with_exact_edition(self):
-        legacy_session = 'session-00000000-0000-4000-8000-000000000001'
-        self.enterContext(patch.dict(os.environ, {'WORLDANALYSIS_LEGACY_DSH_SESSION_ID': legacy_session}))
-        handoff = active_handoff(WORKSPACE)
+        handoff = active_handoff(WORKSPACE) or runpy.run_path(str(WORKSPACE / '_tools/course_production/handoff_order.py'))
         self.assertTrue(handoff, 'production handoff validator required for this test')
-        with TemporaryDirectory(prefix='V4-DEMO-followup-', dir=Path(__file__).parent) as scratch:
+        with TemporaryDirectory(dir=REVIEW / 'test') as scratch:
             self.workspace = Path(scratch).resolve()
+            legacy_session = 'session-77777777-7777-4777-8777-777777777777'
+            self.write(handoff['LEGACY_CONTROL_BINDING'], {'schema_version': 1,
+                'workspace_id': '11111111-1111-4111-8111-111111111111',
+                'primary_session_id': legacy_session, 'sessions': {legacy_session: 'Synthetic coordinator'}})
+            v4_branch = self.workspace / '_ingest/wangzjk-to-pan'
+            v4_branch.mkdir(parents=True)
+            copyfile(REVIEW.parent / 'v4-confirmed.py', v4_branch / 'v4-confirmed.py')
+            self.addCleanup(sys.path.remove, str(REVIEW.parent))
+            sys.path.insert(0, str(REVIEW.parent))
             root = {'name': '原始课包', 'source_id': '123', 'is_dir': True, 'size': 0}
             files = [{'file': '原始课包/讲义.pdf', 'bytes': 128}]
             metadata = [{'file': '讲义.pdf', 'bytes': 128, 'mtime_ns': 42}]
@@ -104,6 +111,16 @@ class CourseFollowupsTest(unittest.TestCase):
                    'article_revision': identity['article_revision']}
             expected = {'local_project_id': project_id, 'intake_download_complete': True}
             self.assertEqual(binding_for(index, row), expected)
+            binding_path = self.workspace / handoff['LEGACY_CONTROL_BINDING']
+            trusted_binding = binding_path.read_bytes()
+            alternate = 'session-88888888-8888-4888-8888-888888888888'
+            self.write(handoff['LEGACY_CONTROL_BINDING'], {'schema_version': 1,
+                'workspace_id': '11111111-1111-4111-8111-111111111111',
+                'primary_session_id': alternate, 'sessions': {alternate: 'Another synthetic coordinator'}})
+            self.assertEqual(verified_bindings(self.workspace, registry, handoff), {})
+            binding_path.unlink()
+            self.assertEqual(verified_bindings(self.workspace, registry, handoff), {})
+            binding_path.write_bytes(trusted_binding)
             alias = 'rv_' + digest([key, 'selected_roots_only', [['123', '原始课包', True, 0]]])
             self.assertEqual(binding_for(index, {**row, 'id': alias}), expected)
             self.assertIsNone(binding_for(index, {**row, 'id': alias, 'article_revision': 'arv_' + 'c' * 64}))
@@ -147,6 +164,43 @@ class CourseFollowupsTest(unittest.TestCase):
         self.assertEqual(set(first), {'id', 'article_key', 'article_revision', 'title', 'relation'})
         self.assertEqual(first['relation'], 'same_edition_source')
         self.assertEqual(second['relation'], 'different_edition')
+
+    def test_project_folder_without_verified_completion_does_not_create_a_catalog_link(self):
+        handoff = active_handoff(WORKSPACE)
+        with TemporaryDirectory(dir=WORKSPACE / '.runtime') as scratch:
+            self.workspace = Path(scratch).resolve()
+            source = self.workspace / '分析目标下载地址/02/储存'
+            vault = self.workspace / '分析目标下载地址/02/分析结果'
+            metadata = [{'file': '未核整包.zip', 'bytes': 128, 'mtime_ns': 42}]
+            item = {'queue_item_id': 'one', 'resource_version_id': 'fixture-version',
+                    'source_id': 'fixture-source', 'source_revision': 'fixture-revision',
+                    'article_revision': 'arv_' + 'b' * 64,
+                    'range_manifest_ref': {'path': '_exchange/dsh/catalog/fixture.json', 'sha256': 'a' * 64}}
+            plan = {'batch_id': 'batch', 'order_revision': 1, 'confirmation_task_ref': {},
+                    'acquisition_scope': 'project_folder', 'items': [item]}
+            plan['confirmation_task_ref'] = self.write('_exchange/control/tasks/fixture.json', {'known': True})
+            self.write('_exchange/dsh/plans/batch.json', plan)
+            auth_ref = {'path': '_exchange/control/download-authorizations/one.json', 'sha256': 'a' * 64}
+            receipt_ref = {'path': '_exchange/dsh/download-receipts/one.json', 'sha256': 'b' * 64}
+            intake = {**self.receipt('local_intake', 'one', 'codex-course', 'matched'),
+                      **{field: item[field] for field in ('queue_item_id', 'resource_version_id', 'source_id',
+                                                         'source_revision', 'range_manifest_ref')},
+                      'local_project_id': 'project', 'batch_id': 'batch', 'accepted_order_revision': 1,
+                      'source_folder': '分析目标下载地址/02/储存/项目', 'files': metadata,
+                      'download_complete': True, 'analysis_ready': True,
+                      'download_authorization_ref': auth_ref, 'download_receipt_ref': receipt_ref}
+            self.write('_exchange/codex/intake/one.json', intake)
+            batch = self.write('整理结果/batch.json', {'source': str(source), 'vault': str(vault),
+                               'projects': [{'id': 'project', 'name': '项目', 'metadata': metadata}]})
+            registry = {'bindings': {'02': {'source': str(source), 'vault': str(vault),
+                        'manifest': str(self.workspace / batch['path'])}},
+                        'v4_handoff': {'plans': {'batch': plan}, 'intakes': {'one': intake}}}
+            verifier = Mock(side_effect=ValueError('没有已验证的整项落盘'))
+            recursive = Mock(side_effect=AssertionError('不得把母目录作为递归文件清单'))
+            checks = {**handoff, 'check_confirmation': Mock(), 'verify_intake_download': verifier, 'load_range': recursive}
+            self.assertEqual(verified_bindings(self.workspace, registry, checks), {})
+            verifier.assert_called_once_with(self.workspace, plan, item, intake)
+            recursive.assert_not_called()
 
 
 if __name__ == '__main__':

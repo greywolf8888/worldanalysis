@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from workspace_paths import (
-    CATALOG_CHECKPOINT_SCHEMA, CATALOG_DETAILS_SCHEMA, CLOUD_DESTINATION, INPUT, LEGACY_VERSION,
+    CATALOG_CHECKPOINT_SCHEMA, CATALOG_DETAILS_SCHEMA, CLOUD_DESTINATION, INPUT, LEGACY_VERSION, UNIFIED_INTAKE_LAYOUT,
     PATH_CONFIG, REGISTRY, activate_version, cloud_destination, job_target, path_bindings,
     preflight, reader_roots, rollback_version, save_version, snapshot,
 )
@@ -132,9 +132,9 @@ class WorkspacePathsTest(unittest.TestCase):
             saved = save_version(proposal, workspace=self.workspace, revision=preview["revision"],
                                  proposal_id=preview["proposal_id"])
             info = saved["path_config"]["versions"][0]
-            self.assertEqual(set(info["blocked_roles"]), set(proposal))
+            self.assertEqual(set(info["blocked_roles"]), {"delivery_vault"})
             before = (self.workspace / PATH_CONFIG).read_bytes()
-            with self.assertRaisesRegex(ValueError, "正式批次仍使用原收件根"):
+            with self.assertRaisesRegex(ValueError, "正式批次仍使用已签收的教材位置"):
                 activate_version(info["version_id"], workspace=self.workspace, revision=saved["revision"])
             self.assertEqual((self.workspace / PATH_CONFIG).read_bytes(), before)
 
@@ -151,6 +151,25 @@ class WorkspacePathsTest(unittest.TestCase):
             (target / "pipeline-runs.sqlite3").write_bytes(b"")
             with self.assertRaisesRegex(ValueError, "请先准备采集目录"):
                 activate_version(version, workspace=self.workspace, revision=saved["revision"])
+
+    def test_unified_intake_only_switch_preserves_historical_layout(self):
+        relative = INPUT / '储存'
+        target = self.workspace / relative
+        target.mkdir()
+        original_registry = self.registry.read_bytes()
+        proposal = {'intake': relative.as_posix()}
+        preview = self.verify(proposal)
+        saved = save_version(proposal, workspace=self.workspace, revision=preview['revision'], proposal_id=preview['proposal_id'])
+        legacy = path_bindings(workspace=self.workspace)
+        self.assertNotIn('intake_layout', legacy)
+        active = activate_version(saved['saved_version_id'], workspace=self.workspace, revision=saved['revision'])
+        pinned = path_bindings(workspace=self.workspace)
+        self.assertEqual(pinned['paths']['intake'], target.as_posix())
+        self.assertEqual(pinned['intake_layout'], UNIFIED_INTAKE_LAYOUT)
+        rollback_version(workspace=self.workspace, revision=active['revision'])
+        self.assertEqual(path_bindings(workspace=self.workspace), legacy)
+        self.assertEqual(path_bindings(workspace=self.workspace, version_id=pinned['version_id']), pinned)
+        self.assertEqual(self.registry.read_bytes(), original_registry)
 
     def test_catalog_activation_rejects_header_only_data_and_uses_readable_copy(self):
         target = self.workspace / "候选采集目录"
@@ -181,6 +200,36 @@ class WorkspacePathsTest(unittest.TestCase):
             self.assertEqual(path_bindings(workspace=self.workspace)["paths"]["catalog_data"], target.as_posix())
             self.assertEqual(rollback_version(workspace=self.workspace, revision=active["revision"])
                              ["path_config"]["active_version_id"], LEGACY_VERSION)
+
+    def test_formal_analysis_work_uses_real_default_and_pinned_future_directory(self):
+        default = self.workspace / "整理结果/课程教材"
+        default.mkdir()
+        self.assertEqual(job_target("analysis_work", workspace=self.workspace, name="原名"), default / "原名")
+        target = self.workspace / "整理结果/未来工作"
+        target.mkdir()
+        proposal = {"analysis_work": target.as_posix()}
+        with patch("workspace_paths.BASE", self.workspace):
+            outside = self.workspace / "越出整理结果"
+            outside.mkdir()
+            invalid = {"analysis_work": outside.as_posix()}
+            rejected = self.verify(invalid)
+            blocked = save_version(invalid, workspace=self.workspace, revision=rejected["revision"],
+                                   proposal_id=rejected["proposal_id"])
+            with self.assertRaisesRegex(ValueError, "需要位于项目整理结果"):
+                activate_version(blocked["saved_version_id"], workspace=self.workspace, revision=blocked["revision"])
+            preview = self.verify(proposal)
+            saved = save_version(proposal, workspace=self.workspace, revision=preview["revision"],
+                                 proposal_id=preview["proposal_id"])
+            version = saved["saved_version_id"]
+            active = activate_version(version, workspace=self.workspace, revision=saved["revision"])
+            self.assertEqual(active["path_config"]["paths"]["analysis_work"], target.as_posix())
+            self.assertEqual(job_target("analysis_work", workspace=self.workspace, name="原名"), target / "原名")
+            rollback_version(workspace=self.workspace, revision=active["revision"])
+        self.assertEqual(job_target("analysis_work", workspace=self.workspace, name="原名"), default / "原名")
+        self.assertEqual(job_target("analysis_work", workspace=self.workspace, version_id=version, name="原名"),
+                         target / "原名")
+        self.assertFalse((target / "原名").exists())
+        self.assertFalse((default / "原名").exists())
 
     def test_new_cloud_requests_read_one_configured_root(self):
         self.assertEqual(cloud_destination(self.workspace), CLOUD_DESTINATION)

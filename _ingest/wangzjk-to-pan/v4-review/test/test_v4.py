@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from urllib.parse import urlencode
-from catalog_model import CATEGORIES, Library, Wangzjk, digest, exact_root_fact, safe_image
+from catalog_model import CATEGORIES, Library, Wangzjk, digest, exact_root_fact, open_index, safe_image
 from project_detail import blocks
 from server import Draft, make_server
 from v4_exchange import observation, review_execution_admission, selection_sha256, validate_confirmed_shape, validate_manifest
@@ -39,7 +39,7 @@ class Demo:
            'site_id':self.site_id,'site_label':self.site_label,'title':title,'category':'tools','category_label':CATEGORIES['tools'],
            'published_at':'2026-11-01','url':None,'excerpt':'隔离合成数据','cover':None,'detail_state':'demo','status':'observed','status_label':'演示不可执行','selectable':n!=17,
            'blocked_reason':'demo=true · execution_allowed=false','scope':'unknown','keywords':[],'source_categories':[], 'blocks':[{'kind':'text','text':'仅正文检索标记'}],
-           'sources':[{'site_id':self.site_id,'article_id':article_id,'article_revision':'arv_'+key,'title':title}], 'roots':[],'operations':[],'observed_at':None,'demo':True,'execution_allowed':False}
+           'sources':[{'site_id':self.site_id,'article_id':article_id,'title':title}], 'roots':[],'operations':[],'observed_at':None,'demo':True,'execution_allowed':False}
         return r
     def resolve_resource_ranges(self,article_id):return []
     def checkpoint(self):return {'demo':True,'execution_allowed':False,'site_id':self.site_id}
@@ -63,20 +63,12 @@ class IdentityAndProjection(unittest.TestCase):
         image=BASE+'wp-content/uploads/public.jpeg';raw='<p>首段</p><img src="'+image+'" onerror="exec()"><img src="https://evil.invalid/a.png"><script>bad()</script><div hidden>不该出现</div><a href="https://pan.baidu.com/s/NO_LEAK">压缩密码 ABCD</a><p>访问码:abcd 尾段</p>'
         r=blocks(raw); self.assertEqual([x['kind'] for x in r],['text','image','text']);self.assertNotIn('abcd',json.dumps(r));self.assertNotIn('NO_LEAK',json.dumps(r));self.assertIsNone(safe_image(image+'?call=x'))
     def test_protected_body_stays_out(self):self.assertIsNone(blocks('<p>登录后查看全文</p><p>受限原文</p>'))
-    def test_catalog_observation_keeps_body_search_but_omits_credentials(self):
-        library = Library([Demo()])
-        library.snapshot_id = 'synthetic-review'
-        library.meta = {'totals': {'articles': 32}}
-        library.provenance = {}
-        snapshot = observation(library, 'v4-self-test')
-        self.assertEqual(snapshot['totals']['articles'], 32)
-        self.assertEqual(len(snapshot['items']), 32)
-        self.assertFalse(snapshot['execution_allowed'])
-        rendered = json.dumps(snapshot, ensure_ascii=False)
-        self.assertNotIn('https://pan.baidu.com/s/', rendered)
-        self.assertNotIn('account_ref', rendered)
-        target = next(iter(library.by_id))
-        self.assertIn(target, {row['id'] for row in library.match({'q': '仅正文检索标记'}, set())})
+    def test_public_real_catalogue_totals_and_body_search(self):
+        lib=open_index(); x=observation(lib,'v4-self-test'); self.assertEqual(x['totals']['articles'],1729+(lib.discovery or {}).get('new_articles',0));self.assertEqual(x['totals']['operations'],1477)
+        rendered=json.dumps(x,ensure_ascii=False);self.assertNotIn('https://pan.baidu.com/s/',rendered);self.assertNotIn('account_ref',rendered);self.assertFalse(x['execution_allowed'])
+        r=next(z for z in lib.by_id.values() if z['article_id']=='166009');self.assertGreaterEqual(len(r['blocks']),4)
+        term=next(s for w in r['blocks'] if w['kind']=='text' for s in [w['text'][:6]] if len(s)==6 and s not in r['title'] and s not in r['excerpt'])
+        self.assertIn(r['id'],{v['id'] for v in lib.match({'q':term},set())})
 
 
 class UserDraft(unittest.TestCase):

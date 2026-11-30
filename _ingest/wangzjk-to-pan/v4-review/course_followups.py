@@ -96,13 +96,20 @@ def verified_bindings(workspace, registry, handoff):
                 if (workspace_file(workspace, intake['source_folder']) != folder
                         or files != intake['files']):
                     continue
-                scope, shapes = handoff['load_range'](workspace, item, local_shapes=True, require_dsh=True)
-                received = handoff['files_by_path'](files, local=True)
-                matching = [shape for shape in shapes if received and all(shape.get(name) == size
-                            for name, size in received.items())]
-                if (scope != 'recursive' or len(matching) != 1
-                        or (received == matching[0]) != intake['download_complete']):
-                    continue
+                if plan.get('acquisition_scope') == handoff.get('PROJECT_FOLDER', 'project_folder'):
+                    if not intake['analysis_ready'] or not intake.get('download_receipt_ref'):
+                        continue
+                    handoff['verify_intake_download'](workspace, plan, item, intake)
+                else:
+                    scope, shapes = handoff['load_range'](workspace, item, local_shapes=True, require_dsh=True)
+                    received = handoff['files_by_path'](files, local=True)
+                    matching = [shape for shape in shapes if received and all(shape.get(name) == size
+                                for name, size in received.items())]
+                    if (scope != 'recursive' or len(matching) != 1
+                            or (received == matching[0]) != intake['download_complete']):
+                        continue
+                    if intake.get('download_receipt_ref'):
+                        handoff['verify_intake_download'](workspace, plan, item, intake)
                 ref = item['range_manifest_ref']
                 manifest = read_json(workspace_file(workspace, ref['path']), ref)
                 keys = tuple(handoff['priority_article_keys'](item, manifest))

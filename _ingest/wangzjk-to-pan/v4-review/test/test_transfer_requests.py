@@ -3,18 +3,42 @@
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import runpy
 from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from catalog_model import Library, digest, source_key
-from server import make_server
+from catalog_model import Library, digest, now, source_key
+from production_bridge import LocalProjection
+from server import BASE, make_server
 from test_v4 import S, adapter, resource
-from transfer_requests import DECISIONS, RECEIPTS, RANGES, REQUESTS, TASKS, checked_selection, publish_authorized
-from transfer_requests import publish_record, read_record, request_status
+from transfer_requests import DECISIONS, DISPATCHES, RECEIPTS, RANGES, REQUESTS, TASKS, checked_selection, publish_authorized
+from transfer_requests import direct_scope_reply, publish_record, publish_scope_successor, ranked_task_id, read_record, request_status
+
+
+class DirectScopeReplyTests(unittest.TestCase):
+    def test_account_reply_is_separate_from_the_scope_instruction_and_must_match_recording_time(self):
+        choice = {"record_type": "user_current_dsh_account", "confirmed_at": "2026-11-30T02:00:10+08:00",
+                  "user_message_reference": "call_" + "a" * 32}
+        reply = {"scope_message": "msg_4a35e447-cc5a-4b91-af46-da262dea64fa", "scope_authorized_at": "2026-11-29T16:00:00Z",
+                 "account_message": "msg_dceccd7e-3336-4d13-a144-c8d836b1f1f0", "account_reply_at": "2026-11-29T18:00:00Z"}
+        account_ref = {"path": "_exchange/control/decisions/selection.json"}
+        with patch("transfer_requests.current_account_selection") as select, \
+                patch("transfer_requests.read_record", return_value=(choice, account_ref)):
+            args = (Path.cwd(), account_ref, {"path": "original"})
+            self.assertEqual(direct_scope_reply(*args, reply, session="session"), "codex_direct_user_scope:call_" + "a" * 32)
+            select.assert_called_once_with(*args, session="session")
+            with self.assertRaises(ValueError):
+                direct_scope_reply(*args, {**reply, "account_message": reply["scope_message"]}, session="session")
+            with self.assertRaises(ValueError):
+                direct_scope_reply(*args, {**reply, "account_reply_at": "2026-11-29T17:45:00Z"}, session="session")
+            choice["record_type"] = "dsh_account_continuity"
+            with self.assertRaisesRegex(ValueError, "账号延续不能替代"):
+                direct_scope_reply(*args, reply, session="session")
 
 
 class TransferRequestsTests(unittest.TestCase):
@@ -24,7 +48,10 @@ class TransferRequestsTests(unittest.TestCase):
         self.root = Path(scratch.name).resolve()
         self.lib = Library([adapter([resource(1101)], [])])
         self.lib.snapshot_id = "a" * 64
-        self.local = SimpleNamespace(crawl={"global_holds": ["platform:baidu"]})
+        self.local = LocalProjection(self.lib, load=lambda: {
+            "projection_status": "partial", "observed_at": None, "projects": [],
+        })
+        self.local.crawl = {"global_holds": ["platform:baidu"]}
         self.http = None
         self.start_server()
         self.addCleanup(self.stop_server)
@@ -35,6 +62,7 @@ class TransferRequestsTests(unittest.TestCase):
         self.input = {"revision": 1, "snapshot_id": self.lib.snapshot_id, "order_mode": "strict"}
 
     def start_server(self):
+        self.local.lib = self.lib
         self.http = make_server(self.lib, self.root / "draft.sqlite", 0, local=self.local,
                                 path_workspace=self.root, enable_confirmation=True)
         self.thread = Thread(target=self.http.serve_forever, daemon=True)
@@ -72,9 +100,39 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertFalse((self.root / TASKS / f"{ticket}.json").exists())
         self.stop_server()
         self.start_server()
-        self.assertEqual(self.request("/api/confirm?request_id=" + ticket), (200, accepted))
+        details = {**accepted, "batch_items": [{
+            "item_rank": 1, "resource_version_id": self.site, "title": self.lib.by_id[self.site]["title"],
+            "phase": "checking", "folders": {},
+        }], "open_folder_available": False}
+        self.assertEqual(self.request("/api/confirm?request_id=" + ticket), (200, details))
+        self.assertEqual(self.request("/api/confirm?order_mode=strict"), (200, details))
+        self.assertEqual(self.request("/api/confirm?order_mode=recover"), (200, details))
+        self.assertEqual(accepted["order_mode"], "strict")
+        self.assertIsNone(self.request("/api/confirm?order_mode=ready_ordered")[1]["request_id"])
         self.assertEqual(self.request("/api/confirm", self.input), (202, accepted))
         self.assertEqual(len(list((self.root / REQUESTS).glob("*.json"))), 1)
+
+    def test_service_repairs_interrupted_submission_but_does_not_repeat_unknown_send(self):
+        _, submitted = self.request("/api/confirm", self.input)
+        request_id, scope_id = submitted["request_id"], submitted["scope_id"]
+        _, original = read_record(self.root, TASKS, scope_id)
+        (self.root / TASKS / (scope_id + ".json")).unlink()
+        self.stop_server()
+        self.start_server()
+        self.http.transfer_desktop_enabled = True
+        with patch.object(self.http, "start_transfer_worker") as dispatch:
+            self.http.recover_transfer_dispatch()
+            dispatch.assert_called_once_with(request_id, "readback", scope_id)
+            _, restored = read_record(self.root, TASKS, scope_id)
+            self.assertEqual(restored, original)
+            attempt_path = self.root / DISPATCHES / (scope_id + ".attempt.json")
+            attempt_path.parent.mkdir(parents=True)
+            attempt_path.write_text(json.dumps({"taskId": scope_id, "sha256": restored["sha256"],
+                                                "kind": "dedicated_transfer_readback", "sessionId": "known"}),
+                                    encoding="utf-8")
+            self.http.recover_transfer_dispatch()
+            dispatch.assert_called_once()
+        self.assertEqual(request_status(self.root, request_id)["state"], "reconcile_required")
 
     def test_browsers_cannot_claim_operator_authority_or_submit_stale_choices(self):
         self.assertEqual(self.request("/api/confirm", self.input, origin="http://other.invalid")[0], 403)
@@ -83,6 +141,381 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(self.request("/api/confirm", {**self.input, "revision": 0})[0], 409)
         self.assertEqual(self.request("/api/confirm", {**self.input, "snapshot_id": "b" * 64})[0], 409)
         self.assertFalse((self.root / REQUESTS).exists())
+
+    def test_open_folder_uses_only_the_current_project_selector(self):
+        _, accepted = self.request("/api/confirm", self.input)
+        route = "/api/confirm/open-folder"
+        selector = {"request_id": accepted["request_id"], "item_rank": 1, "area": "source"}
+        bound = self.root / "pinned-project"
+        with patch("server.os.startfile", create=True) as open_folder:
+            self.assertEqual(self.request(route, selector, origin="http://other.invalid")[0], 403)
+            self.assertEqual(self.request(route, {**selector, "path": str(bound)})[0], 400)
+            self.assertEqual(self.request(route, {**selector, "area": str(bound)})[0], 400)
+            self.assertEqual(self.request(route, selector)[0], 403)
+            open_folder.assert_not_called()
+            if os.name != "nt":
+                return
+            with patch.object(self.http, "path_workspace", BASE), patch("server.read_record", return_value=({}, {})), \
+                    patch.object(self.local, "batch_folder", return_value=bound) as verify:
+                self.assertEqual(self.request(route, selector), (200, {"opened": True}))
+                verify.assert_called_once_with(BASE, {}, 1, "source")
+                open_folder.assert_called_once_with(str(bound), "explore")
+
+    def test_batch_pause_survives_restart_and_resumes_only_the_original_eligible_task(self):
+        _, accepted = self.request("/api/confirm", self.input)
+        request_id, scope_id = accepted["request_id"], accepted["scope_id"]
+        self.http.transfer_desktop_enabled = True
+        route = "/api/confirm/continuation"
+        query = "/api/confirm?request_id=" + request_id
+        original_scope, original_ref = read_record(self.root, TASKS, scope_id)
+        control = self.request(query)[1]["batch_control"]
+        pause = {"request_id": request_id, "action": "pause", "expected": control["expected"]}
+        self.assertEqual(self.request(route, pause, fetch_site="cross-site")[0], 403)
+        self.assertEqual(self.request(route, pause)[0], 200)
+        self.assertEqual(self.request(route, pause)[0], 409)
+
+        self.stop_server()
+        self.start_server()
+        self.http.transfer_desktop_enabled = True
+        status = self.request(query)[1]
+        self.assertTrue(status["batch_control"]["paused"])
+        self.assertFalse(status["desktop_available"])
+        with patch.object(self.http, "start_transfer_worker") as start:
+            self.http.recover_transfer_dispatch()
+            self.assertEqual(self.request("/api/confirm/desktop", {
+                "request_id": request_id, "action": "readback", "scope_id": scope_id,
+            })[0], 409)
+            start.assert_not_called()
+            resume = {**pause, "action": "resume", "expected": status["batch_control"]["expected"]}
+            self.assertEqual(self.request(route, resume)[0], 200)
+            self.assertEqual(self.request(route, resume)[0], 409)
+            self.local.crawl["global_holds"].append("site")
+            self.http.recover_transfer_dispatch()
+            start.assert_not_called()
+            self.local.crawl["global_holds"].remove("site")
+            self.http.recover_transfer_dispatch()
+            start.assert_called_once_with(request_id, "readback", scope_id)
+        self.assertEqual(read_record(self.root, TASKS, scope_id), (original_scope, original_ref))
+        self.assertEqual(self.local.crawl["global_holds"], ["platform:baidu"])
+
+    def test_inflight_attempt_is_visible_during_pause_and_never_replayed_on_resume(self):
+        _, accepted = self.request("/api/confirm", self.input)
+        request_id, scope_id = accepted["request_id"], accepted["scope_id"]
+        self.http.transfer_desktop_enabled = True
+        query = "/api/confirm?request_id=" + request_id
+        route = "/api/confirm/continuation"
+        control = self.request(query)[1]["batch_control"]
+        self.assertEqual(self.request(route, {
+            "request_id": request_id, "action": "pause", "expected": control["expected"],
+        })[0], 200)
+        before_attempt = self.request(query)[1]["batch_control"]["expected"]
+        _, scope_ref = read_record(self.root, TASKS, scope_id)
+        attempt = self.root / DISPATCHES / (scope_id + ".attempt.json")
+        attempt.parent.mkdir(parents=True)
+        attempt.write_text(json.dumps({
+            "taskId": scope_id, "sha256": scope_ref["sha256"], "sessionId": "memory-only",
+        }), encoding="utf-8")
+        status = self.request(query)[1]
+        self.assertEqual(status["state"], "reconcile_required")
+        self.assertTrue(status["batch_control"]["paused"])
+        resume = {"request_id": request_id, "action": "resume", "expected": before_attempt}
+        self.assertEqual(self.request(route, resume)[0], 409)
+        resume["expected"] = status["batch_control"]["expected"]
+        self.assertEqual(self.request(route, resume)[0], 200)
+        with patch.object(self.http, "start_transfer_worker") as start:
+            self.http.recover_transfer_dispatch()
+            start.assert_not_called()
+        self.assertEqual(self.request(query)[1]["state"], "reconcile_required")
+
+    def test_baidu_pause_accepts_only_local_notification_and_rejects_forgery(self):
+        from unittest.mock import patch
+
+        _, accepted = self.request("/api/confirm", self.input)
+        ticket = accepted["request_id"]
+        self.http.transfer_desktop_enabled = True
+        route = "/api/confirm/desktop"
+        body = {"request_id": ticket, "action": "readback"}
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request(route, body, origin="http://other.invalid")[0], 403)
+            self.assertEqual(self.request(route, {**body, "confirmed": True})[0], 400)
+            self.assertEqual(self.request(route, {**body, "action": "approve"})[0], 409)
+            self.assertEqual(self.request(route, {**body, "action": "dispatch"})[0], 409)
+            self.local.crawl["global_holds"].append("site")
+            self.assertEqual(self.request(route, body)[0], 409)
+            spawn.assert_not_called()
+            self.local.crawl["global_holds"].remove("site")
+            self.assertTrue(self.request("/api/confirm?order_mode=strict")[1]["desktop_available"])
+            self.assertEqual(self.request(route, body)[0], 202)
+            self.assertEqual(spawn.call_args.args[0][-2:], ["desktop-readback", ticket])
+        self.assertFalse((self.root / DECISIONS).exists())
+
+    def test_saved_request_recovers_through_unrelated_catalog_changes_and_blocks_drift(self):
+        from unittest.mock import patch
+
+        _, accepted = self.request("/api/confirm", self.input)
+        ticket = accepted["request_id"]
+        self.http.transfer_desktop_enabled = True
+        self.lib.snapshot_id = "c" * 64
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertEqual(status["request_id"], ticket)
+        self.assertTrue(status["desktop_available"])
+        self.assertEqual(self.request("/api/confirm", {**self.input, "snapshot_id": self.lib.snapshot_id}), (202, accepted))
+        self.assertEqual(len(list((self.root / REQUESTS).glob("*.json"))), 1)
+        self.lib.by_id[self.site]["article_revision"] = "new-revision"
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertEqual(status["request_id"], ticket)
+        self.assertEqual(status["desktop_block"], "selection_changed")
+        self.assertFalse(status["desktop_available"])
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request("/api/confirm/desktop", {"request_id": ticket, "action": "readback"})[0], 409)
+            spawn.assert_not_called()
+
+    def test_saved_ranked_review_retains_delivered_head_without_admitting_a_new_ineligible_rank(self):
+        self.stop_server()
+        self.lib = Library([adapter([resource(1101), resource(1102, S + "_TAIL")], [])])
+        self.lib.snapshot_id = self.input["snapshot_id"]
+        self.start_server()
+        tail = next(key for key, row in self.lib.by_id.items() if row["article_id"] == "1102")
+        self.assertEqual(self.request("/api/draft", {"action": "toggle", "id": tail, "selected": True, "revision": 1})[0], 200)
+        status, created = self.request("/api/confirm", {**self.input, "revision": 2})
+        self.assertEqual(status, 202)
+        parent = created["request_id"]
+        request, request_ref = read_record(self.root, REQUESTS, parent)
+        head = request["items"][0]["resource_version_id"]
+        item_id = request["items"][0]["queue_item_id"]
+        child = ranked_task_id(parent, 1)
+        draft = self.http.snapshot.get()[1]
+        self.lib.by_id[head]["requestable"] = False
+        self.http.transfer_desktop_enabled = True
+        scope = {"inputs": {"item_rank": 1, "acquisition_scope": "project_folder"}}
+        first = {**created, "state": "execution_response_received", "active_item_rank": 1, "active_task_id": child}
+        receipt_ref = {"path": "_exchange/dsh/download-receipts/mock.json", "sha256": "d" * 64}
+        auth_ref = {"path": "_exchange/control/download-authorizations/mock.json", "sha256": "e" * 64}
+        ready = Mock(return_value=False)
+        with (patch("server.current_scope", return_value=(created["scope_id"], scope, {})),
+              patch("server.transfer_status", return_value=first),
+              patch("server.delivery_helper", return_value={"ranked_delivery_ready": ready}),
+              patch.object(self.http, "start_transfer_worker") as worker):
+            self.http.recover_transfer_dispatch()
+            worker.assert_not_called()
+            ready.assert_not_called()
+            publish_record(self.root, "_exchange/codex/intake/", item_id, {
+                "record_id": item_id, "queue_item_id": item_id, "record_type": "local_intake", "producer": "codex-course",
+                "state": "matched", "batch_id": child, "resource_version_id": head, "download_complete": True,
+                "analysis_ready": True, "download_authorization_ref": auth_ref, "download_receipt_ref": receipt_ref})
+            self.assertIsNone(draft.saved_review(request, self.root))
+            self.assertIsNotNone(draft.saved_review(request, self.root, include_received=True))
+            self.http.recover_transfer_dispatch()
+            ready.assert_called_once_with(self.root, request_ref, 1)
+            worker.assert_not_called()
+            ready.return_value = True
+            self.http.recover_transfer_dispatch()
+            worker.assert_called_once_with(parent, "advance_project_folder")
+        proof = {"path": f"_exchange/codex/ranked-deliveries/{parent}-rank-1.json", "sha256": "1" * 64}
+        successor = {"inputs": {"item_rank": 2, "acquisition_scope": "project_folder", "previous_delivery_ref": proof}}
+        with (patch("server.current_scope", return_value=("successor", successor, {})),
+              patch("server.verified_previous_step", return_value=True) as verified):
+            self.assertIsNotNone(draft.saved_review(request, self.root))
+            verified.assert_called_once_with(self.root, request, request_ref, 2, successor["inputs"])
+            draft.mutate({"action":"clear", "revision":2})
+            self.assertIsNotNone(draft.saved_review(request, self.root))
+            self.lib.by_id[tail]["requestable"] = False
+            self.assertIsNone(draft.saved_review(request, self.root))
+            self.lib.by_id[tail]["requestable"] = True
+            self.lib.by_id[head]["article_revision"] = "other-revision"
+            self.assertIsNone(draft.saved_review(request, self.root))
+
+    def test_make_textbooks_freezes_unified_root_and_dispatches_exact_first_parent(self):
+        from workspace_paths import UNIFIED_INTAKE_LAYOUT
+
+        root = self.root / "unified"
+        root.mkdir()
+        fields = {**self.input, "order_mode": "strict", "transport_first": True}
+        binding = {"version_id": "a" * 64, "paths": {"intake": str(root)}, "intake_layout": UNIFIED_INTAKE_LAYOUT}
+        with patch("workspace_paths.path_bindings", return_value=binding):
+            code, report = self.request("/api/confirm", fields)
+        self.assertEqual(code, 202)
+        request, ref = read_record(self.root, REQUESTS, report["request_id"])
+        self.assertTrue(request["transport_first"])
+        self.assertEqual(request["intake_binding"], {
+            "version_id": binding["version_id"], "root": "unified", "layout": UNIFIED_INTAKE_LAYOUT})
+        scope, _ = read_record(self.root, TASKS, report["scope_id"])
+        self.assertEqual(scope["inputs"], {"kind": "dedicated_transfer_readback", "transfer_request_ref": ref,
+                                          "item_rank": 1, "acquisition_scope": "project_folder"})
+        self.assertFalse(scope["execution_allowed"])
+        with patch("workspace_paths.path_bindings") as changed_paths:
+            repeated, same = self.request("/api/confirm", fields)
+            changed_paths.assert_not_called()
+        self.assertEqual((repeated, same["request_id"]), (202, report["request_id"]))
+
+    def test_original_dispatch_records_recovered_without_notification_retry(self):
+        from unittest.mock import patch
+
+        _, accepted = self.request("/api/confirm", self.input)
+        ticket = accepted["request_id"]
+        scope_id = ticket + "-scope"
+        _, ref = read_record(self.root, TASKS, scope_id)
+        self.http.transfer_desktop_enabled = True
+        dispatches = self.root / DISPATCHES
+        dispatches.mkdir(parents=True)
+        first = {"taskId": scope_id, "sha256": ref["sha256"], "kind": "dedicated_transfer_readback",
+                 "sessionId": "session-11111111-1111-4111-8111-111111111111"}
+        (dispatches / (scope_id + ".attempt.json")).write_text(json.dumps(first), encoding="utf-8")
+        route = "/api/confirm/desktop"
+        body = {"request_id": ticket, "action": "readback"}
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request("/api/confirm?order_mode=strict")[1]["state"], "reconcile_required")
+            self.assertEqual(self.request(route, body)[0], 409)
+            (dispatches / (scope_id + ".accepted.json")).write_text(json.dumps({**first, "accepted": True}), encoding="utf-8")
+            status = self.request("/api/confirm?order_mode=strict")[1]
+            self.assertEqual(status["state"], "notification_accepted")
+            self.assertFalse(status["desktop_available"])
+            self.assertEqual(self.request(route, body)[0], 409)
+            spawn.assert_not_called()
+        self.assertFalse((self.root / DECISIONS).exists())
+
+    def test_followup_uses_one_new_scope_with_immutable_ancestry(self):
+        from unittest.mock import patch
+
+        _, saved = self.request("/api/confirm", self.input)
+        ticket = saved["request_id"]
+        scope = saved["scope_id"]
+        request, request_ref = read_record(self.root, REQUESTS, ticket)
+        _, scope_ref = read_record(self.root, TASKS, scope)
+        session = "session-11111111-1111-4111-8111-111111111111"
+        dispatch = {"taskId": scope, "sha256": scope_ref["sha256"], "kind": "dedicated_transfer_readback",
+                    "sessionId": session}
+        dispatches = self.root / DISPATCHES
+        dispatches.mkdir(parents=True)
+        (dispatches / (scope + ".attempt.json")).write_text(json.dumps(dispatch), encoding="utf-8")
+        proof = {"transfer_request_ref": request_ref, "observed_at": now(), "cloud_submissions": 0,
+                 "item_results": [{**request["items"][0], "status": "ordinary_access_code_required",
+                                   "security_verification_visible": False}]}
+        receipt = {"producer": "dsh", "record_type": "dsh_receipt", "task_id": scope, "state": "needs_followup",
+                   "execution_allowed": False, "session_id": session, "task_sha256": scope_ref["sha256"],
+                   "result": {"dedicated_transfer_readback": proof}}
+        receipt_ref = publish_record(self.root, RECEIPTS, scope, receipt)
+        self.http.transfer_desktop_enabled = True
+        route = "/api/confirm/desktop"
+        body = {"request_id": ticket, "action": "continue_readback", "scope_id": scope}
+        self.assertEqual(self.request(route, body)[0], 409)
+        (dispatches / (scope + ".accepted.json")).write_text(json.dumps({**dispatch, "accepted": True}), encoding="utf-8")
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertEqual(status["scope_blockers"], {"access_code_required": 1})
+        self.assertTrue(status["scope_can_continue"])
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request(route, body)[0], 202)
+            self.assertEqual(spawn.call_args.args[0][-3:], ["desktop-continue_readback", ticket, scope])
+        self.http.transfer_worker = None
+        successor = publish_scope_successor(self.root, ticket, scope)
+        self.assertEqual(read_record(self.root, RECEIPTS, scope), (receipt, receipt_ref))
+        task, successor_ref = read_record(self.root, TASKS, successor)
+        self.assertEqual(task["inputs"]["transfer_request_ref"], request_ref)
+        self.assertFalse(task["execution_allowed"])
+        self.assertIsNone(task["authorization_ref"])
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertEqual((status["request_id"], status["scope_id"]), (ticket, successor))
+        self.assertEqual(status["state"], "await_dsh_scope")
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request(route, body)[0], 409)
+            self.assertEqual(self.request(route, {**body, "action": "readback"})[0], 409)
+            spawn.assert_not_called()
+        later = {**dispatch, "taskId": successor, "sha256": successor_ref["sha256"]}
+        (dispatches / (successor + ".attempt.json")).write_text(json.dumps(later), encoding="utf-8")
+        self.assertEqual(self.request("/api/confirm?order_mode=strict")[1]["state"], "reconcile_required")
+        with self.assertRaisesRegex(ValueError, "不能续核"):
+            publish_scope_successor(self.root, ticket, successor)
+        (dispatches / (successor + ".accepted.json")).write_text(json.dumps({**later, "accepted": True}), encoding="utf-8")
+        unavailable = {**proof, "protected_tools": {"dsh_worldanalysis_open_share_published": False},
+                       "item_results": [{**request["items"][0], "status": "protected_tool_unavailable"}]}
+        publish_record(self.root, RECEIPTS, successor, {**receipt, "task_id": successor,
+                       "task_sha256": successor_ref["sha256"],
+                       "result": {"dedicated_transfer_readback": unavailable}})
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertEqual(status["scope_blockers"], {"protected_tool_unavailable": 1})
+        self.assertTrue(status["scope_can_continue"])
+        with self.assertRaisesRegex(ValueError, "原申请顺序"):
+            publish_scope_successor(self.root, ticket, successor, item_rank=2)
+        focused = publish_scope_successor(self.root, ticket, successor, item_rank=1)
+        row, focused_ref = read_record(self.root, TASKS, focused)
+        self.assertEqual(row["inputs"]["item_rank"], 1)
+        self.assertEqual(row["inputs"]["transfer_request_ref"], request_ref)
+        self.assertEqual(self.request("/api/confirm?order_mode=strict")[1]["scope_id"], focused)
+        focus_dispatch = {**dispatch, "taskId": focused, "sha256": focused_ref["sha256"]}
+        for tag, data in [("attempt", focus_dispatch), ("accepted", {**focus_dispatch, "accepted": True})]:
+            (dispatches / f"{focused}.{tag}.json").write_text(json.dumps(data), encoding="utf-8")
+        form_blocked = {**proof, "item_results": [{**proof["item_results"][0],
+                                                   "status": "protected_share_form_unverified"}]}
+        publish_record(self.root, RECEIPTS, focused, {**receipt, "task_id": focused,
+                       "task_sha256": focused_ref["sha256"],
+                       "result": {"dedicated_transfer_readback": form_blocked}})
+        self.assertEqual(self.request("/api/confirm?order_mode=strict")[1]["scope_blockers"], {"share_form_unverified": 1})
+        inherited = publish_scope_successor(self.root, ticket, focused)
+        inherited_task, inherited_ref = read_record(self.root, TASKS, inherited)
+        self.assertEqual(inherited_task["inputs"], row["inputs"])
+        inherited_dispatch = {**dispatch, "taskId": inherited, "sha256": inherited_ref["sha256"]}
+        for tag, data in [("attempt", inherited_dispatch), ("accepted", {**inherited_dispatch, "accepted": True})]:
+            (dispatches / f"{inherited}.{tag}.json").write_text(json.dumps(data), encoding="utf-8")
+        missing_sizes = {**proof, "item_results": [{**proof["item_results"][0],
+                         "status": "share_readable_exact_bytes_unavailable", "share_file_list_visible": True,
+                         "ordinary_access_code_succeeded_by_readback": True, "recursive_file_count": 11,
+                         "rounded_file_count": 6, "exact_file_count": 5}]}
+        publish_record(self.root, RECEIPTS, inherited, {**receipt, "task_id": inherited,
+                       "task_sha256": inherited_ref["sha256"],
+                       "result": {"dedicated_transfer_readback": missing_sizes}})
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertEqual(status["scope_progress"], {"project_folder_only": True})
+        self.assertNotIn("scope_can_continue", status)
+        parent = publish_scope_successor(self.root, ticket, inherited, project_folder=True)
+        parent_task, parent_ref = read_record(self.root, TASKS, parent)
+        self.assertEqual(parent_task["inputs"], {**row["inputs"], "acquisition_scope": "project_folder"})
+        parent_dispatch = {**dispatch, "taskId": parent, "sha256": parent_ref["sha256"]}
+        for tag, data in [("attempt", parent_dispatch), ("accepted", {**parent_dispatch, "accepted": True})]:
+            (dispatches / f"{parent}.{tag}.json").write_text(json.dumps(data), encoding="utf-8")
+        expired = {**proof, "observed_at": "2026-01-01T00:00:00Z", "acquisition_scope": "project_folder",
+                   "item_results": [{**request["items"][0], "project_folder_visible": True,
+                                     "size_evidence": {"kind": "upper_bound_bytes", "bytes": 42}}]}
+        parent_receipt = {**receipt, "task_id": parent, "task_sha256": parent_ref["sha256"],
+                          "result": {"dedicated_transfer_readback": expired}}
+        saved_parent_receipt = publish_record(self.root, RECEIPTS, parent, parent_receipt)
+        status = self.request("/api/confirm?order_mode=strict")[1]
+        self.assertTrue(status["scope_project_folder_refresh"])
+        self.assertNotIn("scope_project_folder_reviewable", status)
+        renewed = publish_scope_successor(self.root, ticket, parent, project_folder=True)
+        self.assertNotEqual(renewed, parent)
+        self.assertEqual(read_record(self.root, TASKS, renewed)[0]["inputs"], parent_task["inputs"])
+        self.assertEqual(read_record(self.root, RECEIPTS, parent), (parent_receipt, saved_parent_receipt))
+        self.assertFalse((self.root / DECISIONS).exists())
+
+    def test_ranked_successor_consumes_delivery_and_keeps_original_request(self):
+        parent = "transfer-" + "b" * 40
+        original = {"order_mode": "strict", "draft_revision": 1, "snapshot_id": "f" * 64,
+                    "items": [{"item_rank": 1}, {"item_rank": 2}]}
+        request_ref = publish_record(self.root, REQUESTS, parent, original)
+        scope = parent + "-scope"
+        publish_record(self.root, TASKS, scope, {"inputs": {"kind": "dedicated_transfer_readback",
+                       "transfer_request_ref": request_ref, "item_rank": 1, "acquisition_scope": "project_folder"}})
+        initial = {"result": {"dedicated_transfer_readback": {"observed_at": now()}}}
+        initial_ref = publish_record(self.root, RECEIPTS, scope, initial)
+        child = ranked_task_id(parent, 1)
+        task = {"task_id": child, "execution_allowed": True, "target_session_id": "registered",
+                "inputs": {"request_item_rank": 1, "acquisition_scope": "project_folder", "transfer_request_ref": request_ref}}
+        task_ref = publish_record(self.root, TASKS, child, task)
+        publish_record(self.root, RECEIPTS, child, {"producer": "dsh", "record_type": "dsh_receipt", "task_id": child,
+                       "task_sha256": task_ref["sha256"], "session_id": "registered"})
+        proof = {"path": f"_exchange/codex/ranked-deliveries/{parent}-rank-1.json", "sha256": "d" * 64}
+        with patch("transfer_requests.verified_previous_delivery", return_value=False):
+            with self.assertRaisesRegex(ValueError, "前一项正式交付"):
+                publish_scope_successor(self.root, parent, scope, item_rank=2, project_folder=True, previous_delivery_ref=proof)
+        with patch("transfer_requests.verified_previous_delivery", side_effect=lambda workspace, ref, rank, checked:
+                   (workspace, ref, rank, checked) == (self.root, request_ref, 2, proof)):
+            advanced = publish_scope_successor(self.root, parent, scope, item_rank=2, project_folder=True, previous_delivery_ref=proof)
+            state = request_status(self.root, parent)
+            self.assertEqual((state["state"], state["active_item_rank"], state["scope_id"]), ("await_dsh_scope", 2, advanced))
+            with self.assertRaisesRegex(ValueError, "尚不能续核"):
+                publish_scope_successor(self.root, parent, scope, item_rank=2, project_folder=True, previous_delivery_ref=proof)
+        self.assertEqual(read_record(self.root, REQUESTS, parent), (original, request_ref))
+        self.assertEqual(read_record(self.root, RECEIPTS, scope), (initial, initial_ref))
 
     def test_member_scope_requires_one_trusted_bound_locator(self):
         from share_locations import ShareLocation
@@ -102,6 +535,8 @@ class TransferRequestsTests(unittest.TestCase):
             current_article({aid: {**article, "access_state": "needs_login"}}, {(site, aid): (bound,)}, item)
 
     def test_verified_scope_places_exact_existing_executor_task(self):
+        from unittest.mock import patch
+
         _, accepted = self.request("/api/confirm", self.input)
         ticket = accepted["request_id"]
         request, request_ref = read_record(self.root, REQUESTS, ticket)
@@ -122,7 +557,7 @@ class TransferRequestsTests(unittest.TestCase):
             "recursive_evidence": "normal_ui_exact_directory_listing",
         }
         manifest_ref = publish_record(self.root, RANGES, "scope-manifest", manifest)
-        proof = {"transfer_request_ref": request_ref, "target": target, "range_manifests": [manifest_ref],
+        proof = {"transfer_request_ref": request_ref, "target": target, "range_manifests": [manifest_ref], "observed_at": now(),
                  "capacity": {"minimum_free_bytes": 100, "remaining_bytes": 1000}}
         session = "session-11111111-1111-4111-8111-111111111111"
         receipt_ref = publish_record(self.root, RECEIPTS, scope["task_id"], {
@@ -132,6 +567,11 @@ class TransferRequestsTests(unittest.TestCase):
             "result": {"dedicated_transfer_readback": proof},
         })
         self.assertEqual(request_status(self.root, ticket)["state"], "scope_response_received")
+        self.http.transfer_desktop_enabled = True
+        self.assertEqual(self.request("/api/confirm?order_mode=strict")[1]["desktop_block"], "paused")
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request("/api/confirm/desktop", {"request_id": ticket, "action": "approve"})[0], 409)
+            spawn.assert_not_called()
         review = self.http.snapshot.get()[1].freeze({"revision": 1, "order_mode": "strict"})
         with self.assertRaisesRegex(ValueError, "当前请求或接收目录"):
             checked_selection(self.root, ticket, review, self.lib, (receipt_ref, proof), policy,
@@ -145,11 +585,15 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(plan["items"][0]["receive_target"], target)
         self.assertEqual(scope_facts[0]["bytes"], 12)
         workspace = Path(__file__).resolve().parents[4]
-        receiver = runpy.run_path(str(workspace / "_tools/course_production/handoff_order.py"))
+        receiver = runpy.run_path(str(workspace / ".runtime/course-production-worktree/_tools/course_production/handoff_order.py"))
         auth_path = Path(plan["authorization_ref"]["path"])
         publish_record(self.root, auth_path.parent.as_posix() + "/", auth_path.stem, authorization)
         self.assertEqual(receiver["check_confirmation"](self.root, plan), set())
         self.assertEqual(request_status(self.root, ticket)["state"], "authorized_for_dsh")
+        self.assertEqual(self.request("/api/confirm?order_mode=strict")[1]["desktop_block"], "paused")
+        with patch("server.subprocess.Popen") as spawn:
+            self.assertEqual(self.request("/api/confirm/desktop", {"request_id": ticket, "action": "dispatch"})[0], 409)
+            spawn.assert_not_called()
         (self.root / RECEIPTS / (scope["task_id"] + ".json")).write_text("{}\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "REFERENCE_BYTES_CHANGED"):
             policy.build_artifacts(official, root=self.root, expected_session=session)

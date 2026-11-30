@@ -15,8 +15,17 @@ ITEMS = {
     "result": "产物和验收",
     "recovery": "卡点和修正",
 }
+READER_CHECKS = {
+    "操作": ("reason", "input", "procedure", "result", "verification"),
+    "理论": ("concept", "reasoning", "condition", "example", "verification"),
+    "商业": ("audience", "method", "cost", "conversion", "condition"),
+    "素材与工具": ("purpose", "procedure", "result", "verification"),
+}
 IMAGE = re.compile(r"!\[[^\]\n]+\]\(([^)\n]+)\)")
 FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+COMMENT = re.compile(r"<!--[\s\S]*?-->")
+COLLAPSED = re.compile(r"^ {0,3}>[ \t]*\[![^\]\n]+\]-[^\n]*(?:\n[ \t]*>[^\n]*)*"
+                       r"|<details\b[^>]*>[\s\S]*?</details\s*>", re.M | re.I)
 
 
 def markdown_segments(body):
@@ -59,6 +68,67 @@ def chapters(body):
         if part is not None:
             part.append(line)
     return {title: "\n".join(lines) for title, lines in sections.items()}
+
+
+def reader_text(body, *, include_code=True):
+    return "".join(part if code else COMMENT.sub("", COLLAPSED.sub("", part))
+                   for code, part in markdown_segments(body) if include_code or not code)
+
+
+def reader_task_template():
+    return {"kind": "", "goal": "", "chapter": "", "checks": {}, "sources": [],
+            "core_inputs": [], "attachments": []}
+
+
+def validate_reader_task(body, task, companions):
+    """Locate the intended result and all usable inputs in the reader's chapter."""
+    from course_companions import course_file_references
+    from source_coverage import substantive_note
+
+    if (not isinstance(task, dict) or set(task) != set(reader_task_template())
+            or not isinstance(task["kind"], str) or task["kind"] not in READER_CHECKS):
+        raise ValueError("新版须登记与课程类型相符的一项主要学习成果")
+    section = chapters(body).get(task["chapter"], "") if isinstance(task["chapter"], str) else ""
+    visible = reader_text(section, include_code=False)
+    checks = task["checks"]
+    if (not visible or not substantive_note(task["goal"]) or not isinstance(checks, dict)
+            or checks.keys() != set(READER_CHECKS[task["kind"]])
+            or any(not substantive_note(value) or value not in visible for value in checks.values())
+            or len(set(checks.values())) != len(checks)):
+        raise ValueError("读者任务缺少该章节可见的输入、做法、例子或成果判断")
+    citations = [f" · {unescape(note)} · " for code, part in markdown_segments(section) if not code
+                 for note in re.findall(r"<!-- 段落出处 ([^\n]+?) -->", part)]
+
+    def cited(source):
+        return any(f" · {source} · " in note for note in citations)
+
+    sources = task["sources"]
+    if not isinstance(sources, list) or not sources or any(not substantive_note(source) or not cited(source) for source in sources):
+        raise ValueError("读者任务须定位该章节实际采用的原件出处")
+    links = set(course_file_references(visible))
+    inputs = task["core_inputs"]
+    if not isinstance(inputs, list) or task["kind"] in {"操作", "素材与工具"} and not inputs:
+        raise ValueError("操作及素材工具任务须登记读者真正需要的核心输入")
+    names = set()
+    copyable = reader_text(section)
+    for item in inputs:
+        if (not isinstance(item, dict) or set(item) != {"name", "mode", "value", "source"}
+                or any(not substantive_note(value) for value in item.values()) or item["name"] in names):
+            raise ValueError("核心输入须可复制或有可打开的配套，并绑定原件位置")
+        names.add(item["name"])
+        value = item["value"]
+        present = item["mode"] == "可复制" and value in copyable or item["mode"] == "课内文件" and value in links
+        if not present or not cited(item["source"]):
+            raise ValueError(f"读者缺少可使用的核心输入 {item['name']}")
+    attachments = task["attachments"]
+    if not isinstance(attachments, list) or any(not isinstance(row, dict) or set(row) != {"path", "use"}
+            or not substantive_note(row.get("path")) or not substantive_note(row.get("use"))
+            or row["path"] not in links for row in attachments):
+        raise ValueError("读者任务的必要附件须在使用章节有可打开入口和具体用途")
+    paths = {row["path"] for row in attachments}
+    if (len(paths) != len(attachments) or any(item["mode"] == "课内文件" and item["value"] not in paths for item in inputs)
+            or any(path.startswith("配套资料/") and path not in companions for path in paths)):
+        raise ValueError("读者任务的核心输入和必要附件须绑定同版可用文件")
 
 
 def validate_cases(body, cases):

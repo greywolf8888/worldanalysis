@@ -72,25 +72,33 @@ def exact_analysis(project):
 
 
 def present_notes(roots):
-    """Only scan the standard same-name note in each official library folder."""
+    """Scan same-name entries beside the original or classified course folder."""
     notes = {}
-    for root in roots:
+
+    def visit(root, parent, grouped=False):
         try:
-            folders = tuple(root.iterdir())
+            folders = tuple(parent.iterdir())
         except OSError:
-            continue
+            return
         for folder in folders:
             name = folder.name
-            if name.startswith(('.', '00 ')):
+            if name.startswith(('.', '00 ')) or not folder.is_dir() or folder.is_symlink() or folder.is_junction():
                 continue
             path = folder / '课件' / f'{name}.md'
             note = file_inside(str(path), (root,))
             if note:
                 try:
-                    if 0 < note.stat().st_size:
+                    with note.open('rb') as stream:
+                        first = stream.readline(4096)
+                    if first and first.removeprefix(b'\xef\xbb\xbf').rstrip(b'\r\n') != b'<!-- Worldanalysis:course-entry-redirect -->':
                         notes[note] = name
                 except OSError:
                     continue
+            elif not grouped:
+                visit(root, folder, grouped=True)
+
+    for root in roots:
+        visit(root, root)
     return notes
 
 

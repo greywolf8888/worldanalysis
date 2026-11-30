@@ -457,6 +457,15 @@ class CourseProductionTest(unittest.TestCase):
             scope.update(decision="通过", coverage_observation="隔离夹具已核对收到的原始教学录屏和配套内容")
             for row in scope["teaching"] + scope["gaps"] + scope["resolutions"]:
                 row.update(decision="通过", review_observation="隔离夹具确认原件内容、缺件边界及可见正文")
+            if "reader_task" in receipt:
+                task = receipt["reader_task"]
+                task.update(decision="通过", method="只读跟做", source_comparison="对照讲义中的画板比例与预览设置",
+                            steps=["复制比例参数并沿入口检查预览选项"], result="核对预览使用的画板比例",
+                            result_check="示例参数与原始讲义一致")
+                for item in task["core_inputs"]:
+                    item.update(usable=True, observation="正文设置的比例可直接复制到练习")
+                for item in task["attachments"]:
+                    item.update(opened=True, observation="已打开附录并定位示例设置")
             path = Path(receipt["receipt_path"])
             path.parent.mkdir(parents=True, exist_ok=True)
             self.save(path, receipt)
@@ -493,7 +502,7 @@ class CourseProductionTest(unittest.TestCase):
         draft.write_text(
             "# 画板导出\n\n## 设好画板比例\n\n"
             "我先准备空白画板，打开比例菜单，选 3:4。{{D001|第 1 页，比例和预览设置}}\n\n"
-            f"{{{{img:{figure}|450}}}}\n\n练习中我保存预览。如果比例显示错误，我重新选择比例。\n\n"
+            f"{{{{img:{figure}|450}}}}\n\n练习中我保存预览。为了核对导出画板，检查预览比例。如果比例显示错误，我重新选择比例。\n\n"
             "~~~text\nratio={{current_ratio}}\n~~~\n\n"
             "## 随课参考\n\n讲义首页用于复习画板尺寸。"
             "[打开讲义](../原始资料/A%20操作指南.pdf){{D001|第 1 页，比例和预览设置}}\n\n"
@@ -519,11 +528,17 @@ class CourseProductionTest(unittest.TestCase):
         self.assertEqual(docs[1]["status"], "extracted")
         self.assertEqual(self.data(self.work / docs[1]["result"])["blocks"][0]["text"], url)
         review = self.data(self.work / "验收填写模板.json")
+        self.assertEqual(review["scope_review_schema"], 2)
+        self.assertEqual(review["scope_reader_notes"], [])
+        self.assertNotIn("需由课程发布方另行提供练习原件", preview)
         self.assertEqual(review["episodes"], [])
-        review["documents"][0]["note"] = "已查看第 1 页的尺寸标签和预览示意"
-        review["documents"][1].update(inspected_at="InternetShortcut 节和 URL 条目", note="随课练习入口")
-        review["follow_along"] = [self.follow_along(
-            "设好画板比例", ["第 1 页，比例和预览设置"], [figure + ".png"])]
+        review["documents"][0].update(note="已查看第 1 页的尺寸标签和预览示意", relevance="核心教学")
+        review["documents"][1].update(inspected_at="InternetShortcut 节和 URL 条目", note="随课练习入口", relevance="相关补充")
+        guide_location = f"{guide.name} · 第 1 页，比例和预览设置"
+        review["reader_task"].update(kind="操作", goal="从空白画板导出可核对比例的预览", chapter="设好画板比例",
+            checks={"reason": "为了核对导出画板", "input": "准备空白画板", "procedure": "打开比例菜单",
+                    "result": "保存预览", "verification": "检查预览比例"}, sources=[guide_location],
+            core_inputs=[{"name": "画板比例", "mode": "可复制", "value": "3:4", "source": guide_location}])
         review_path = self.work / "验收记录.json"
         self.save(review_path, review)
         self.assertIn("附件须登记实际检查的页", self.command("accept", self.package, okay=False))
@@ -547,6 +562,14 @@ class CourseProductionTest(unittest.TestCase):
             for candidate in doc["candidates"]:
                 candidate.update(kind="非渠道", note="原快捷方式的 URL 指向课后练习，未声称是联系账号")
         self.complete_claims(review)
+        with patch.dict(self.env, {"WORLDANALYSIS_COURSE_RUNTIME": str(self.root / "fixture-runtime")}):
+            core = review["reader_task"]["core_inputs"][0]
+            core["value"] = "不存在的画板比例"
+            self.save(review_path, review)
+            self.assertIn("缺少可使用的核心输入", self.command("accept", self.package, okay=False))
+            core["value"] = "3:4"
+            self.save(review_path, review)
+            self.assertIn("待独立测试 agent 复核", self.command("accept", self.package, okay=False))
         self.save(review_path, review)
         self.publish(expected_videos=0)
         if OBSIDIAN:
@@ -724,8 +747,10 @@ class CourseProductionTest(unittest.TestCase):
         self.save(self.work / "范围验收.json", {"scope_status": "完整验收", "scope_gaps": [], "scope_teaching": [
             {"source": "第 1 讲 00:00–00:03", "anchor": "打开比例菜单",
              "observation": "隔离录屏演示空白画板打开实际比例菜单"}]})
+        self.save(self.work / "验收填写模板.json", {"scope_review_schema": 1})
         self.command("preview", self.package)
         review = self.data(self.work / "验收填写模板.json")
+        self.assertEqual(review["scope_review_schema"], 1)
         review_path = self.work / "验收记录.json"
         settings = [("打开比例菜单", "菜单初选"), ("展开比例列表", "静默片段里的菜单")]
         for row, (anchor, image) in zip(review["episodes"], settings):

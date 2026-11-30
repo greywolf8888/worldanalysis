@@ -18,6 +18,7 @@ BASE = Path(__file__).absolute().parents[3]
 INGEST = Path("_ingest/wangzjk-to-pan")
 REVIEW = INGEST / "v4-review"
 RESULTS = Path("整理结果")
+COURSE_PACKAGES = RESULTS / "课程教材"
 INPUT = Path("分析目标下载地址")
 REGISTRY = RESULTS / ".course-dispatch/分类索引.json"
 WORKTREE = Path(".runtime/course-production-worktree")
@@ -25,6 +26,7 @@ COURSE_TOOLS = WORKTREE / "_tools/course_production"
 LEGACY_VAULT = INPUT / "02_短视频与自媒体/分析结果"
 PATH_CONFIG = INGEST / "state/workspace-path-versions.json"
 LEGACY_VERSION = "legacy"
+UNIFIED_INTAKE_LAYOUT = "unified_version_container"
 CLOUD_DESTINATION = "/apps/教育分析学习/wangzjk.com"
 READ_LIMIT = 32 * 1024 * 1024
 PROPOSAL_ROLES = {
@@ -64,9 +66,8 @@ PROTECTED = (
     Path(".runtime/cache"), Path(".runtime/tools"), Path(".runtime/v4-dsh-bridge-source"),
     RESULTS / ".course-dispatch",
 )
-CATEGORY_ROLES = {"analysis_work": "analysis_work", "delivery_vault": "vault", "test_vault": "test_vault"}
+CATEGORY_ROLES = {"delivery_vault": "vault", "test_vault": "test_vault"}
 FORMAL_FIXED_ROLES = {
-    "intake": "正式批次仍使用原收件根，请先核对并登记迁移范围。",
     "delivery_vault": "正式批次仍使用已签收的教材位置，请先核对并登记迁移范围。",
 }
 CATALOG_REQUIRED_FILES = ("codex-public.json", "public-details.json", "pipeline-runs.sqlite3")
@@ -334,11 +335,13 @@ def legacy_paths(workspace, categories, category=None):
     defaults = dict.fromkeys(PROPOSAL_ROLES)
     defaults["catalog_data"] = (workspace / REVIEW / "data").as_posix()
     defaults["intake"] = (workspace / INPUT).as_posix()
+    defaults["analysis_work"] = (workspace / COURSE_PACKAGES).as_posix()
     available = [row for row in categories if row["state"] == "observed" and
                  (category is None or category == row["category"])]
-    if len(available) == 1:
-        for role, name in CATEGORY_ROLES.items():
-            defaults[role] = available[0][name]
+    for role, name in CATEGORY_ROLES.items():
+        locations = {Path(row[name]) for row in available if row.get(name)}
+        if len(locations) == 1:
+            defaults[role] = next(iter(locations)).as_posix()
     return defaults
 
 
@@ -368,7 +371,8 @@ def path_bindings(*, workspace=BASE, version_id=None, category=None):
         if state != "observed":
             unavailable.append(role)
             paths[role] = None
-    return {"version_id": chosen, "paths": paths, "unavailable_roles": unavailable}
+    layout = {"intake_layout": UNIFIED_INTAKE_LAYOUT} if "intake" in config["versions"].get(chosen, {}).get("overrides", {}) else {}
+    return {"version_id": chosen, "paths": paths, "unavailable_roles": unavailable, **layout}
 
 
 def job_target(role, *, workspace=BASE, version_id=None, category=None, name=None):
@@ -439,6 +443,11 @@ def formal_path_blocks(workspace, version):
         return {}
     overrides = version["overrides"]
     blocked = {role: message for role, message in FORMAL_FIXED_ROLES.items() if role in overrides}
+    if "analysis_work" in overrides:
+        destination = Path(overrides["analysis_work"])
+        results = workspace / RESULTS
+        if destination == results or not destination.is_relative_to(results):
+            blocked["analysis_work"] = "正式分析工作目录需要位于项目整理结果内的独立目录。"
     if "catalog_data" in overrides and not collection_files_ready(workspace, overrides["catalog_data"]):
         blocked["catalog_data"] = "请先准备采集目录、简介和分类索引，再启用采集位置。"
     return blocked

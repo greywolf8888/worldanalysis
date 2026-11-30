@@ -5,12 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 from shutil import copy2
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUTPUT = ROOT / "整理结果/课程教材"
+WORKSPACE = ROOT.parent.parent if ROOT.parent.name == ".runtime" else ROOT
+DEFAULT_OUTPUT = WORKSPACE / "整理结果/课程教材"
+PATH_AUTHORITY = WORKSPACE / "_ingest/wangzjk-to-pan/v4-review/workspace_paths.py"
 STATE = ".course"
 ENTRY = Path("课件/00 开始学习.md")
 RECOVERY_DIR = "媒体恢复"
@@ -191,6 +194,26 @@ def file_lock(path, *, blocking=False):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def default_project_output(source, path_version=None):
+    if not PATH_AUTHORITY.is_file():
+        if path_version is not None:
+            raise ValueError("找不到正式工作目录配置")
+        return local_child(WORKSPACE, DEFAULT_OUTPUT.relative_to(WORKSPACE) / source.name)
+    settings = run_path(str(PATH_AUTHORITY))
+    binding = settings["path_bindings"](workspace=WORKSPACE, version_id=path_version)
+    selected = binding["paths"]["analysis_work"]
+    if selected is None:
+        raise ValueError("当前配置的正式分析工作目录无法核实")
+    root = Path(selected)
+    if root == DEFAULT_OUTPUT:
+        return local_child(WORKSPACE, root.relative_to(WORKSPACE) / source.name)
+    results = WORKSPACE / "整理结果"
+    if root == results or not root.is_relative_to(results):
+        raise ValueError("正式分析工作目录需要位于项目整理结果内的独立目录")
+    return settings["job_target"]("analysis_work", workspace=WORKSPACE,
+                                  version_id=binding["version_id"], name=source.name)
+
+
 @dataclass(frozen=True)
 class CourseProject:
     folder: Path
@@ -251,11 +274,11 @@ class CourseProject:
         return project
 
     @classmethod
-    def initialize(cls, source, output=None):
+    def initialize(cls, source, output=None, *, path_version=None):
         source = source.resolve(strict=True)
         if not source.is_dir() or (source / STATE / "project.json").exists() or not source.name:
             raise ValueError("请提供未封装的课程原件文件夹")
-        folder = (output or DEFAULT_OUTPUT / source.name).resolve()
+        folder = (output or default_project_output(source, path_version)).resolve()
         if folder.is_relative_to(source) or source.is_relative_to(folder):
             raise ValueError("课程原件和课程包需要处于两个独立目录")
         folder.mkdir(parents=True, exist_ok=True)

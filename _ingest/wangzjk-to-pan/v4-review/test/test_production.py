@@ -1,5 +1,6 @@
 """Production contract regression. Synthetic approvals stay in memory, never publish files."""
 import json
+import os
 from copy import deepcopy
 from datetime import datetime,timezone,timedelta
 from hashlib import sha256
@@ -9,9 +10,10 @@ from time import monotonic
 from types import SimpleNamespace
 from urllib.parse import quote
 import unittest
-from catalog_model import compact, Library, open_index, SITE
+from unittest.mock import patch
+from catalog_model import open_index, compact, digest, SITE
 from course_completion import verified_companion_install
-from production_bridge import CONTRACT, LocalProjection, exact_map
+from production_bridge import LocalProjection, exact_map, batch_directory, received_file_facts, signed_reader_files
 from confirm_gate import inspect_for_original_executor,receipt_binds,readiness,ordered_items_sha256
 from v4_exchange import selection_sha256
 
@@ -45,6 +47,147 @@ class ConfirmationGate(unittest.TestCase):
         p,a,k=fixture();k['crawl']['platform_cleared']=False;self.assertEqual(inspect_for_original_executor(p,a,**k)['code'],'ORIGINAL_COORDINATOR_OR_PLATFORM_HOLD')
 
 class ProductionProjection(unittest.TestCase):
+    def test_confirmed_batch_folders_require_project_children_and_current_file_metadata(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            base = Path(scratch).resolve()
+            business_root = base / 'intake'
+            folder = business_root / 'actual-project'
+            folder.mkdir(parents=True)
+            source = folder / 'original.txt'
+            source.write_bytes(b'original')
+            file_info = source.stat()
+            facts = [{'file': source.name, 'bytes': file_info.st_size, 'mtime_ns': file_info.st_mtime_ns}]
+            self.assertEqual(batch_directory(base, source.parent, (business_root,)), folder)
+            self.assertIsNone(batch_directory(base, business_root, (business_root,)))
+            self.assertIsNone(batch_directory(base, base / 'unrelated', (business_root,)))
+            with patch('production_bridge.inspect_path', side_effect=ValueError('reparse point')):
+                self.assertIsNone(batch_directory(base, folder, (business_root,)))
+            result = received_file_facts(base, folder, facts)
+            self.assertEqual((result['files'], result['bytes']), (1, 8))
+            self.assertIsNone(received_file_facts(base, folder, facts * 2))
+            source.write_bytes(b'incomplete source')
+            self.assertIsNone(received_file_facts(base, folder, facts))
+
+    def test_legacy_batch_progress_cannot_be_attributed_to_one_item(self):
+        box = LocalProjection(SimpleNamespace(by_id={}))
+        item = {'item_rank': 1, 'resource_version_id': 'version'}
+        report = {'item_count': 2, 'state': 'execution_response_received', 'download': {
+            'state': 'partial', 'progress_percent': 51,
+        }}
+        old = box.batch_item(Path.cwd(), item, None, None, {}, {}, [], report)
+        self.assertEqual(old['phase'], 'download')
+        self.assertNotIn('progress_percent', old)
+        current = box.batch_item(Path.cwd(), item, None, None, {}, {}, [], {
+            **report, 'active_item_rank': 1, 'active_task_id': 'separate-rank-task',
+        })
+        self.assertEqual(current['phase'], 'partial')
+        self.assertEqual(current['progress_percent'], 51)
+
+    def test_unified_batch_status_requires_same_edition_named_review_request(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            base = Path(scratch).resolve()
+            source = base / 'input/version/project'
+            source.mkdir(parents=True)
+            original = source / 'original.txt'
+            original.write_bytes(b'course')
+            files = [{'file': original.name, 'bytes': 6, 'mtime_ns': original.stat().st_mtime_ns}]
+            package = base / '整理结果/课程教材/example'
+            work = package / '.course/work'
+            preview = work / '阅读预览/课件/00 开始学习.md'
+            preview.parent.mkdir(parents=True)
+            preview.write_bytes(b'published candidate')
+            draft = work / '教材.md'
+            draft.write_bytes(b'course draft')
+            (work / '范围验收.json').write_bytes(b'{}')
+            snapshot = {'text_sha256': sha256(b'published candidate').hexdigest()}
+            review = {'snapshot': snapshot, 'source_scope': {'version': 'original'}}
+            (work / '验收填写模板.json').write_bytes(compact(review))
+            review_path = work / '验收记录.json'
+            review_path.write_bytes(compact(review))
+            (package / '.course/project.json').write_bytes(compact({'schema': 1, 'origin': str(source)}))
+            roles = base / '整理结果/生产控制/上线状态.json'
+            roles.parent.mkdir()
+            roles.write_bytes(compact({'test_thread': 'named-independent', 'analysis_thread': 'named-producer'}))
+            receipts = base / '.runtime/independent-fact-reviews'
+            receipts.mkdir(parents=True)
+            fields = ('snapshot', 'source_coverage', 'episodes', 'documents', 'supplements', 'follow_along')
+            identity = {'schema': 1, 'body_sha256': snapshot['text_sha256'], 'facts_sha256': digest([]),
+                        'scope_sha256': digest(review['source_scope']),
+                        'received_review_sha256': digest({key: review.get(key) for key in fields})}
+            receipt = receipts / f'{digest(identity)}.json'
+            request = work / '独立事实核验待查.json'
+            pending = {**identity, 'decision': '', 'expected_reviewer_thread_id': 'named-independent',
+                       'receipt_path': str(receipt)}
+            request.write_bytes(compact(pending))
+            project_id, queue_id = 'exact-local', 'exact-queue'
+            manifest = base / '整理结果/manifest.json'
+            manifest.write_bytes(compact({'source': str(source.parent), 'dispatch_layout': 'unified_version_container',
+                                           'projects': [{'id': project_id, 'name': source.name,
+                                                         'v4_order': {'queue_item_id': queue_id}, 'metadata': files,
+                                                         'status': '处理中', 'package_ready': True,
+                                                         'package': str(package)}]}))
+            project = {'local_project_id': project_id, 'analysis': {'state': 'in_progress'},
+                       'evidence': {'manifest': str(manifest)}, 'download': {'directory': str(source)}}
+            item = {'item_rank': 2, 'resource_version_id': 'version', 'queue_item_id': queue_id}
+            intake = {'local_project_id': project_id, 'files': files, 'download_complete': True}
+            bindings = [{'state': 'observed', 'category': '统一收件', 'manifest': str(manifest),
+                         'analysis_work': str(package.parent)}]
+            box = LocalProjection(SimpleNamespace(by_id={}))
+
+            def display():
+                with patch('production_bridge.path_bindings', side_effect=ValueError('no override')):
+                    return box.batch_item(base, item, intake, source, {project_id: project}, {}, bindings, {})
+
+            stage = display()
+            self.assertEqual(stage['phase'], 'review')
+            self.assertNotIn('reader_href', stage)
+            request.write_bytes(compact({**pending, 'expected_reviewer_thread_id': 'wrong-role'}))
+            self.assertEqual(display()['phase'], 'analysis')
+            request.write_bytes(compact(pending))
+            receipt.write_bytes(compact({**identity, 'decision': '通过', 'reviewer': {'thread_id': 'named-independent'}}))
+            stage = display()
+            self.assertEqual(stage['phase'], 'archive_pending')
+            self.assertNotIn('reader_href', stage)
+            receipt.write_bytes(compact({**identity, 'body_sha256': digest('old body'), 'decision': '通过',
+                                         'reviewer': {'thread_id': 'named-independent'}}))
+            self.assertEqual(display()['phase'], 'analysis')
+            receipt.write_bytes(compact({**identity, 'decision': '需修订', 'reviewer': {'thread_id': 'named-independent'}}))
+            self.assertEqual(display()['phase'], 'analysis')
+            receipt.unlink()
+            original_draft_time = draft.stat().st_mtime_ns
+            newer = request.stat().st_mtime_ns + 2_000_000_000
+            os.utime(draft, ns=(newer, newer))
+            self.assertEqual(display()['phase'], 'analysis')
+            os.utime(draft, ns=(original_draft_time, original_draft_time))
+            preview.write_bytes(b'modified candidate')
+            self.assertEqual(display()['phase'], 'analysis')
+            original.write_bytes(b'partial')
+            self.assertEqual(display()['phase'], 'files_review')
+
+    def test_signed_reader_metadata_counts_only_this_versions_installed_files(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            base = Path(scratch).resolve()
+            entry = base / 'vault/this-project/课件/课程原名.md'
+            image = entry.parent / '原图/picture.png'
+            image.parent.mkdir(parents=True)
+            entry.write_bytes(b'body')
+            image.write_bytes(b'image')
+            (entry.parent / 'old-draft.md').write_bytes(b'should not count')
+            package = base / 'work/this-project'
+            digest = sha256(b'body').hexdigest()
+            proof = package / '.course/ledger/publications' / (digest + '.json')
+            proof.parent.mkdir(parents=True)
+            proof.write_bytes(compact({
+                'schema': 1, 'outputs': {'课件/教材.md': digest, '课件/原图/picture.png': sha256(b'image').hexdigest()},
+                'review': {'snapshot': {'text_sha256': digest}}
+            }))
+            publication = {'entry': entry.as_posix(), 'sha256': digest}
+            result = signed_reader_files(base, package, entry, publication)
+            self.assertEqual((result['files'], result['images'], result['bytes']), (2, 1, 9))
+            self.assertEqual(signed_reader_files(base, package, image, publication), {})
+            image.unlink()
+            self.assertEqual(signed_reader_files(base, package, entry, publication), {'files_needing_review': True})
+
     def test_companion_install_binds_signed_body_slot_to_the_installed_entry(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
             workspace = Path(scratch).resolve()
@@ -148,14 +291,13 @@ class ProductionProjection(unittest.TestCase):
     def test_duplicate_double_key_and_title_not_used(self):
         row={'site_id':SITE,'article_id':'33','cloud_root_id':'123','local_project_id':'project1','title':'unrelated name','basis':'historical_exact_root_and_source_sha256','evidence':{'path':'_ingest/wangzjk-to-pan/state/evidence/a.json','sha256':'a'*64}}
         self.assertEqual(exact_map([row]),{('33','123'):'project1'});self.assertEqual(exact_map([row,{**row,'local_project_id':'other'}]),{});self.assertEqual(exact_map([{**row,'article_id':None}]),{})
-    @unittest.skipUnless(CONTRACT.is_file(), 'requires the locally provisioned production projection')
     def test_real_bridge_and_cleanup_do_not_infer_current_completeness(self):
         lib=open_index();box=LocalProjection(lib); o=box.overview();self.assertIn(o['sync_state'],('live','partial'));self.assertGreaterEqual(o['legacy_exact_identity_links'],100);self.assertFalse(o['cloud_deletion_allowed']);self.assertGreaterEqual(o['counts']['registered_projects'],160)
         r=box.cleanup_preparation();self.assertEqual(r['historic_exact_recycled'],163);self.assertEqual(r['new_delete_candidates'],0)
         for p in list(lib.by_id.values())[:16]:
             v=box.detail(p);self.assertIsNone(v['scope_download_complete']);self.assertIsNone(v['current_cloud_presence'])
     def test_pending_sync_retains_observed_time_and_draft_remains_inert(self):
-        lib=Library([]);lib.snapshot_id='synthetic-review';box=LocalProjection(lib,load=lambda:{'observed_at':'2026-11-26T14:00:00Z','projection_status':'available'})
+        lib=open_index(); box=LocalProjection(lib,load=lambda:{'observed_at':'2026-11-26T14:00:00Z','projection_status':'available'})
         self.assertEqual(box.get()['sync_state'],'live')
         def broken():raise ValueError('test unavailable')
         box.load=broken;box.loaded_at=-10000000; g=box.get(); self.assertEqual(g['sync_state'],'pending_sync');self.assertEqual(g['observed_at'],'2026-11-26T14:00:00Z')

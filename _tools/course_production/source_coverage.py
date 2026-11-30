@@ -15,7 +15,7 @@ CHANNEL_SECONDS = 30
 ANCHOR_EPSILON = .05
 AUTHOR_KINDS = {"作者渠道", "资料署名", "分发渠道", "归属待核", "非渠道"}
 OUTCOMES = {"正文已覆盖", "无独立教学", "原件缺口"}
-NON_TEACHING = {"过场", "重复", "静默"}
+NON_TEACHING = {"过场", "重复", "静默", "分发站务"}
 EMPTY_NOTES = {"已看", "已阅", "已核", "已查", "已检查", "同上", "略", "无", "无内容", "无独立教学", "完成",
                "ok", "reviewed", "viewed", "pass"}
 CONTACT = re.compile(

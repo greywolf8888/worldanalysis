@@ -205,9 +205,13 @@ def prepare_fact_request(project):
 
 def accept(project, obsidian_exe):
     from acceptance import commit, edition_snapshot, validate_review_proofs, verify_publication
+    from batch import project_origin
+    from handoff_order import require_full_publication_scope
     from media_inventory import verify_course_media
 
     body, figures, template, review = reviewed_preview(project)
+    workspace = ROOT.parent.parent if ROOT.parent.name == ".runtime" else ROOT
+    require_full_publication_scope(workspace, project_origin(project), read(project.intake)["sources"], review.get("scope_status"))
     run_obsidian(obsidian_exe, "--project", project.folder, project.preview)
     render = read(project.preview / "obsidian-render.json")
     current = (project.preview / ENTRY).read_text(encoding="utf-8")
@@ -234,7 +238,7 @@ def run_obsidian(executable, *arguments):
                     *map(str, arguments)], env=env, check=True)
 
 
-def verify_reader(project, publication, executable):
+def verify_reader(project, publication, executable, *, refresh=True):
     from project import named_entry
     from vault_delivery import RENDER_DIR, automated_observation, confirm, delivery, verify_installed
 
@@ -253,7 +257,7 @@ def verify_reader(project, publication, executable):
     run_obsidian(executable, *arguments)
     observation = automated_observation(project, publication, state, render)
     put(render.parent / "当前回执.json", observation)
-    return confirm(project, publication, observation)
+    return confirm(project, publication, observation, refresh=refresh)
 
 
 def show_status(project):
@@ -289,11 +293,16 @@ def preparation_options(parser):
 
 def main(argv=None):
     from batch import add_arguments, run as run_batch
+    from vault_relocation import add_arguments as relocation_arguments, run as run_relocation
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     add_arguments(commands)
+    relocation_arguments(commands.add_parser("relocate", help="预检、迁移或回退单篇已签收的 Obsidian 教材"))
     catalog = commands.add_parser("refresh-catalog", help="按已交付笔记更新 Obsidian 项目总览")
+    ranked = commands.add_parser("ranked-delivery", help="核定原批次上项的正式交付，供下一项接续")
+    ranked.add_argument("request_id")
+    ranked.add_argument("item_rank", type=int)
     catalog.add_argument("vault", type=Path)
     catalog.add_argument("--batch", type=Path, action="append", default=[],
                          help="从当前同版验收及已记录批次中回填证实的分析日期")
@@ -301,7 +310,9 @@ def main(argv=None):
                          help="明确绑定核心原件和当前版次的制作日期证据")
     start = commands.add_parser("start", help="从用户提供的文件夹入库，提取文字、转写和画面候选")
     start.add_argument("source", type=Path)
-    start.add_argument("--output", type=Path, help="独立课程包完整路径")
+    output = start.add_mutually_exclusive_group()
+    output.add_argument("--output", type=Path, help="已绑定工作的完整路径，或独立课程包自选位置")
+    output.add_argument("--path-version", help="用该任务已绑定的正式工作目录版本")
     preparation_options(start)
     rerun = commands.add_parser("prepare", help="用入库快照续作或应用媒体设置")
     rerun.add_argument("project", type=Path)
@@ -331,7 +342,7 @@ def main(argv=None):
             command.add_argument("--require-vault", action="store_true", help="要求日常阅读入口及同版重开核验")
         if name == "deliver":
             command.add_argument("--vault", type=Path, help="已在 Obsidian 使用的本地库路径")
-            command.add_argument("--course-folder", help="本课在该库中的一级文件夹名")
+            command.add_argument("--course-folder", help="原课程目录或业务大类下的课程目录")
             command.add_argument("--reviewed-previous", help="已核实身份、可替换的旧教材 SHA-256")
         if name == "confirm-vault":
             command.add_argument("observation", type=Path, help="日常阅读库的实际窗口核验记录")
@@ -389,12 +400,26 @@ def main(argv=None):
         return run_batch(args)
 
     try:
+        if args.action == "relocate":
+            return run_relocation(args)
+        if args.action == "ranked-delivery":
+            import re
+            from handoff_order import evidence_file, ranked_delivery
+
+            if not re.fullmatch(r"transfer-[a-f0-9]{40}", args.request_id):
+                raise ValueError("原申请编号无效")
+            workspace = ROOT.parent.parent if ROOT.parent.name == ".runtime" else ROOT
+            request = evidence_file(workspace, f"_exchange/control/transfer-requests/{args.request_id}.json")
+            result = ranked_delivery(workspace, request, args.item_rank)
+            print(json.dumps({"delivery_ref": result}, ensure_ascii=False))
+            return 0
         if args.action == "refresh-catalog":
             from vault_catalog import refresh_catalog
 
             print(refresh_catalog(args.vault, manifests=args.batch, production_evidence=args.production_evidence))
             return 0
-        project = (CourseProject.initialize(args.source, args.output) if args.action == "start"
+        project = (CourseProject.initialize(args.source, args.output, path_version=args.path_version)
+                   if args.action == "start"
                    else CourseProject.open(args.project))
         if args.action == "status":
             show_status(project)

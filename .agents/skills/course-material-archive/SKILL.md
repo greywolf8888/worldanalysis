@@ -11,6 +11,8 @@ description: Turns a local course folder into one verified Obsidian textbook by 
 
 从课程工作树运行 `_tools/course_production/course.ps1 start "<原件文件夹>"`，以输出的课程包路径接续。已有包先看 `status`，按需用 `prepare` 补取材。长课先完整跑通一讲的取材、编写和阅读验证，再处理其余讲次。整目录从 `batch plan` 或现有 `batch status` 开始，待补原件留在原顺位。
 
+正式网页来件沿原批次领取。保持统一根下的同版原件路径，收到的材料由分析角色决定是课程还是资源并核定教学主类。只把有明确用途的配套交给读者。来源、稳定实收、外部缺件及在收范围各自登记。
+
 ## 取材、编写和验收
 
 - 先从实收原件提取独立教学要点，再对应正文、关键图及可用配套。录屏或音画冲突读[媒体回查](references/media-understanding.md)，复杂课件或模板读[资料保全](references/material-preservation.md)，写稿、跟做与历史增补读[教材覆盖](references/teaching-and-coverage.md)。
@@ -21,5 +23,6 @@ description: Turns a local course folder into one verified Obsidian textbook by 
 - 逐集查教师提示截图、保存、看屏幕前后的短时画面。只显示在画面里的指令、规则和补充讲义也进入取材，核对原字与页面位置。
 - PDF 中的按钮、参数和署名用原页或局部放大图核实。检查按页登记的链接注释，把同一地址的多处点击区域合并成一个阅读入口。
 - 写成一篇可跟做的教材。操作面向学习者，讲师亲历具名，新增演算标明示例。关键图贴对应动作，文末收起原课和资料链接。逐条核对原件是否写进正文，再逐段反查正文出处、案例条件与结论。发现缺项先补查并修正文。
+- 按原课串起方法、适用条件、具体输入、连续操作、真实案例与商业判断。已收到的提示词、字段和模板保留可复制形式，配图与时码对应具体步骤。站务和纯推广留原件。缺件只在影响读者操作的位置说明，机器范围登记继续逐项保留。
 - 用 `preview` 生成同版模板，按[验收说明](acceptance.md#本地教材验收)填写后运行 `accept`。首次绑定用 `deliver`，已有绑定由 `accept` 更新。用 `verify-reader` 重开原入口同版读到文末，再运行 `verify --require-vault`。详细参数见[开发手册](../../../docs/课程资料整理与%20Obsidian%20教材制作手册.md)。
 - 发布时同步刷新日常库的 `00 入口/00 项目总览.md`，入口按 Obsidian 名称升序排列。同名正文、验收范围与具体缺口同步展示，完整验收、配套待补、核心待补和历史版本明确区分。不将同源复用、留档或真正待原件计入新教材；补件更新原入口。

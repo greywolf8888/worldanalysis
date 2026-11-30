@@ -7,11 +7,17 @@ from pathlib import Path
 import re
 
 from project import ROOT, local_child, read, sha
-from scope_review import SCHEMA as SCOPE_REVIEW_SCHEMA, SCOPE_FIELDS
+from scope_review import SCOPE_SCHEMAS, TEACHING_SCHEMA, scope_fields
 from source_coverage import fingerprint, substantive_note
 
 
 SCHEMA = 1
+READER_METHODS = {
+    "操作": {"本地操作", "隔离演示", "只读跟做"},
+    "理论": {"理论推演", "只读跟做"},
+    "商业": {"演算复核", "隔离演示", "只读跟做"},
+    "素材与工具": {"本地操作", "隔离演示", "只读跟做"},
+}
 
 
 def required_facts(review):
@@ -32,17 +38,19 @@ def identity(body, review):
     companions = review.get("snapshot", {}).get("companions")
     if companions:
         result["companions"] = companions
-    if review.get("scope_review_schema") == SCOPE_REVIEW_SCHEMA:
-        result["scope_review_sha256"] = fingerprint({k: review[k] for k in SCOPE_FIELDS})
+    if review.get("scope_review_schema") in SCOPE_SCHEMAS:
+        result["scope_review_sha256"] = fingerprint({k: review[k] for k in scope_fields(review)})
         # Scope approval covers the received items even if no explicit critical facts exist.
         # Do not permit the writer to change any reviewed window/attachment decision after testing.
         result["received_review_sha256"] = fingerprint({k: review.get(k) for k in (
             "snapshot", "source_coverage", "episodes", "documents", "supplements", "follow_along")})
+    if review.get("scope_review_schema") == TEACHING_SCHEMA:
+        result["reader_task_sha256"] = fingerprint(review["reader_task"])
     return result
 
 
 def needs_receipt(review):
-    return bool(required_facts(review) or review.get("scope_review_schema") == SCOPE_REVIEW_SCHEMA
+    return bool(required_facts(review) or review.get("scope_review_schema") in SCOPE_SCHEMAS
                 or review.get("snapshot", {}).get("companions"))
 
 
@@ -51,11 +59,11 @@ def review_runtime():
     return Path(os.environ.get("WORLDANALYSIS_COURSE_RUNTIME", default_runtime)).resolve()
 
 
-def configured_reviewer(*, workspace=None):
+def configured_reviewer():
     runtime = review_runtime()
-    state = (workspace if workspace is not None else runtime.parent) / "整理结果/生产控制/上线状态.json"
+    state = runtime.parent / "整理结果/生产控制/上线状态.json"
     if not state.is_file():
-        if workspace is not None or ROOT.parent.name == ".runtime" and runtime == ROOT.parent:
+        if ROOT.parent.name == ".runtime" and runtime == ROOT.parent:
             raise ValueError(f"正式出版需有效的分析与测试角色配置 {state}")
         return None
     roles = read(state)
@@ -80,13 +88,47 @@ def review_request(body, review):
                          for row in required_facts(review)]}
     if reviewer := configured_reviewer():
         request["expected_reviewer_thread_id"] = reviewer
-    if review.get("scope_review_schema") == SCOPE_REVIEW_SCHEMA:
+    if review.get("scope_review_schema") in SCOPE_SCHEMAS:
         request["scope_acceptance"] = {"scope_status": review["scope_status"], "prior_scope": review["scope_prior"], "decision": "",
             "coverage_observation": "", "gaps": [{**row, "decision": "", "review_observation": ""}
                 for row in review["scope_gaps"]], "teaching": [{**row, "decision": "", "review_observation": ""}
                 for row in review["scope_teaching"]], "resolutions": [{**row, "decision": "", "review_observation": ""}
                 for row in review["scope_resolutions"]]}
+    if review.get("scope_review_schema") == TEACHING_SCHEMA:
+        task = review["reader_task"]
+        request["reader_task"] = {"kind": task["kind"], "goal": task["goal"], "decision": "", "method": "",
+            "source_comparison": "", "steps": [], "result": "", "result_check": "", "evidence_files": [],
+            "core_inputs": [{"name": row["name"], "usable": None, "observation": ""} for row in task["core_inputs"]],
+            "attachments": [{"path": row["path"], "opened": None, "observation": ""} for row in task["attachments"]]}
     return request
+
+
+def valid_evidence_files(files):
+    return isinstance(files, list) and all(isinstance(file, dict) and isinstance(file.get("path"), str)
+                   and file["path"].strip() and isinstance(file.get("sha256"), str)
+                   and re.fullmatch(r"[a-f0-9]{64}", file["sha256"]) for file in files)
+
+
+def validate_reader_receipt(task, proof):
+    if (not isinstance(proof, dict) or any(proof.get(key) != task[key] for key in ("kind", "goal"))
+            or proof.get("decision") != "通过" or not isinstance(proof.get("method"), str)
+            or proof["method"] not in READER_METHODS.get(task["kind"], set())
+            or any(not substantive_note(proof.get(key)) for key in ("source_comparison", "result", "result_check"))):
+        raise ValueError("具名测试须按读者任务完成适合本课的尝试，记录原件对照、结果和判断")
+    steps = proof.get("steps")
+    if not isinstance(steps, list) or not steps or any(not substantive_note(step) for step in steps):
+        raise ValueError("具名测试须记录实际走查步骤")
+    for field, key, checked in (("core_inputs", "name", "usable"), ("attachments", "path", "opened")):
+        rows = proof.get(field)
+        expected = task[field]
+        if not isinstance(rows, list) or len(rows) != len(expected) or any(
+            not isinstance(row, dict) or row.get(key) != reference[key] or row.get(checked) is not True
+            or not substantive_note(row.get("observation")) for row, reference in zip(rows, expected)
+        ):
+            raise ValueError("具名测试须验证每项核心输入可用及必要附件实际打开")
+    files = proof.get("evidence_files")
+    if not valid_evidence_files(files) or (proof["method"] in {"本地操作", "隔离演示"} and not files):
+        raise ValueError("实际操作或隔离演示须保留其可核产物或过程证据")
 
 
 def validate_independent_receipt(body, review, receipt, *, expected_reviewer=None):
@@ -116,13 +158,9 @@ def validate_independent_receipt(body, review, receipt, *, expected_reviewer=Non
                 or not substantive_note(actual.get("evidence"))):
             raise ValueError(f"独立事实核验缺该句实际证据、结论或来源不一致 {requested['claim_id']} · {requested['anchor']}")
         files = actual.get("evidence_files", [])
-        if not isinstance(files, list) or any(
-            not isinstance(file, dict) or not isinstance(file.get("path"), str) or not file["path"].strip()
-            or not isinstance(file.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", file["sha256"])
-            for file in files
-        ):
+        if not valid_evidence_files(files):
             raise ValueError(f"独立事实附带证据需登记本地相对路径和 SHA-256 {requested['claim_id']}")
-    if review.get("scope_review_schema") == SCOPE_REVIEW_SCHEMA:
+    if review.get("scope_review_schema") in SCOPE_SCHEMAS:
         scope_acceptance = receipt.get("scope_acceptance")
         if (not isinstance(scope_acceptance, dict) or scope_acceptance.get("scope_status") != review["scope_status"]
                 or "prior_scope" not in scope_acceptance or scope_acceptance["prior_scope"] != review["scope_prior"]
@@ -138,6 +176,8 @@ def validate_independent_receipt(body, review, receipt, *, expected_reviewer=Non
                 for row, expected in zip(actual, expected_rows)
             ):
                 raise ValueError("独立测试须逐项确认未收到缺件、此前缺件处置及实际教学原件证据")
+    if review.get("scope_review_schema") == TEACHING_SCHEMA:
+        validate_reader_receipt(review["reader_task"], receipt.get("reader_task"))
 
 
 def load_independent_receipt(body, review):
@@ -150,7 +190,10 @@ def load_independent_receipt(body, review):
     validate_independent_receipt(body, review, receipt, expected_reviewer=configured_reviewer())
     # Optional attachments refer to the Worldanalysis directory, not the system disk.
     root = path.parent.parent.parent
-    for row in receipt["facts"]:
+    evidence_rows = [*receipt["facts"]]
+    if review.get("scope_review_schema") == TEACHING_SCHEMA:
+        evidence_rows.append({"claim_id": "读者任务", **receipt["reader_task"]})
+    for row in evidence_rows:
         for proof in row.get("evidence_files", []):
             file = local_child(root, proof["path"])
             if not file.is_file() or sha(file) != proof["sha256"]:

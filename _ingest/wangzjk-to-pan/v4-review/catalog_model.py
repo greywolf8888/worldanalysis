@@ -572,7 +572,7 @@ def catalog_input_stamp():
     return (*version,intro_revision(SEMANTIC_DB))
 
 
-def open_index():
+def open_index(*, include_semantic_catalog=True):
     data_stamp=catalog_input_stamp()
     store=CatalogStore(SEMANTIC_DB)
     catalog_revision=store.revision()
@@ -618,11 +618,16 @@ def open_index():
     lib.share_locations = {**historical, **member_links}
     lib.operations_snapshot_id=lib.snapshot_id
     lib.catalog_revision=catalog_revision
-    lib.attach_catalog(store,read_intros(SEMANTIC_DB))
+    if include_semantic_catalog:
+        lib.attach_catalog(store,read_intros(SEMANTIC_DB))
     if catalog_input_stamp()!=data_stamp or store.revision()!=catalog_revision:
         raise ValueError('资料读取期间发生更新，请稍后重读')
     lib.catalog_inputs_stamp=data_stamp
     lib.snapshot_id=digest([lib.operations_snapshot_id,catalog_revision,data_stamp[-1],TOPIC_REVISION,PLATFORM_REVISION])
+    if not include_semantic_catalog:
+        # Execution uses the exact source rows, base versions and owner share locations
+        # above. Web classification and relationship projection leave them unchanged.
+        return lib
     facets=lib.facets()
     lib.catalog_all=lib.match({},set())
     lib.requestable_count=sum(r['requestable'] for r in lib.catalog_all)

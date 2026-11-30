@@ -13,8 +13,8 @@ with patch.object(sys, "path", [str(TOOLS), *sys.path]):
     from acceptance import previous_scope_context
     from independent_facts import review_request, validate_independent_receipt
     from project import ENTRY, ReceivedCoverageError, put, read, sha, write
-    from scope_review import (add_scope_summary, document_teaching_candidates, legacy_scope_summary,
-                              publication_scope, scope_summary, validate_scope_review)
+    from scope_review import (DECLARATION, add_scope_summary, declaration_from_project, document_teaching_candidates,
+                              legacy_scope_summary, publication_scope, scope_summary, validate_scope_review)
     from source_coverage import claim_review_rows, coverage_review_template, validate_source_coverage
 
 
@@ -126,6 +126,108 @@ class ScopeReviewTest(unittest.TestCase):
         stored = {"body": legacy, "scope_status": "核心待补", "scope_gaps": [GAP], "scope_resolutions": [],
                   "review": {**review, "independent_fact_review": receipt}}
         self.assertEqual(publication_scope(stored)["scope_gaps"], [GAP])
+
+    def test_v2_uses_local_gap_notice_and_keeps_old_draft_version(self):
+        _, review = mixed_fixture("核心待补", [GAP])
+        notice = "下一讲的练习原件暂缺，先完成本讲的画板设置。"
+        review.update(scope_review_schema=2, scope_reader_notes=[{
+            "item": GAP["item"], "chapter": "第 1 讲", "note": notice}])
+        body = BODY.replace("打开画板菜单并核对选项。", notice + "\n\n打开画板菜单并核对选项。")
+        self.assertEqual(add_scope_summary(body, review), body)
+        self.assertNotIn(GAP["obtain"], body)
+        with self.assertRaisesRegex(ValueError, "实际受影响章节"):
+            add_scope_summary(BODY + "\n" + notice, review)
+        with self.assertRaisesRegex(ValueError, "实际受影响章节"):
+            add_scope_summary(body.replace(notice, f"```text\n{notice}\n```"), review)
+        with TemporaryDirectory(dir=TOOLS.parents[2]) as scratch:
+            project = SimpleNamespace(work=Path(scratch))
+            previous = {k: review[k] for k in ("scope_status", "scope_gaps", "scope_teaching", "scope_resolutions")}
+            put(project.work / DECLARATION, previous)
+            with self.assertRaisesRegex(ValueError, "每个核心缺件"):
+                declaration_from_project(project)
+            put(project.work / "验收填写模板.json", {"scope_review_schema": 1})
+            self.assertEqual(declaration_from_project(project), previous)
+            put(project.work / DECLARATION, {**previous, "scope_review_schema": 2,
+                                          "scope_reader_notes": review["scope_reader_notes"]})
+            self.assertEqual(declaration_from_project(project)["scope_review_schema"], 2)
+
+    def v2_reader_fixture(self):
+        _, review = mixed_fixture()
+        text = (f"打开画板菜单并核对选项。为了和讲义保持一致，先复制初始设置。 <!-- 段落出处 {VIDEO} -->\n\n"
+                "```text\nsize=10\nmode=base\n```\n\n"
+                "应用设置后保存画板预览，并核对输出尺寸和讲义相同。")
+        body = BODY.replace(f"打开画板菜单并核对选项。 <!-- 段落出处 {VIDEO} -->", text)
+        review.update(scope_review_schema=2, scope_reader_notes=[], snapshot={},
+                      documents=[{"id": "D001", "source": "讲义.pdf", "relevance": "作者案例与必要资源", "use": "引用"}],
+                      reader_task={"kind": "操作", "goal": "用给定设置制作画板预览", "chapter": "第 1 讲",
+                                   "sources": [VIDEO], "checks": {
+                                       "reason": "为了和讲义保持一致", "input": "先复制初始设置", "procedure": "打开画板菜单",
+                                       "result": "保存画板预览", "verification": "核对输出尺寸和讲义相同"},
+                                   "core_inputs": [{"name": "初始设置", "mode": "可复制",
+                                                    "value": "size=10\nmode=base", "source": VIDEO}],
+                                   "attachments": []})
+        return body, review
+
+    def test_v2_reader_task_blocks_missing_inputs_and_distribution_material(self):
+        body, review = self.v2_reader_fixture()
+        validate_scope_review(body, review)
+        with self.assertRaisesRegex(ValueError, "缺少可使用的核心输入"):
+            validate_scope_review(body.replace("mode=base", "mode=unknown"), review)
+        with self.assertRaisesRegex(ValueError, "缺少.*成果判断"):
+            validate_scope_review(body.replace("核对输出尺寸和讲义相同", "完成"), review)
+        review["documents"][0]["relevance"] = "核心教学"
+        document_unit = review["source_coverage"]["documents"][0]["units"][0]
+        document_unit["outcome"] = "无独立教学"
+        with self.assertRaisesRegex(ValueError, "核心教学附件须有实际内容"):
+            validate_scope_review(body, review)
+        document_unit["outcome"] = "正文已覆盖"
+        review["documents"][0].update(relevance="分发站务", use="原样存档")
+        with self.assertRaisesRegex(ValueError, "实质教学内容仍须入正文"):
+            validate_scope_review(body, review)
+
+    def test_v2_theory_task_accepts_reasoning_and_requires_reachable_companion(self):
+        body, review = self.v2_reader_fixture()
+        path = "配套资料/等比练习.txt"
+        theory = ("等比缩放保持长宽比。把两边乘同一个比例，结论要求输入尺寸有效。"
+                  "例题比较原图和缩小图，最后检验长宽比是否相等。"
+                  f" [打开等比练习](../{path})")
+        body = body.replace("打开画板菜单并核对选项。", "打开画板菜单并核对选项。" + theory)
+        review["reader_task"].update(kind="理论", goal="用例子解释等比缩放的条件",
+            checks={"concept": "等比缩放保持长宽比", "reasoning": "把两边乘同一个比例", "condition": "输入尺寸有效",
+                    "example": "比较原图和缩小图", "verification": "检验长宽比是否相等"},
+            core_inputs=[], attachments=[{"path": path, "use": "检验两张试题图的长宽比"}])
+        with self.assertRaisesRegex(ValueError, "必要附件须绑定同版"):
+            validate_scope_review(body, review)
+        review["snapshot"]["companions"] = {path: "a" * 64}
+        validate_scope_review(body, review)
+        receipt = approved(body, review)
+        proof = receipt["reader_task"]
+        proof.update(decision="通过", method="理论推演", source_comparison="复查原题尺寸以及讲师给出的条件",
+                     steps=["按练习先算原图比例，再计算等比缩放后的长宽比"], result="两张图的比例相等",
+                     result_check="分子与分母乘相同倍数，约分后相同")
+        with self.assertRaisesRegex(ValueError, "必要附件实际打开"):
+            validate_independent_receipt(body, review, receipt)
+        proof["attachments"][0].update(opened=True, observation="已打开等比练习，两个尺寸均可读取")
+        validate_independent_receipt(body, review, receipt)
+
+    def test_v2_receipt_requires_actual_reader_result_and_binds_task_identity(self):
+        body, review = self.v2_reader_fixture()
+        receipt = approved(body, review)
+        with self.assertRaisesRegex(ValueError, "按读者任务完成"):
+            validate_independent_receipt(body, review, receipt)
+        proof = receipt["reader_task"]
+        proof.update(decision="通过", method="只读跟做", source_comparison="对照了原课画板设置和讲义结果",
+                     steps=["复制两行设置，沿正文打开菜单并应用"], result="保存预览并见到输出尺寸",
+                     result_check="尺寸与原讲义示例相同")
+        proof["core_inputs"][0].update(usable=True, observation="正文可逐字复制两行设置")
+        validate_independent_receipt(body, review, receipt)
+        proof["method"] = "隔离演示"
+        with self.assertRaisesRegex(ValueError, "须保留其可核"):
+            validate_independent_receipt(body, review, receipt)
+        proof["method"] = "只读跟做"
+        review["reader_task"]["goal"] = "改成另一项练习"
+        with self.assertRaisesRegex(ValueError, "当前正文.*不一致"):
+            validate_independent_receipt(body, review, receipt)
 
     def test_incomplete_scope_cannot_claim_complete_and_stale_scope_signature_fails(self):
         with self.assertRaisesRegex(ValueError, "实际缺件归属冲突"):

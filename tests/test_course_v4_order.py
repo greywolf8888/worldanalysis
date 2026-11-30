@@ -140,41 +140,6 @@ class V4DispatchTest(unittest.TestCase):
         row["status"] = batch.COMPLETE
         put(path, queue)
 
-    def test_dedicated_scope_binds_receive_target_without_a_legacy_session(self):
-        task_id = "isolated-transfer"
-        scope_id = task_id + "-scope"
-        session = "session-00000000-0000-4000-8000-000000000002"
-        target = "/apps/isolated/incoming"
-
-        def publish(relative, value):
-            path = self.root / relative
-            put(path, value)
-            return {"path": relative, "sha256": handoff_order.sha_bytes(path.read_bytes())}
-
-        request = publish(f"_exchange/control/transfer-requests/{task_id}.json", {
-            "record_type": "transfer_request", "record_id": task_id,
-            "execution_allowed": False, "receive_target": target})
-        scope = publish(f"_exchange/control/tasks/{scope_id}.json", {
-            "target_role": "dedicated_dsh", "execution_allowed": False, "authorization_ref": None,
-            "task_id": scope_id, "inputs": {"transfer_request_ref": request}})
-        range_ref = {"path": "_exchange/dsh/catalog/synthetic.json", "sha256": "a" * 64}
-        proof = publish(f"_exchange/dsh/receipts/{scope_id}.json", {
-            "record_type": "dsh_receipt", "producer": "dsh", "execution_allowed": False,
-            "session_id": session, "task_id": scope_id, "task_sha256": scope["sha256"], "state": "ready_for_review",
-            "result": {"dedicated_transfer_readback": {"transfer_request_ref": request,
-                                                       "range_manifests": [range_ref], "target": target}}})
-        inputs = {"transfer_request_ref": request, "scope_receipt_ref": proof, "receive_target": target}
-        decision = {**inputs, "target_session_id": session, "user_message_reference": f"local_operator_console:{task_id}"}
-        task = {"task_id": task_id, "target_role": "dedicated_dsh", "target_session_id": session, "inputs": inputs}
-        plan = {"items": [{"range_manifest_ref": range_ref, "receive_target": target}]}
-        with patch.dict(os.environ, {"WORLDANALYSIS_LEGACY_DSH_SESSION_ID": ""}):
-            handoff_order.dedicated_control_proof(self.root, task, decision, plan)
-            with self.assertRaisesRegex(ValueError, "收件目录"):
-                handoff_order.dedicated_control_proof(self.root, task, {**decision, "receive_target": "/wrong"}, plan)
-        with (patch.dict(os.environ, {"WORLDANALYSIS_LEGACY_DSH_SESSION_ID": session}),
-              self.assertRaisesRegex(ValueError, "专用 DSH")):
-            handoff_order.dedicated_control_proof(self.root, task, decision, plan)
-
     def ready_B_and_C(self):
         self.add_local("01", "00-旧存量", "old")
         self.add_local("02", "01-先于B的同分类旧件", "old-B")
@@ -182,6 +147,41 @@ class V4DispatchTest(unittest.TestCase):
         self.add_local("03", "03-另一个名字", "C")
         self.dispatch()
         self.dispatch(11)
+
+    def test_web_transfer_shape_stays_held_until_exact_dsh_download(self):
+        self.ready_B_and_C()
+        name = "02-业务名和来源名不同"
+        self.add_plan(["B"])
+        plan = read(self.plan_file)
+        item, = plan["items"]
+        item["receive_target"] = "/test/intake"
+        plan["confirmation_task_ref"] = {"path": "_exchange/control/tasks/fixture.json", "sha256": "d" * 64}
+        pairs = batch_dispatch.course_pairs(batch_dispatch.load_bound(read(self.registry)))
+        _, _, row = self.locate("02", name)
+        intakes = {}
+        plans = {"batch-1": plan}
+        with patch.object(handoff_order, "download_evidence", return_value={}):
+            _, held = batch_dispatch.match_intakes(self.root, plans, intakes, pairs, {})
+        self.assertIn(row["id"], held)
+        self.assertFalse(intakes)
+        incomplete_name = "03-另一个名字"
+        _, _, incomplete = self.locate("03", incomplete_name)
+        partial = {"download_complete": False, "files": [],
+                   "source_folder": (self.sources["03"] / incomplete_name).relative_to(self.root).as_posix()}
+        with patch.object(handoff_order, "download_evidence", return_value={"item-B": partial}):
+            _, held = batch_dispatch.match_intakes(self.root, plans, intakes, pairs, {})
+        self.assertIn(incomplete["id"], held)
+        self.assertFalse(intakes)
+        source = (self.sources["02"] / name).relative_to(self.root).as_posix()
+        proof = {"download_complete": True, "source_folder": source,
+                 "files": [{**file, "sha256": "c" * 64} for file in row["metadata"]],
+                 "download_authorization_ref": {"path": "_exchange/control/download-authorizations/local.json", "sha256": "a" * 64},
+                 "download_receipt_ref": {"path": "_exchange/dsh/download-receipts/local.json", "sha256": "b" * 64}}
+        with patch.object(handoff_order, "download_evidence", return_value={"item-B": proof}):
+            warnings, held = batch_dispatch.match_intakes(self.root, plans, intakes, pairs, {})
+        self.assertEqual((warnings, held), ([], set()))
+        self.assertTrue(intakes["item-B"]["analysis_ready"])
+        self.assertEqual(intakes["item-B"]["download_receipt_ref"], proof["download_receipt_ref"])
 
     def submit_local_priority(self, row, *, schema_version=2, anchor=None):
         entry = {"kind": "local", "key": "local:" + row["id"], "project_id": row["id"],

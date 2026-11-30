@@ -958,6 +958,61 @@ class CrawlQueue:
         return {"scope": scope, "revision": data["revision"], "verification_recovered": True,
                 "queue_phase": data["phase"], "cloud_submissions": 0}
 
+    def _recover_dedicated_verification(self, episode, evidence_ref, *, decision_sha256, queue_revision):
+        """Commit readback of this Baidu hold for a previously chosen account or a new native decision."""
+        from .manual_verification import hold_id, timestamp, verification_blocks
+
+        scope = "platform:baidu"
+        with self._mutation():
+            data, _ = self._load()
+            block = next((row for row in verification_blocks(data) if row["scope"] == scope), None)
+            if data["phase"] != "paused" or data["revision"] != queue_revision or block is None or hold_id(block) != episode:
+                raise CrawlError("The paused verification episode changed; read the current stop")
+            decision, ref = self._evidence(evidence_ref)
+            observed = timestamp(decision.get("observed_at"))
+            blocked = timestamp(block.get("recorded_at"))
+            now = timestamp(_now())
+            if (ref["sha256"] != decision_sha256 or decision.get("kind") != "dedicated_verification_takeover"
+                    or decision.get("scope") != scope or decision.get("episode") != episode
+                    or decision.get("recovery_path") != "original_page_verified"
+                    or decision.get("original_page_unavailable_reason") is not None
+                    or decision.get("historical_identity_verified") is not False
+                    or not (blocked and observed and blocked <= observed <= now)
+                    or (now - observed).total_seconds() > 300):
+                raise CrawlError("A fresh readback of the original verification is required")
+            choice_ref = decision.get("account_binding_ref")
+            chosen = self._check_evidence(choice_ref)
+            expected_path = (self.state_dir / "evidence" / f"verification-account-{episode}.json").relative_to(BRANCH_ROOT)
+            selection_at = timestamp(chosen.get("confirmed_at"))
+            release_at = timestamp(decision.get("confirmed_at"))
+            channel = decision.get("confirmation_channel")
+            if (channel == "local_operator_dialog"):
+                timely_choice = selection_at and selection_at == release_at and observed <= selection_at <= now
+            else:
+                timely_choice = (channel == "existing_local_account_binding" and decision.get("confirmed_at") is None
+                                 and selection_at and blocked <= selection_at <= observed)
+            if (choice_ref["path"] != expected_path.as_posix()
+                    or chosen.get("kind") != "dedicated_verification_account_binding"
+                    or chosen.get("confirmation_channel") != "local_operator_dialog"
+                    or chosen.get("historical_identity_verified") is not False
+                    or any(chosen.get(key) != decision.get(key) for key in
+                           ("scope", "episode", "account_id_sha256", "workspace_id", "target"))
+                    or not timely_choice):
+                raise CrawlError("A matching, explicitly chosen official account binding is required")
+            historical = self._check_evidence(decision.get("original_checkpoint"))
+            if (historical.get("existing_persisted_platform_gate") != [block]
+                    or historical.get("canonical_share_sha256") != decision.get("original_page_sha256")):
+                raise CrawlError("Original verification checkpoint no longer matches")
+            before = deepcopy(data)
+            block.update(resolved=True, resolution={"reason": "dedicated verification takeover",
+                         "human_confirmed": True, "evidence": ref, "recorded_at": _now()})
+            self._save(data, before)
+            persisted, _ = self._load()
+            if persisted != data:
+                raise CrawlError("Verification takeover checkpoint changed after saving; reconcile before continuing")
+        return {"scope": scope, "revision": data["revision"], "verification_recovered": True,
+                "queue_phase": data["phase"], "cloud_submissions": 0}
+
     def set_phase(self, phase, reason, *, human_confirmed=False):
         """active/paused/needs_human; leaving a restriction requires a human.
 

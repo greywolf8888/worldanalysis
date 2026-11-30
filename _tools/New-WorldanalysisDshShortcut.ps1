@@ -14,7 +14,7 @@ $python = (Resolve-Path -LiteralPath $Pythonw).Path
 if ([IO.Path]::GetFileName($python) -ine 'pythonw.exe') { throw '请指定 Python 的 pythonw.exe。' }
 if ((Get-AuthenticodeSignature -FilePath $python).Status -ne 'Valid') { throw '请使用签名有效的 Python 安装。' }
 
-$entry = Join-Path $project '_tools\dsh_dedicated.py'
+$entry = (Resolve-Path -LiteralPath (Join-Path $project '_tools\launch_worldanalysis_dsh.py')).Path
 $directory = $project
 if ($OnDesktop) {
     $directory = [Environment]::GetFolderPath('DesktopDirectory')
@@ -26,9 +26,10 @@ $path = Join-Path $directory 'Worldanalysis 专用 DSH.lnk'
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($path)
 $shortcut.TargetPath = $python
-$shortcut.Arguments = '-B -X utf8 "' + $entry + '" desktop'
+$shortcut.Arguments = '-B -E -X utf8 "' + $entry + '"'
 $shortcut.WorkingDirectory = $project
 $shortcut.Description = '打开 Worldanalysis 专用 DeepSeek Harness'
+if ($OnDesktop) { $shortcut.Hotkey = 'CTRL+ALT+SHIFT+W' }
 $icon = Join-Path $project '.runtime\dsh-worldanalysis\runtime\DeepSeek Harness.exe'
 if (Test-Path -LiteralPath $icon -PathType Leaf) { $shortcut.IconLocation = "$icon,0" }
 $shortcut.Save()

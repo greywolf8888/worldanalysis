@@ -51,7 +51,7 @@ function textbook(p,label='在 Obsidian 打开教材'){
  if(!p||typeof p.obsidian_href!=='string')return null;
  try{
   const u=new URL(p.obsidian_href),path=u.searchParams.get('path')??'';
-  if(u.protocol!=='obsidian:'||u.hostname!=='open'||u.pathname!==''||u.hash||[...u.searchParams.keys()].join()!=='path'||!/^[A-Za-z]:\/[^\r\n]+\.md$/i.test(path)||path.includes('..'))return null;
+  if(u.protocol!=='obsidian:'||u.hostname!=='open'||u.pathname!==''||u.hash||[...u.searchParams.keys()].join()!=='path'||!/^G:\/(?:[\s\S]+)\.md$/i.test(path)||path.includes('..'))return null;
   const a=el('a',label,'detail-link');a.href=u.href;a.rel='noreferrer noopener';return a;
  }catch{return null;}
 }
@@ -193,22 +193,223 @@ function localPage(area,page,endpoint='/api/local-projects'){
  area.append(body,controls);draw(page,1);
 }
 let reviewSeq=0;
-function lastTransferRequest(){
- try{return JSON.parse(sessionStorage.getItem('worldanalysis.transfer-request'));}
- catch{return null;}
+let locallyChosenTransferOrder=false;
+$('mode').addEventListener('change',()=>{locallyChosenTransferOrder=true;});
+function awaitingStrictDelivery(result){
+ return result.state==='execution_response_received'&&result.order_mode==='strict'
+  &&Number.isInteger(result.active_item_rank)&&result.active_item_rank>=1&&result.active_item_rank<=result.item_count
+  &&result.download?.state==='verified';
 }
-let activeTransferRequest=lastTransferRequest();
-function renderTransferRequest(container, result){
+function renderBatchItems(container,result){
+ if(!Array.isArray(result.batch_items)||!result.batch_items.length)return;
+ const phases={
+  waiting:['等待处理','','沿已保存的顺序接续。'],
+  checking:['核对资料','专用 DSH','核对当前资料和保存位置。'],
+  transfer:['办理转存','专用 DSH','等待保存结果核实。'],
+  transfer_review:['转存待核对','专用 DSH','核对原操作，确认结果后继续。'],
+  download:['下载','专用 DSH','确认同版文件实际收到。'],
+  partial:['部分实收','专用 DSH','继续核对尚未收到的范围。'],
+  download_review:['下载待核实','专用 DSH','核对原下载及已收到的文件。'],
+  files_review:['实收文件待核实','制作方','核对现存原件与收件记录。'],
+  intake:['已实收','制作方','等待领取并制作教材。'],
+  analysis:['制作中','制作方','按已收到的原件制作教材。'],
+  review:['待验收','独立验收方','核对同版教材、原件和附件。'],
+  archive_pending:['待正式归档','制作方','归档并回读同版教材。'],
+  reader_review:['交付文件待核实','制作方','核对正式位置的本版文件。'],
+  delivered:['已交付','','可打开正式教材。'],
+  resource_archived:['已归档资源','','可查看资源说明。']
+ };
+ const labels={source:'原件',work:'工作稿',reader:'教材'};
+ const list=el('ol',null,'queued-review');
+ for(const project of result.batch_items){
+  const item=el('li');
+  const preparing=project.phase==='download'&&project.item_rank===result.active_item_rank&&result.download?.state==='pending';
+  const phase=preparing?['已转存，待下载','专用 DSH','确认官方客户端下载条件。']:phases[project.phase]||phases.waiting;
+  item.append(el('strong',project.title));
+  item.append(el('p',[phase[0],phase[1],phase[2]].filter(Boolean).join(' · '),'status-note'));
+  if(project.source_preflight){
+   const observation=project.source_preflight;
+   const label=observation.state==='probe_complete'?
+    (observation.project_folder_visible?'已提前核对母文件夹。':'已核对来源，母文件夹待确认。'):
+    observation.state==='reconcile_required'?'提前核对结果待对账。':
+    observation.state==='notification_accepted'?'专用 DSH 正在提前核对来源。':'等待专用 DSH 提前核对。';
+   item.append(el('p',label,'status-note'));
+  }
+  if(Number.isInteger(project.progress_percent)&&['download','partial','download_review'].includes(project.phase)){
+   item.append(el('p','客户端下载进度 '+project.progress_percent+'%。','status-note'));
+  }
+  if(project.download_complete===false && !['partial','download_review','files_review'].includes(project.phase)){
+   item.append(el('p','整项资料尚未收齐。','status-note'));
+  }
+  if(project.files_needing_review&&project.phase!=='files_review'){
+   item.append(el('p','现存原件与实收记录待核对。','status-note'));
+  }
+  if(project.scope==='support_missing'||project.scope==='core_missing'){
+   item.append(el('p',project.scope==='core_missing'?'核心待补':'配套待补','status-note'));
+  }
+  if(typeof project.reader_href==='string'&&project.reader_href.startsWith('obsidian://open?path=')){
+   const reader=el('a','用 Obsidian 打开教材');
+   reader.href=project.reader_href;
+   item.append(reader);
+  }
+  if(project.resource_entry===true&&result.open_folder_available){
+   const openResource=button('打开资源说明','quiet-button');
+   const status=el('span',null,'status-note');
+   openResource.addEventListener('click',async()=>{
+    openResource.disabled=true;
+    status.textContent='';
+    try{await api('/api/confirm/open-folder',{request_id:result.request_id,item_rank:project.item_rank,area:'resource'});}
+    catch{status.textContent='资源说明暂时不可用，请刷新后再试。';}
+    finally{openResource.disabled=false;}
+   });
+   item.append(openResource,status);
+  }
+  const folders=Object.entries(project.folders||{});
+  if(folders.length){
+   const detail=el('details');
+   detail.append(el('summary','查看文件位置'));
+   for(const [area,folder] of folders){
+    if(!Object.hasOwn(labels,area))continue;
+    const section=el('div');
+    section.append(el('p',labels[area]+' · '+folder.path,'status-note'));
+    if(Number.isInteger(folder.files)){
+     const usage=[fmt(folder.files)+' 项',showSize(folder.bytes)];
+     if(folder.images>0)usage.push('图片 '+fmt(folder.images)+' 张');
+     if(folder.companions>0)usage.push('配套资料 '+fmt(folder.companions)+' 项');
+     if(Number.isInteger(folder.free_bytes))usage.push('所在卷可用 '+showSize(folder.free_bytes));
+     section.append(el('p',usage.filter(Boolean).join(' · '),'status-note'));
+    }
+    if(result.open_folder_available){
+     const open=button('打开'+labels[area]+'位置','quiet-button');
+     const status=el('span',null,'status-note');
+     open.addEventListener('click',async()=>{
+      open.disabled=true;
+      status.textContent='';
+      try{
+       await api('/api/confirm/open-folder',{request_id:result.request_id,item_rank:project.item_rank,area});
+      }catch{
+       status.textContent='文件位置暂时无法打开，请刷新后再试。';
+      }finally{
+       open.disabled=false;
+      }
+     });
+     section.append(open,status);
+    }
+    detail.append(section);
+   }
+   item.append(detail);
+  }
+  list.append(item);
+ }
+ container.append(list);
+}
+function renderTransferRequest(container, result, reload){
+ const accessCodes=result.scope_blockers?.access_code_required;
+ const unavailableTool=result.scope_blockers?.protected_tool_unavailable;
+ const formChecks=result.scope_blockers?.share_form_unverified;
+ const scopeProgress=result.scope_progress;
  const states={
-  await_dsh_scope:'已提交，等待 DSH 核对资料范围。',
+  await_dsh_scope:'申请已保存，等待送达专用 DSH。',
+  scope_submission_incomplete:'申请已保存，范围核对任务正在恢复。',
+  notification_accepted:'核对任务已送达专用 DSH，等待结果回传。',
+  reconcile_required:'通知结果待对账。请核对专用 DSH 的原任务。',
   scope_response_received:'已收到 DSH 核对结果，请在本机核对并确认。',
-  scope_needs_followup:'资料范围尚未核实，请查看 DSH 的核对结果。',
-  authorized_for_dsh:'已确认，等待专用 DSH 领取。',
-  authorization_expired:'确认已过期，更新清单后重新提交核对。',
-  execution_response_received:'已收到 DSH 回执，请查看处理进度。'
+  scope_response_expired:'本次范围核对已过期。',
+  scope_needs_followup:unavailableTool?'专用 DSH 暂时无法使用提取码工具。重开专用 DSH 后继续核对原申请。':
+   formChecks?formChecks+' 项分享已打开，提取码表单待核对。':
+   scopeProgress?.target_listing_unconfirmed?'接收目录的同名情况待完整核对，可沿原申请继续。':
+   scopeProgress?.cloud_capacity_elastic&&scopeProgress?.cloud_capacity_ready!==true?'等待核实官方网盘当前可用空间。网盘已满时，保留已完成项目并暂停后续转存。':
+   scopeProgress?.whole_folder_size_missing&&!scopeProgress?.cloud_capacity_elastic?'已核对项目母文件夹，等待同版整项容量依据。':
+   result.scope_project_folder_refresh?'母文件夹的容量核对已过期，可沿原申请更新。':
+   scopeProgress?.project_folder_verified?'母文件夹已核对，请查看整项转存条件。':
+   scopeProgress?.project_folder_only?'分享已打开，可按原申请核对项目母文件夹。':
+   accessCodes?accessCodes+' 项分享需要提取码，等待 DSH 核对。':'资料范围尚未核实，请查看 DSH 的核对结果。',
+  authorized_for_dsh:'已确认，等待正式任务派发。',
+  project_folder_authorized:'已确认母文件夹，等待正式任务派发。',
+  execution_notification_accepted:'正式任务已送达专用 DSH，等待实际转存结果。',
+  execution_blocked_before_save:'专用 DSH 的正式执行入口待恢复，本项未发起转存。',
+  execution_scope_blocked:'本项在转存前校验时停止，未发起转存。请沿原任务核对。',
+  execution_reconcile_required:'正式任务结果待对账，请沿原操作核实。',
+  authorization_expired:'本次确认已过期，请核对原任务的执行结果和授权。',
+  execution_response_received:awaitingStrictDelivery(result)?'等待本项课程正式交付。':'已收到 DSH 回执，请查看处理进度。',
+  projects_delivered:'原申请项目均已正式交付。'
  };
  container.replaceChildren(el('p',states[result.state]||'请求待核对。','status-note'));
- if(result.state==='scope_response_received'){
+ if(scopeProgress?.cloud_capacity_warning)container.append(el('p','网盘可用空间不足 100 GB，仍按官网实际余量办理。','status-note'));
+ if(result.active_item_rank&&result.state!=='projects_delivered')container.append(el('p',`原申请第 ${result.active_item_rank} 项，共 ${result.item_count} 项。`,'status-note'));
+ const blockers={
+  updating:'资料目录正在更新，请稍后刷新。',
+  selection_changed:'转存清单、资料版本或接收位置已变化，请重新核对。',
+  paused:'当前操作已暂停。'
+ };
+ if(blockers[result.desktop_block])container.append(el('p',blockers[result.desktop_block],'status-note'));
+ if(result.scope_dispatch_held)container.append(el('p','原回执已核验，派发仍待本机对账。','status-note'));
+ if(result.download){
+  const progress=result.download;
+  const files=progress.expected_files===null?progress.verified_files:progress.verified_files+' / '+progress.expected_files;
+  const label=progress.state==='verified'?'下载实收已核对 '+files+' 件。':
+   progress.state==='partial'?'已核对下载实收 '+files+' 件，资料仍在处理。':
+   progress.state==='needs_review'?'下载结果待核对，请查看原传输记录。':
+   progress.state==='stalled'?'下载进度暂未变化，请查看原传输记录。':
+   progress.state==='paused'?'下载已暂停，可以在原传输记录核对续传条件。':
+   progress.state==='awaiting_project_folder_provider'?'等待可核验的整项下载入口。':
+   Number.isInteger(progress.progress_percent)?'客户端下载进度 '+progress.progress_percent+'%。':'等待专用 DSH 确认下载条件。';
+  container.append(el('p',label,'status-note'));
+  if(progress.verified_files>0&&['needs_review','stalled','paused'].includes(progress.state)){
+   container.append(el('p','已核对稳定实收 '+files+' 件。','status-note'));
+  }
+ }
+ renderBatchItems(container,result);
+ if(result.batch_control){
+  const control=result.batch_control;
+  if(control.paused)container.append(el('p','本批接续已暂停。已经开始的步骤可以回传结果。','status-note'));
+  const continuation=button(control.paused?'继续本批接续':'暂停本批接续','quiet-button');
+  continuation.addEventListener('click',async()=>{
+   continuation.disabled=true;
+   try{
+    await api('/api/confirm/continuation',{
+     request_id:result.request_id,action:control.paused?'resume':'pause',expected:control.expected
+    });
+    await reload();
+   }catch(error){
+    container.append(el('p',selectionFailure(error),'status-note notice'));
+    continuation.disabled=false;
+   }
+  });
+  container.append(continuation);
+ }
+ const localSteps={
+  await_dsh_scope:['readback','通知 DSH 核对'],
+  scope_response_received:['approve','打开本机确认窗口'],
+  authorized_for_dsh:['dispatch','交给专用 DSH'],
+  project_folder_authorized:['project_folder_dispatch','交给专用 DSH']
+ };
+ const next=result.scope_reconcile_available?['reconcile_readback','核对原任务回执']:
+  result.scope_project_folder_reviewable?['project_folder_approve','打开本机确认窗口']:
+ result.scope_project_folder_available?['project_folder_readback',scopeProgress?.target_listing_unconfirmed?'继续核对接收目录':result.scope_project_folder_refresh?'更新母文件夹核对':'核对项目母文件夹']:
+  result.scope_can_continue?['continue_readback','继续核对原申请']:localSteps[result.state];
+ const operation=next&&!['readback','continue_readback','project_folder_readback'].includes(next[0])&&result.desktop_actions?.[next[0]];
+ if(result.desktop_busy)container.append(el('p','本机操作处理中。','status-note'));
+ else if(operation==='notified')container.append(el('p','专用 DSH 已收到通知。结果未回传时，先在专用 DSH 核对原任务。','status-note'));
+ else if(operation==='needs_review')container.append(el('p','未完成操作，请核对专用 DSH 的当前结果。','status-note'));
+ else if(operation==='cancelled')container.append(el('p','本机确认已取消。','status-note'));
+ if(next&&result.desktop_available&&!['finished','notified'].includes(operation)){
+  const [action,label]=next,button=el('button',label,'primary');
+  button.type='button';button.disabled=Boolean(result.desktop_busy);
+  button.addEventListener('click',async()=>{
+   button.disabled=true;
+   try{
+    const payload={request_id:result.request_id,action};
+    if(['readback','continue_readback','project_folder_readback','reconcile_readback'].includes(action))payload.scope_id=result.scope_id;
+    await api('/api/confirm/desktop',payload);
+    await reload();
+   }catch(error){
+    container.append(el('p',selectionFailure(error),'status-note notice'));
+    button.disabled=false;
+   }
+  });
+  container.append(button);
+ }else if(result.state==='scope_response_received'&&!Object.hasOwn(result,'desktop_available')){
   const copy=el('button','复制本机确认命令','quiet-button');
   copy.type='button';
   copy.addEventListener('click',async()=>{
@@ -220,13 +421,13 @@ function renderTransferRequest(container, result){
   container.append(copy);
  }
 }
-async function preconfirmPanel(){
+async function preconfirmPanel(savedRequest){
  const k=++reviewSeq,box=$('preconfirm-body');box.replaceChildren(el('p','加载中…','status-note'));openDialog('preconfirmation');
  try{
-  const status=await api('/api/preconfirmation');
+  const status=savedRequest?{ordered_items:[],recovery_available:true}:await api('/api/preconfirmation');
   if(k!==reviewSeq||!$('preconfirmation').open)return;
   box.replaceChildren();
-  if(!status.ordered_items.length){box.append(el('p','先选择要转存的资料。','status-note'));return;}
+  if(!savedRequest&&!status.ordered_items.length){box.append(el('p','先选择要转存的资料。','status-note'));return;}
 
   const order=progressSection('转存顺序'),items=el('ol',null,'queued-review');
   for(const p of status.ordered_items){
@@ -239,55 +440,101 @@ async function preconfirmPanel(){
   }
   order.append(items);
 
-  const checks=progressSection('转存条件');
-  checks.append(factTable([
+  const checks=progressSection(savedRequest?'批次进度':'转存条件');
+  if(!savedRequest)checks.append(factTable([
    ['网盘可用空间',showSize(status.actual_remaining_bytes)||'待核实'],['至少保留',showSize(status.minimum_free_bytes)]
   ]));
   if(status.platform_hold_present)checks.append(el('p','网盘转存已暂停。','status-note'));
   const state=el('div');state.setAttribute('role','status');
-  const checkedMode=$('mode').value;
+  let checkedMode=$('mode').value;
+  let recoverOrder=!savedRequest&&!locallyChosenTransferOrder;
   const available=status.request_available&&status.ordered_items.length<=status.maximum_request_items
     &&status.ordered_items.every(p=>!p.reasons?.includes('STALE_VERSION')&&!p.reasons?.includes('NOT_ELIGIBLE_OR_PRIOR_RESERVATION'));
-  const confirm=el('button','提交范围核对','primary');confirm.type='button';confirm.disabled=!available;
-  const active=activeTransferRequest?.revision===status.draft_revision&&activeTransferRequest?.orderMode===checkedMode
-    ?activeTransferRequest.id:null;
+  const confirm=el('button','保存并制作教材','primary');confirm.type='button';confirm.disabled=!available;
+  confirm.hidden=Boolean(savedRequest);
   const refresh=el('button','刷新核对状态','quiet-button');
-  refresh.type='button';refresh.hidden=!active;
-  async function refreshStatus(id){
-   const reply=await api('/api/confirm?request_id='+id);
+  refresh.type='button';refresh.hidden=true;
+  let statusTimer,statusRead=0,requestId=savedRequest,shownStatus,deliveryRank,deliveryDeadline;
+  $('preconfirmation').addEventListener('close',()=>clearTimeout(statusTimer),{once:true});
+  async function refreshStatus(){
+   clearTimeout(statusTimer);
    if(k!==reviewSeq||!$('preconfirmation').open)return;
-   renderTransferRequest(state,reply);
+   const read=++statusRead;
+   const query=requestId?'request_id='+encodeURIComponent(requestId):
+    'order_mode='+encodeURIComponent(recoverOrder?'recover':checkedMode);
+   const reply=await api('/api/confirm?'+query);
+   if(read!==statusRead||k!==reviewSeq||!$('preconfirmation').open)return;
+   if(reply.request_id){
+    if(requestId&&reply.request_id!==requestId)return;
+    if(!savedRequest&&reply.draft_revision!==status.draft_revision){
+     confirm.hidden=true;
+     state.replaceChildren(el('p','清单已变更，请重新打开转存页面。','status-note'));
+     return reply;
+    }
+    if(recoverOrder&&['strict','ready_ordered'].includes(reply.order_mode)){
+     checkedMode=reply.order_mode;$('mode').value=checkedMode;recoverOrder=false;
+    }
+    requestId=reply.request_id;
+    const current=JSON.stringify(reply);
+    if(current!==shownStatus){
+     renderTransferRequest(state,reply,refreshStatus);
+     shownStatus=current;
+    }
+    confirm.hidden=Boolean(savedRequest)||reply.state!=='scope_submission_incomplete';
+    refresh.hidden=false;
+    const waiting=awaitingStrictDelivery(reply);
+    if(waiting&&deliveryRank!==reply.active_item_rank){
+     deliveryRank=reply.active_item_rank;
+     deliveryDeadline=Date.now()+20*60*1000;
+    }else if(!waiting){
+     deliveryRank=undefined;
+    }
+    const active=reply.desktop_busy||['scope_submission_incomplete','await_dsh_scope','notification_accepted','execution_notification_accepted'].includes(reply.state);
+    const delay=active?4000:waiting&&Date.now()<deliveryDeadline?20000:0;
+    if(delay){
+     statusTimer=setTimeout(()=>void refreshStatus().catch(()=>{
+      if(read+1===statusRead&&k===reviewSeq&&$('preconfirmation').open){
+       state.append(el('p','暂时未能读回结果，请刷新核对状态。','status-note notice'));
+       shownStatus=undefined;
+      }
+     }),delay);
+    }
+   }
+   return reply;
   }
   refresh.addEventListener('click',async()=>{
    refresh.disabled=true;
-   try{await refreshStatus(activeTransferRequest.id);}
-   catch{if(k===reviewSeq&&$('preconfirmation').open)state.replaceChildren(el('p','未能读回核对结果，请再次刷新。','status-note notice'));}
+   try{await refreshStatus();}
+   catch{if(k===reviewSeq&&$('preconfirmation').open){
+    shownStatus=undefined;
+    state.replaceChildren(el('p','未能读回核对结果，请再次刷新。','status-note notice'));
+   }}
    finally{refresh.disabled=false;}
   });
-  if(active){
-   confirm.hidden=true;
-   await refreshStatus(active);
-   if(k!==reviewSeq||!$('preconfirmation').open)return;
-  }else if(available)state.append(el('p','DSH 核对范围和容量后，由你在本机确认。','status-note'));
+  const record=status.recovery_available?await refreshStatus():null;
+  if(k!==reviewSeq||!$('preconfirmation').open)return;
+  if(!record?.request_id&&available)state.append(el('p','按清单顺序核对和取得资料。合格实收后进入教材制作。','status-note'));
   else if(status.ordered_items.length>status.maximum_request_items)state.append(el('p','每次最多核对 4 项。','status-note'));
   confirm.addEventListener('click',async()=>{
    confirm.disabled=true;
    try{
-    const reply=await api('/api/confirm',{
-     revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:checkedMode
+    recoverOrder=false;
+    const saved=await api('/api/confirm',{
+     revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true
     });
-    activeTransferRequest={revision:status.draft_revision,id:reply.request_id,orderMode:checkedMode};
-    try{sessionStorage.setItem('worldanalysis.transfer-request',JSON.stringify(activeTransferRequest));}catch{}
-    confirm.hidden=true;refresh.hidden=false;
-    if(k===reviewSeq&&$('preconfirmation').open)renderTransferRequest(state,reply);
+    requestId=saved.request_id;
+    if(k===reviewSeq&&$('preconfirmation').open)await refreshStatus();
    }catch(error){
     if(k===reviewSeq&&$('preconfirmation').open)state.replaceChildren(el('p',selectionFailure(error),'status-note notice'));
    }finally{confirm.disabled=!available;}
   });
   checks.append(state,confirm,refresh);
-  box.append(order,checks);
+  if(!savedRequest)box.append(order);
+  box.append(checks);
  }catch{if(k===reviewSeq&&$('preconfirmation').open)box.replaceChildren(el('p','未能加载转存信息，请重试。','status-note notice'));}
 }
 $('local-open').addEventListener('click',()=>void localPanel());$('local-close').addEventListener('click',()=>closeDialog($('local-status')));
 $('local-library-open').addEventListener('click',()=>void textbookPanel());
 $('preconfirm-open').addEventListener('click',()=>void preconfirmPanel());$('preconfirm-close').addEventListener('click',()=>closeDialog($('preconfirmation')));
+const savedBatchRequest=new URLSearchParams(location.search).get('batch');
+if(/^transfer-[a-f0-9]{40}$/.test(savedBatchRequest||''))void preconfirmPanel(savedBatchRequest);

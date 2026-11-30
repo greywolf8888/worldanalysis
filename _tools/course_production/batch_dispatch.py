@@ -3,6 +3,8 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from runpy import run_path
+import re
 
 import batch
 from analysis_priority_order import resolved_priorities, submitted_order
@@ -23,6 +25,8 @@ DIRECT_CORE_SUFFIXES = {
 PARTIAL_SUFFIXES = (".tmp", ".part", ".partial", ".crdownload", ".download", ".baiduyun.downloading",
                     ".aria2", ".!qb", ".xltd", ".filepart")
 SCHEMA = 1
+UNIFIED_LAYOUT = "unified_version_container"
+RESOURCE_VERSION = re.compile(r"rv_[a-f0-9]{64}\Z")
 
 
 def is_plain_dir(path):
@@ -51,14 +55,53 @@ def direct_course(path):
 def candidates(source, layout=None, registered=()):
     if not is_plain_dir(source):
         return []
+    if layout == UNIFIED_LAYOUT:
+        projects = []
+        for version in batch.project_candidates(source):
+            if not RESOURCE_VERSION.fullmatch(version.name) or not is_plain_dir(version):
+                continue
+            children = list(version.iterdir())
+            if len(children) == 1 and is_plain_dir(children[0]):
+                projects.append(children[0])
+        return projects
     return [item for item in batch.project_candidates(source)
             if item.name not in OUTPUT_NAMES and not item.name.startswith(".")
             and (layout != "direct-evidence" or item.name in registered or direct_course(item))]
 
 
-def discover(root):
+def unified_binding(root, bindings):
+    workspace = root.parent
+    policy = workspace / "_ingest/wangzjk-to-pan/v4-review/workspace_paths.py"
+    if not policy.is_file():
+        return None
+    settings = run_path(str(policy))["path_bindings"](workspace=workspace)
+    paths = settings["paths"]
+    if settings.get("intake_layout") != UNIFIED_LAYOUT or not paths.get("intake") or not paths.get("delivery_vault"):
+        return None
+    source, vault = (batch.safe_path(Path(paths[key])) for key in ("intake", "delivery_vault"))
+    if source == root or not source.is_relative_to(root) or not vault.is_relative_to(root):
+        return None
+    if not is_plain_dir(source) or not is_plain_dir(vault) or vault.is_relative_to(source) or source.is_relative_to(vault):
+        return None
+    label = "统一收件"
+    for category, binding in bindings.items():
+        if binding.get("layout") == UNIFIED_LAYOUT and (binding["source"], binding["vault"]) == (str(source), str(vault)):
+            label = category
+            break
+    else:
+        if label in bindings:
+            label += "-" + batch.digest([str(source), str(vault)])[:16]
+    return {"category": label, "source": str(source), "vault": str(vault), "layout": UNIFIED_LAYOUT}
+
+
+def discover(root, bindings=None):
     categories, uncertain = [], []
+    unified = unified_binding(root, bindings or {})
+    if unified:
+        categories.append(unified)
     for folder in candidates(root):
+        if unified and (folder == Path(unified["source"]) or folder == Path(unified["vault"])):
+            continue
         if folder.name in INPUT_NAMES:
             uncertain.append({"category": folder.name, "detail": "总目录直属输入容器缺分类层"})
             continue
@@ -137,7 +180,7 @@ def refresh_queue(queue, *, moment=None):
     projects = queue["projects"]
     source = Path(queue["source"])
     rows_by_name = {row["name"]: row for row in projects}
-    present = {p.name: p for p in candidates(source, queue.get("dispatch_layout"), rows_by_name)}
+    present = {p.relative_to(source).as_posix(): p for p in candidates(source, queue.get("dispatch_layout"), rows_by_name)}
     missing = [row for row in projects if row["name"] not in present]
     identity_pending, unassigned = [], []
     for name, path in present.items():
@@ -219,7 +262,7 @@ def bind_categories(info, registry, categories, legacy_manifests):
         # Existing reader-visible projects signal that a historical ledger may
         # already exist. Never silently start another authoritative list.
         vault = Path(cat["vault"])
-        if vault.is_dir() and any(is_plain_dir(item) and item.name not in OUTPUT_NAMES
+        if cat.get("layout") != UNIFIED_LAYOUT and vault.is_dir() and any(is_plain_dir(item) and item.name not in OUTPUT_NAMES
                                   and not item.name.startswith(".") for item in vault.iterdir()):
             raise ValueError(f"分类已有正式阅读项目，请提供既有权威批次 --legacy-manifest {name}")
         bindings[name] = {**cat, "manifest": str(manifest)}
@@ -299,9 +342,12 @@ def refresh_handoff(info, bound):
 
 
 def match_intakes(workspace, plans, intakes, pairs, blocked):
-    """Project an unambiguous complete file-set match, using no title heuristic."""
+    """Project identity-bound, stable receipts and legacy complete file matches."""
     cached = defaultdict(list)
+    by_folder = defaultdict(list)
     for binding, row in pairs:
+        folder = (Path(binding["source"]) / row["name"]).relative_to(workspace).as_posix()
+        by_folder[folder].append((binding, row))
         if not batch.eligible_pending(row) or not row["metadata"]:
             continue
         shape = handoff.files_by_path(row["metadata"], local=True)
@@ -311,20 +357,49 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
     warnings = []
     held = set()
     for plan in plans.values():
+        new_downloads = {}
+        if any("receive_target" in item for item in plan["items"]):
+            try:
+                new_downloads = handoff.download_evidence(workspace, plan["confirmation_task_ref"])
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                warnings.append({"record": plan["batch_id"], "reason": str(error).splitlines()[0]})
         for item in plan["items"]:
             item_id = item["queue_item_id"]
             intake = intakes.get(item_id)
-            if intake and intake["accepted_order_revision"] == plan["order_revision"]:
+            receipt = new_downloads.get(item_id)
+            needs_download = "receive_target" in item
+            project_folder = plan.get("acquisition_scope") == handoff.PROJECT_FOLDER
+            if intake and not needs_download and intake["accepted_order_revision"] == plan["order_revision"]:
                 continue
+            reserved = set()
             try:
-                scope, remote_shapes = handoff.load_range(workspace, item, local_shapes=True)
-                if scope != "recursive" or not remote_shapes[0]:
-                    continue
-                by_match_id = {}
-                for remote in remote_shapes:
-                    for pair in cached.get(tuple(sorted(remote.items())), ()):
-                        by_match_id[pair[1]["id"]] = pair
-                matches = list(by_match_id.values())
+                remote_shapes, matches = None, []
+                if not project_folder:
+                    scope, remote_shapes = handoff.load_range(workspace, item, local_shapes=True)
+                    if scope != "recursive" or not remote_shapes[0]:
+                        continue
+                    by_match_id = {pair[1]["id"]: pair for remote in remote_shapes
+                                   for pair in cached.get(tuple(sorted(remote.items())), ())}
+                    matches = list(by_match_id.values())
+                if needs_download:
+                    reserved = {row["id"] for _, row in matches}
+                    matches = []
+                    if receipt:
+                        folder = receipt["source_folder"]
+                        folders = {folder, *receipt.get("extra_reserved_folders", [])}
+                        reserved.update(row["id"] for source in folders for _, row in by_folder.get(source, ())
+                                        if row["status"] == batch.PENDING)
+                        observed = handoff.stable_download_files(receipt)
+                        if (observed and receipt.get("download_receipt_ref") and receipt.get("source_revision") == item["source_revision"]
+                                and receipt.get("range_manifest_ref") == item["range_manifest_ref"]
+                                and receipt.get("acquisition_scope") == plan.get("acquisition_scope")):
+                            for binding, row in by_folder.get(folder, ()):
+                                recorded = {file["file"]: (file["bytes"], file["mtime_ns"]) for file in row["metadata"]}
+                                if (batch.eligible_pending(row) and recorded == observed
+                                        and unified_source_matches(binding, row, item)
+                                        and (not intake or row["id"] == intake["local_project_id"])):
+                                    matches.append((binding, row))
+                    held.update(reserved - {entry["id"] for _, entry in matches})
                 if intake:
                     matches = [pair for pair in matches if pair[1]["id"] == intake["local_project_id"]]
                 if item_id in blocked:
@@ -335,12 +410,13 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
                     warnings.append({"record": item_id, "reason": "多个本地目录符合相同范围，待核准确身份"})
                     continue
                 if len(matches) == 1:
-                    prospective.append((matches[0], plan, item, intake, remote_shapes))
+                    prospective.append((matches[0], plan, item, intake, remote_shapes, receipt))
             except (OSError, ValueError) as error:
+                held.update(reserved)
                 warnings.append({"record": item_id, "reason": str(error).splitlines()[0]})
     claimed = {intake["local_project_id"]: item_id for item_id, intake in intakes.items()}
     competing = Counter(pair[1]["id"] for pair, *_ in prospective)
-    for (binding, row), plan, item, prior, remote_shapes in prospective:
+    for (binding, row), plan, item, prior, remote_shapes, receipt in prospective:
         item_id = item["queue_item_id"]
         if competing[row["id"]] > 1 or claimed.get(row["id"], item_id) != item_id:
             held.add(row["id"])
@@ -355,12 +431,20 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
             "execution_allowed": True, "batch_id": plan["batch_id"],
             "accepted_order_revision": plan["order_revision"], "local_project_id": row["id"],
             "source_folder": (Path(binding["source"]) / row["name"]).relative_to(workspace).as_posix(),
-            "files": row["metadata"], "download_complete": True, "analysis_ready": True,
+            "files": row["metadata"], "download_complete": receipt["download_complete"] if receipt else True,
+            "analysis_ready": True,
         }
+        if receipt:
+            intake.update({key: receipt[key] for key in ("download_authorization_ref", "download_receipt_ref")})
         try:
+            if receipt and (names := handoff.observed_download_names(receipt)) is not None:
+                intake["observed_names"] = names
             handoff.validate_intake(intake)
             if not actual_intake(workspace, binding, row, intake, remote_shapes):
                 held.add(row["id"])
+                continue
+            if prior and all(prior.get(key) == value for key, value in intake.items()
+                             if key not in {"revision", "observed_at"}):
                 continue
             output = handoff.workspace_file(workspace, f"_exchange/codex/intake/{item_id}.json")
             put(output, intake)
@@ -377,16 +461,21 @@ def actual_intake(workspace, binding, row, intake, remote_shapes):
     actual = batch.metadata(source)
     handoff.require(actual == row["metadata"] == intake["files"], "本地实收文件与登记清单不一致")
     received = handoff.files_by_path(actual, local=True)
-    matches = [remote for remote in remote_shapes if received
-               and all(remote.get(name) == size for name, size in received.items())]
-    handoff.require(len(matches) == 1, "实收路径与确认资料范围不一致或根位置有歧义")
-    handoff.require(intake["download_complete"] == (received == matches[0]), "下载齐全标记与实际范围不一致")
+    if remote_shapes is not None:
+        matches = [remote for remote in remote_shapes if received
+                   and all(remote.get(name) == size for name, size in received.items())]
+        handoff.require(len(matches) == 1, "实收路径与确认资料范围不一致或根位置有歧义")
+        handoff.require(intake["download_complete"] == (received == matches[0]), "下载齐全标记与实际范围不一致")
     if not intake["analysis_ready"] or not batch.eligible_pending(row):
         return False
     if any(size == 0 or name.endswith(PARTIAL_SUFFIXES) for name, size in received.items()):
         return False
-    material = [member for member in actual
-                if Path(member["file"]).suffix.casefold() in DIRECT_CORE_SUFFIXES]
+    # A confirmed mother-folder text file may be a lesson or only a pointer.
+    # The analysis role resolves that from the material before any publication.
+    supported = DIRECT_CORE_SUFFIXES
+    if remote_shapes is None and intake.get("download_receipt_ref"):
+        supported = supported | {".txt"}
+    material = [member for member in actual if Path(member["file"]).suffix.casefold() in supported]
     if not material:
         return False
     for member in material:
@@ -395,6 +484,13 @@ def actual_intake(workspace, binding, row, intake, remote_shapes):
             if not stream.read(1):
                 return False
     return True
+
+
+def unified_source_matches(binding, row, item):
+    if binding.get("layout") != UNIFIED_LAYOUT:
+        return True
+    parts = Path(row["name"]).parts
+    return len(parts) == 2 and parts[0] == item["resource_version_id"] and parts[1] == row.get("project_name")
 
 
 def planned_work(info, pairs):
@@ -413,7 +509,9 @@ def planned_work(info, pairs):
                 result.append(handoff.Planned(plan, item, binding, row, False, blocker))
                 continue
             if not intake:
-                result.append(handoff.Planned(plan, item, None, None, False, "等待实收匹配"))
+                blocker = ("等待母文件夹已稳定实收资料"
+                           if plan.get("acquisition_scope") == handoff.PROJECT_FOLDER else "等待实收匹配")
+                result.append(handoff.Planned(plan, item, None, None, False, blocker))
                 continue
             try:
                 shared = ("queue_item_id", "resource_version_id", "source_id", "source_revision",
@@ -421,6 +519,7 @@ def planned_work(info, pairs):
                 handoff.require(all(item[field] == intake[field] for field in shared)
                                 and intake["batch_id"] == plan["batch_id"], "收件资料身份与确认计划冲突")
                 handoff.require(row is not None, "本地项目尚未登记在正式批次")
+                handoff.require(unified_source_matches(binding, row, item), "统一收件目录与授权资料版本不同")
                 # A previously signed edition retains its existing local identity
                 # even after its original has been explicitly retired.
                 if row["status"] in batch.PUBLISHED | {batch.REUSED, batch.ARCHIVED}:
@@ -430,8 +529,13 @@ def planned_work(info, pairs):
                     continue
                 handoff.require(intake["accepted_order_revision"] == plan["order_revision"],
                                 "等待本地接收最新顺序修订")
-                scope, remote_shapes = handoff.load_range(workspace, item, local_shapes=True)
-                handoff.require(scope == "recursive", "只有根级网盘读回，待实质文件清单")
+                if "receive_target" in item:
+                    handoff.require(intake.get("download_receipt_ref") is not None, "等待专用 DSH 的下载实收回执")
+                    handoff.verify_intake_download(workspace, plan, item, intake)
+                remote_shapes = None
+                if plan.get("acquisition_scope") != handoff.PROJECT_FOLDER:
+                    scope, remote_shapes = handoff.load_range(workspace, item, local_shapes=True)
+                    handoff.require(scope == "recursive", "只有根级网盘读回，待实质文件清单")
                 ready = actual_intake(workspace, binding, row, intake, remote_shapes)
                 blocker = "" if ready else "等待稳定且可分析的实收范围"
             except (OSError, ValueError) as error:
@@ -482,6 +586,9 @@ def dispatch_selection(bound, info=None, *, preparing=False):
     active = bool(running) and not preparing
     planned = planned_work(info, pairs) if info and info.get("v4_handoff") and not active else ()
     held = set((info or {}).get("v4_handoff", {}).get("held", ()))
+    verified_intakes = {item.row["id"] for item in planned if item.ready and item.row is not None}
+    held.update(row["id"] for binding, row in pairs if binding.get("layout") == UNIFIED_LAYOUT
+                and row["status"] == batch.PENDING and row["id"] not in verified_intakes)
     settings = worker_state(info or {})
     assignments = present_assignments(settings, {row["id"]: (binding, row) for binding, row in pairs})
     held.update(key for key, job in assignments.items() if preparing or job["state"] != "ready")
@@ -539,7 +646,9 @@ def brief_next(selection):
     out = {field: row[field] for field in ("sequence", "id", "name", "status", "arrival_at",
                                           "ready_at", "package", "course_folder", "re_review",
                                           "v4_order", "analysis_priority") if field in row}
-    return {**out, "category": binding["category"], "manifest": binding["manifest"],
+    return {**out, "name": row.get("project_name", row["name"]),
+            "category": "统一收件" if binding.get("layout") == UNIFIED_LAYOUT else binding["category"],
+            "manifest": binding["manifest"],
             "source_folder": str(Path(binding["source"]) / row["name"]), "vault": binding["vault"]}
 
 
@@ -571,6 +680,8 @@ def require_global_turn(registry, manifest, row, user_order_reason=None):
         if target_row["id"] not in pending_assignments and len(pending_assignments) >= settings["limit"]:
             raise ValueError("分析席位已满，请先接续已分配项目")
         matched = [value for value in planned_work(info, course_pairs(bound)) if value.row is target_row]
+        if target.get("dispatch_layout") == UNIFIED_LAYOUT and not matched:
+            raise ValueError("统一来件须有同一资料版本的正式实收记录")
         if matched and not matched[0].ready:
             raise ValueError(f"用户指定项的已确认资料须先完成实收匹配：{matched[0].blocker}")
         return matched[0].summary() if matched else None
@@ -653,16 +764,17 @@ def summarize(info, categories, uncertain, *, refresh):
         queue = by_category.get(name)
         rows = queue["projects"] if queue else []
         registered = {row["name"] for row in rows}
-        present = {p.name for p in candidates(source, binding.get("layout"), registered) if batch.is_project(p)}
+        present = {p.relative_to(source).as_posix() for p in candidates(source, binding.get("layout"), registered)
+                   if batch.is_project(p)}
         counts = dict(Counter(row["status"] for row in rows))
         entries.append({**binding, "source_available": name in discovered_names,
                         "registered": len(rows), "present": len(present), "counts": counts,
                         "new_not_registered": sorted(present - registered, key=batch.natural),
-                        "new_waiting": [{"sequence": row["sequence"], "name": row["name"],
+                        "new_waiting": [{"sequence": row["sequence"], "name": row.get("project_name", row["name"]),
                                          "detail": row.get("arrival_blocker")}
                                         for row in rows if row.get("arrival_at")
                                         and row["status"] == batch.PENDING and not row.get("ready_at")],
-                        "missing_registered": [{"sequence": row["sequence"], "name": row["name"]}
+                        "missing_registered": [{"sequence": row["sequence"], "name": row.get("project_name", row["name"])}
                                                for row in rows if row["name"] not in present],
                         "identity_pending": queue.get("identity_pending", []) if queue else [],
                         "re_review_pending": [row["sequence"] for row in rows
@@ -709,14 +821,14 @@ def dispatch(root, registry, legacy_manifests=(), *, refresh=False, settle_secon
     if settle_seconds < 1:
         raise ValueError("新增项目稳定时间至少一秒，需两次盘点")
     if not refresh:
-        categories, uncertain = discover(root)
         info = registry_data(root, registry)
+        categories, uncertain = discover(root, info["bindings"])
         bind_categories(info, registry, categories, legacy_manifests)
         return summarize(info, categories, uncertain, refresh=False)
     registry.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(registry.with_suffix(registry.suffix + ".lock")):
-        categories, uncertain = discover(root)
         info = registry_data(root, registry)
+        categories, uncertain = discover(root, info["bindings"])
         bind_categories(info, registry, categories, legacy_manifests)
         # Persist bindings first so a restart can recover without creating another
         # identity; all authoritative course states remain in the category ledgers.

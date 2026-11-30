@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -45,7 +46,6 @@ BROWSER_ELECTRON_VERSION = "44.10.2"
 BROWSER_ELECTRON_ROOT = ROOT / "browser-runtime" / f"electron-{BROWSER_ELECTRON_VERSION}"
 BROWSER_ELECTRON_RECORD = BROWSER_ELECTRON_ROOT.with_name(f"{BROWSER_ELECTRON_ROOT.name}.json")
 DISPATCH_LOCK = PROJECT / '.runtime/v4-dsh-control-dispatches/.active-dispatch.json'
-TRANSFER_RUNNER = PROJECT / '_ingest/wangzjk-to-pan/fast-agent.mjs'
 CHECKPOINT = ROOT / "readiness.json"
 ISOLATION_PATCH = ROOT / "config/runtime-isolation.yml"
 DESKTOP_EXE = "DeepSeek Harness.exe"
@@ -57,6 +57,10 @@ WEB_LAUNCH = re.compile(rb"dsh web: (http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
 DEVICE_NAME = re.compile(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", re.IGNORECASE)
 DSH_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+DOWNLOAD_RUNNER_SAMPLE = b'Worldanalysis dedicated download runner\n'
+DOWNLOAD_FIXTURE_URL = 'http://127.0.0.1:8782/'
+READBACK_KINDS = frozenset({'dedicated_local_readback', 'dedicated_transfer_readback',
+                            'dedicated_download_runner_readback'})
 
 
 def exact(path):
@@ -79,10 +83,10 @@ def project_directory(path):
     return path
 
 
-def read_record_bytes(path):
+def read_record_bytes(path, limit=MAX_RESPONSE):
     with exact(path).open("rb") as stream:
-        raw = stream.read(MAX_RESPONSE + 1)
-    if len(raw) > MAX_RESPONSE:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("运行记录超出读取范围")
     return raw
 
@@ -320,52 +324,123 @@ def matching_installed_desktop(fingerprints=None):
     return None
 
 
+def existing_desktop_owner(executables, user_data):
+    """Identify the owning window from the authenticated G project host."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        discovery = read_json(DESKTOP_DISCOVERY)
+        binding = read_desktop_binding()
+        observed = bridge_probe(discovery, session_id=binding['session_id'], deadline=time.monotonic() + 1.5)['session']
+        if not desktop_session_summary(observed, binding)['identity_verified'] or observed.get('live') is not True:
+            return None
+        process = psutil.Process(discovery['pid'])
+        latest = read_json(DESKTOP_DISCOVERY)
+        if any(latest.get(key) != discovery.get(key) for key in ('url', 'pid', 'instanceId', 'running')):
+            return None
+        for candidate in (process, *process.parents()[:4]):
+            image = Path(candidate.exe())
+            if image not in executables:
+                continue
+            directories = [Path(arg.split('=', 1)[1]) for arg in candidate.cmdline()
+                           if arg.casefold().startswith('--user-data-dir=')]
+            if directories == [user_data] and candidate.is_running():
+                return candidate.pid, image
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, HTTPException, psutil.Error):
+        return None
+    return None
+
+
+def desktop_window_readback(pid, executable, *, existing=False):
+    helper = exact(PROJECT / '_tools/dsh_desktop_welcome.py')
+    arguments = [sys.executable, '-B', '-E', '-X', 'utf8', str(helper), str(pid), str(executable)]
+    if existing:
+        arguments.append('--existing')
+    try:
+        result = subprocess.run(arguments, cwd=PROJECT, capture_output=True, text=True,
+                                timeout=15 if existing else 17,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired:
+        return 'window_readback_timed_out'
+    readback = result.stdout.strip()
+    known = {'workspace_ready', 'workspace_after_skip', 'workspace_background', 'welcome_entry', 'welcome_setup',
+             'welcome_waiting', 'workspace_not_read_back', 'process_exited', 'target_path_unavailable', 'target_path_mismatch'}
+    ready = {'workspace_ready', 'workspace_after_skip', 'workspace_background', 'welcome_entry', 'welcome_setup', 'welcome_waiting'}
+    if readback not in known or (readback in ready and result.returncode != 0):
+        return 'readback_unavailable'
+    return readback
+
+
+def desktop_launch_feedback(readback, log):
+    if readback in {'workspace_ready', 'workspace_after_skip'}:
+        return 0
+    instructions = {
+        'workspace_background': '专用工作区已打开。请从 Windows 任务栏切到 DeepSeek Harness。',
+        'welcome_entry': '专用 DSH 已打开欢迎页。可选择「添加 API Key」后点「稍后配置」，或按需在应用内登录。',
+        'welcome_setup': '专用 DSH 已打开设置页。可点「稍后配置」进入工作区。',
+        'welcome_waiting': '专用 DSH 已打开欢迎窗口。请按窗口中实际显示的提示继续。',
+    }.get(readback)
+    if instructions is not None:
+        if sys.stdout is not None:
+            print(instructions)
+        return 2
+    raise ValueError(f'专用 DSH 窗口尚未确认。请先查看任务栏中的原窗口。启动记录位于 {log}')
+
+
 def start_desktop():
+    started = time.monotonic()
     # The current Windows installation can start the registered build when the identical portable copy exits early.
     if (ROOT / "runtime.json").exists():
         runtime = check_runtime()
         folder = matching_installed_desktop(runtime["files_sha256"]) or RUNTIME
+        executables = {folder / DESKTOP_EXE, RUNTIME / DESKTOP_EXE}
     else:
         folder = matching_installed_desktop()
         if folder is None:
             raise ValueError("请先安装并打开官方 DeepSeek Harness 桌面版，完成 Windows 安装登记。")
+        executables = {folder / DESKTOP_EXE}
     executable = exact(folder / DESKTOP_EXE)
     desktop_data = project_directory(ROOT / "desktop-user-data")
     logs = project_directory(ROOT / "logs")
     log = logs / "desktop-launcher.log"
     if log.exists():
         exact(log)
+
+    def recorded_readback(pid, readback, route):
+        now = datetime.now().astimezone().isoformat(timespec='seconds')
+        with log.open('a', encoding='utf-8') as output:
+            output.write(f'{now} 专用工作区 {pid}: {readback} ({route}, {time.monotonic() - started:.2f}s)\n')
+        return desktop_launch_feedback(readback, log)
+
+    if owner := existing_desktop_owner(executables, desktop_data):
+        pid, image = owner
+        readback = desktop_window_readback(pid, image, existing=True)
+        if readback not in {'process_exited', 'workspace_not_read_back'}:
+            return recorded_readback(pid, readback, 'existing')
+
     env = runtime_environment()
     env.pop("ELECTRON_RUN_AS_NODE", None)
     env["DSH_DESKTOP_DIAGNOSTIC_FILE"] = str(logs / "desktop-startup.txt")
     env["DSH_BAIDU_NETDISK_CREDENTIAL_DIR"] = str(project_directory(ROOT / "desktop-netdisk-credentials"))
     env["DSH_INNER_BROWSER_STATE_DIR"] = str(project_directory(ROOT / "desktop-inner-browser"))
     env["BSK_HOME"] = str(project_directory(ROOT / "desktop-browser-skill"))
-    with log.open("a", encoding="utf-8") as output:
-        process = subprocess.Popen([str(executable), f"--user-data-dir={desktop_data}"], cwd=folder, env=env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-        output.write(f"{stamp} 已启动 {process.pid} {executable}\n")
-        try:
-            code = process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            output.flush()
-            helper = exact(PROJECT / "_tools/dsh_desktop_welcome.py")
-            result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(helper),
-                                     str(process.pid), str(executable)],
-                                    cwd=PROJECT, env=env, capture_output=True, text=True, timeout=45,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            readback = result.stdout.strip() or "readback_unavailable"
-            output.write(f"{stamp} 专用工作区 {process.pid}: {readback}\n")
-            if result.returncode or readback not in {"workspace_after_skip", "workspace_ready", "process_exited"}:
-                raise ValueError(f"专用 DSH 未能自动进入工作区。启动记录位于 {log}")
-            if process.poll() not in (None, 0):
-                raise ValueError(f"专用 DSH 启动后退出。启动记录位于 {log}")
-            return 0
-        if code:
-            output.write(f"{stamp} 启动退出 0x{code:08X}\n")
-            raise ValueError(f"DSH 未能打开。启动记录位于 {log}")
-    return 0
+    process = subprocess.Popen([str(executable), f'--user-data-dir={desktop_data}'], cwd=folder, env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stamp = datetime.now().astimezone().isoformat(timespec='seconds')
+    with log.open('a', encoding='utf-8') as output:
+        output.write(f'{stamp} 已启动 {process.pid} {executable}\n')
+    readback = desktop_window_readback(process.pid, executable)
+    code = process.poll()
+    if code not in (None, 0):
+        return recorded_readback(process.pid, f'launch_exit_0x{code:08X}', 'started')
+    if code == 0 or readback == 'process_exited':
+        if owner := existing_desktop_owner(executables, desktop_data):
+            pid, image = owner
+            return recorded_readback(pid, desktop_window_readback(pid, image, existing=True), 'single_instance')
+        readback = 'single_instance_not_verified'
+    return recorded_readback(process.pid, readback, 'started')
 
 
 def prepare():
@@ -446,7 +521,7 @@ def bridge_identity(record, *, timeout=3):
     return port
 
 
-def bridge_probe(record, *, session_id=None, deadline=None):
+def bridge_probe(record, *, session_id=None, deadline=None, recent=False):
     def remaining():
         if deadline is None:
             return 3
@@ -503,7 +578,10 @@ def bridge_probe(record, *, session_id=None, deadline=None):
     result = {"loopback": True, "unauthenticated_status": 401, "protocol": details["protocolVersion"],
               "tools": len(tools), "session_readback": len(sessions)}
     if session_id is not None:
-        observed = post(4, "tools/call", {"name": "dsh_get_session", "arguments": {"sessionId": session_id}})
+        arguments = {"sessionId": session_id}
+        if recent:
+            arguments.update(includeRecentEvents=True, maxMessages=60)
+        observed = post(4, "tools/call", {"name": "dsh_get_session", "arguments": arguments})
         session = observed.get("structuredContent")
         if observed.get("isError") is not False or not isinstance(session, dict):
             raise ValueError("专用桌面未返回已配置会话")
@@ -599,10 +677,11 @@ def verify():
 
 
 def intake_binding(frozen=None):
-    from workspace_paths import path_bindings
+    from workspace_paths import UNIFIED_INTAKE_LAYOUT, path_bindings
 
     version = frozen.get('version_id') if isinstance(frozen, dict) else None
-    if frozen is not None and (not isinstance(version, str) or set(frozen) != {'version_id', 'root'}):
+    if frozen is not None and (not isinstance(version, str) or set(frozen) not in ({'version_id', 'root'},
+                                                                                {'version_id', 'root', 'layout'})):
         raise ValueError('收件位置需要固定目录和版本')
     values = path_bindings(workspace=PROJECT, version_id=version)
     value = values['paths']['intake']
@@ -610,9 +689,11 @@ def intake_binding(frozen=None):
     if root is None or not root.is_relative_to(PROJECT) or root == PROJECT or not exact(root).is_dir():
         raise ValueError('任务收件目录不可用')
     binding = {'version_id': values['version_id'], 'root': root.as_posix()}
-    if frozen is not None and frozen != binding:
-        if frozen['root'] != root.relative_to(PROJECT).as_posix():
-            raise ValueError('任务固定收件位置与登记不一致')
+    if values.get('intake_layout') == UNIFIED_INTAKE_LAYOUT:
+        binding['layout'] = UNIFIED_INTAKE_LAYOUT
+    if frozen is not None and (frozen.get('layout') != binding.get('layout')
+            or frozen.get('root') not in (binding['root'], root.relative_to(PROJECT).as_posix())):
+        raise ValueError('任务固定收件位置与登记不一致')
     return binding
 
 
@@ -629,16 +710,22 @@ def receipt_path_matches(value, location):
             (value == location.relative_to(PROJECT).as_posix() or Path(value) == location))
 
 
-def new_readback_task(kind, transfer_request_id=None):
-    if kind not in {'dedicated_local_readback', 'dedicated_transfer_readback'}:
+def new_readback_task(kind, transfer_request_id=None, *, windows_download_client=False):
+    if kind not in READBACK_KINDS:
         raise ValueError('仅支持专用 DSH 只读交接任务')
     inputs = {'kind': kind}
+    if windows_download_client:
+        if kind != 'dedicated_download_runner_readback' or transfer_request_id is not None:
+            raise ValueError('仅下载能力只读任务可声明官方 Windows 客户端')
+        inputs['download_provider'] = 'baidu_windows_client'
     if transfer_request_id is not None:
         if kind != 'dedicated_transfer_readback':
             raise ValueError('仅账号与目录读回可绑定转存申请')
         _, request_ref, _ = task_file(transfer_request_id, '_exchange/control/transfer-requests')
         inputs['transfer_request_ref'] = request_ref
     task_id = 'dsh-readback-' + uuid4().hex
+    if kind == 'dedicated_download_runner_readback' and not windows_download_client:
+        project_directory(PROJECT / '下载暂存/.worldanalysis-download-checks')
     relative = f'_exchange/control/tasks/{task_id}.json'
     create_record(PROJECT / relative, {
         'schema_version': 1, 'record_type': 'control_task', 'producer': 'codex-control',
@@ -827,22 +914,62 @@ def dispatch_lock(operation):
         DISPATCH_LOCK.unlink()
 
 
+def prior_readback_attempt(attempt):
+    if attempt.get('kind') not in READBACK_KINDS:
+        return False
+    try:
+        task_id = attempt.get('taskId')
+        _, ref, task = task_file(task_id, '_exchange/control/tasks/')
+    except (OSError, ValueError, TypeError):
+        return False
+    return (ref['sha256'] == attempt.get('sha256') and task.get('task_id') == task_id
+            and task.get('record_type') == 'control_task' and task.get('producer') == 'codex-control'
+            and task.get('plan_version') == 'V4' and task.get('schema_version') == 1
+            and task.get('target_role') == 'dedicated_dsh' and task.get('execution_allowed') is False
+            and task.get('authorization_ref') is None and task.get('demo') is not True
+            and task.get('receipt_path') == f'_exchange/dsh/receipts/{task_id}.json'
+            and (task.get('inputs') or {}).get('kind') == attempt['kind'])
+
+
+def verify_prior_desktop_download(attempt):
+    from dsh_download_receipt import CONFIRMATIONS, TASKS, download_provider, latest_receipt, verify_download_receipt
+
+    task_id = attempt['taskId']
+    _, task_ref, task = task_file(task_id, TASKS)
+    _, authorization_ref, auth = task_file(task_id, CONFIRMATIONS)
+    receipt_ref = latest_receipt(PROJECT, task_id, download_provider(auth))
+    if (receipt_ref is None or task_ref['sha256'] != attempt.get('sha256') or task.get('session_id') != attempt['sessionId']
+            or task.get('authorization_ref') != authorization_ref):
+        raise ValueError('原专用会话的下载任务与派发记录不符')
+    verified = verify_download_receipt(PROJECT, authorization_ref=authorization_ref,
+        transfer_task_ref=auth['transfer_task_ref'], receipt_ref=receipt_ref, expected_session=attempt['sessionId'])
+    if not verified['download_complete']:
+        raise ValueError('原专用会话仍有未对账的下载，先核对实际文件')
+
+
 def rebind_desktop(session_id):
     if not re.fullmatch('session-' + DSH_UUID, session_id):
         raise ValueError('专用 DSH 会话编号无效')
     with dispatch_lock('dsh_desktop_rebind'):
         route = ROOT / 'transfer-route.json'
-        if route.exists() and read_json(route).get('mode') != 'paused':
+        if route.exists() and read_json(route).get('mode') not in {'legacy', 'paused'}:
             raise ValueError('先关闭当前专用执行归属，再换会话')
         existing = read_json(DESKTOP_READBACK_BINDING) if DESKTOP_READBACK_BINDING.exists() else {}
+        outstanding_readbacks = []
         if existing.get('session_id') != session_id and existing.get('session_id') is not None:
-            for location in DISPATCH_LOCK.parent.glob('*.attempt.json'):
+            for location in sorted(DISPATCH_LOCK.parent.glob('*.attempt.json')):
                 row = read_json(location)
                 if row.get('sessionId') != existing['session_id']:
                     continue
                 try:
+                    if row.get('kind') == 'dedicated_download':
+                        verify_prior_desktop_download(row)
+                        continue
                     _, _, receipt = task_file(row.get('taskId'), '_exchange/dsh/receipts/')
                 except FileNotFoundError:
+                    if prior_readback_attempt(row):
+                        outstanding_readbacks.append(row['taskId'])
+                        continue
                     raise ValueError('原专用会话仍有无回执任务，先核对实际结果') from None
                 if (receipt.get('task_id') != row.get('taskId') or receipt.get('session_id') != row['sessionId']
                         or receipt.get('task_sha256') != row.get('sha256') or receipt.get('producer') != 'dsh'):
@@ -860,7 +987,10 @@ def rebind_desktop(session_id):
         if any(discovery.get(key) != newest.get(key) for key in ('url', 'pid', 'instanceId', 'running')):
             raise ValueError('专用桥接在读回期间更换，请重新核对')
         write_json(DESKTOP_READBACK_BINDING, binding)
-        return read_desktop_binding()
+        saved = read_desktop_binding()
+        if outstanding_readbacks:
+            saved['unresolved_readbacks'] = outstanding_readbacks
+        return saved
 
 
 def desktop_preflight():
@@ -936,6 +1066,37 @@ def transfer_policy():
     return policy
 
 
+def scope_readback_age(proof):
+    if proof.get('acquisition_scope') == 'project_folder' and proof.get('current_account_ref'):
+        from transfer_requests import CURRENT_ACCOUNT_SCOPE_MAX_SECONDS
+
+        return CURRENT_ACCOUNT_SCOPE_MAX_SECONDS
+    return 300
+
+
+def verify_route_capacity(policy, proof, package_bytes, *, floor, clock=None, capacity_policy_ref=None):
+    now = clock or datetime.now(timezone.utc)
+    if not policy.fresh(proof, scope_readback_age(proof), now) or proof.get('account_matches') is not True:
+        raise ValueError('专用会话的账号及空间读回已失效')
+    readback_clock = datetime.fromisoformat(proof['observed_at'].replace('Z', '+00:00'))
+    # Route designation uses the recorded account readback, while the live
+    # pre-claim and pre-click checks still use their own current 30-second clock.
+    options = {} if capacity_policy_ref is None else {'capacity_policy_ref': capacity_policy_ref}
+    policy.revalidate_capacity(proof.get('capacity'), package_bytes, floor=floor, clock=readback_clock, **options)
+
+
+def verify_scoped_route_capacity(policy, proof, scopes, *, floor):
+    capacity_ref = scopes[0].get('capacity_policy_ref') if len(scopes) == 1 else None
+    budget = scopes[0]['bytes'] if capacity_ref is not None else sum(row['bytes'] for row in scopes)
+    verify_route_capacity(policy, proof, budget, floor=floor, capacity_policy_ref=capacity_ref)
+
+
+def route_holds(policy, queue, permission=None):
+    active = {row['scope'] for row in queue['blocks']
+              if not row['resolved'] and not policy.scoped_historical_block(row, permission)}
+    return (active | {row['scope'] for row in queue['invalid']}) & {'site', 'platform:baidu', 'platform:wangzjk'}
+
+
 def formal_route_status(desktop, task_id=None):
     result = {'netdisk_account': 'unverified', 'production_execution': 'disabled',
               'claim_enabled': False, 'download_enabled': False, 'download_state': 'awaiting_verified_runner'}
@@ -944,17 +1105,13 @@ def formal_route_status(desktop, task_id=None):
     try:
         policy = transfer_policy()
         route = policy.execution_route()
-        result['execution_route'] = route['mode']
-        if not (policy.BRANCH / 'state/crawl_state.JSON').is_file():
-            return {**result, 'execution_gate': 'queue_unregistered'}
         queue = policy.CrawlQueue(policy.BRANCH / 'state').status()
-        holds = {row['scope'] for row in queue['blocks'] if not row['resolved']} | {row['scope'] for row in queue['invalid']}
-        if holds & {'site', 'platform:baidu', 'platform:wangzjk'}:
+        result['execution_route'] = route['mode']
+        holds = route_holds(policy, queue)
+        if holds and (route['mode'] != 'dedicated' or holds != {'platform:baidu'}):
             return {**result, 'execution_gate': 'platform_hold'}
         if route['mode'] != 'dedicated':
             return {**result, 'execution_gate': 'dedicated_route_not_enabled'}
-        if not TRANSFER_RUNNER.is_file() or not exact(TRANSFER_RUNNER).is_file():
-            return {**result, 'execution_gate': 'transfer_runner_unavailable'}
         if not desktop['session']['read_only_ready']:
             return {**result, 'execution_gate': 'dedicated_session_unavailable'}
         task_ref = route['task_ref']
@@ -962,13 +1119,16 @@ def formal_route_status(desktop, task_id=None):
             return {**result, 'execution_gate': 'another_dedicated_task_bound'}
         # Restarts use the pinned bytes and exact user decision again.
         _, _, _, scope = policy.build_artifacts(task_ref)
+        permission = scope[0].get('current_project_historical_hold') if len(scope) == 1 else None
+        if route_holds(policy, queue, permission):
+            return {**result, 'execution_gate': 'platform_hold'}
         receipt, _ = policy.pin(route['readback_ref'], '_exchange/dsh/receipts/', 65_536)
         proof = receipt['result']['dedicated_transfer_readback']
-        if not policy.fresh(proof, 300, datetime.now(timezone.utc)) or proof.get('account_matches') is not True:
+        if not policy.fresh(proof, scope_readback_age(proof), datetime.now(timezone.utc)) or proof.get('account_matches') is not True:
             return {**result, 'execution_gate': 'stale_account_readback'}
         result['netdisk_account'] = 'verified_for_task'
         floor = read_json(policy.BRANCH / 'state/capacity-policy.json')['minimum_free_bytes']
-        policy.revalidate_capacity(proof.get('capacity'), sum(row['bytes'] for row in scope), floor=floor)
+        verify_scoped_route_capacity(policy, proof, scope, floor=floor)
         result['capacity_bytes'] = proof['capacity']['remaining_bytes']
         if queue['control_phase'] != 'paused' or queue['lease']['held'] or DISPATCH_LOCK.exists():
             return {**result, 'execution_gate': 'dispatch_requires_reconciliation'}
@@ -982,22 +1142,137 @@ def formal_route_status(desktop, task_id=None):
         return {**result, 'execution_gate': 'dedicated_execution_unverified'}
 
 
+def legacy_host_census(pid, port):
+    """Locate the recorded PID and any desktop that cannot be matched to the dedicated profile."""
+    command = r'''
+$ErrorActionPreference = 'Stop'
+$recorded = [int]$env:WORLDANALYSIS_LEGACY_CENSUS_PID
+$port = [int]$env:WORLDANALYSIS_LEGACY_CENSUS_PORT
+$dedicated = $env:WORLDANALYSIS_DEDICATED_CENSUS_ROOT + '\'
+$rows = @(Get-CimInstance Win32_Process -Filter "ProcessId = $recorded OR Name = 'DeepSeek Harness.exe' OR Name = 'dsh.exe' OR Name = 'node.exe'")
+$hosts = @($rows | Where-Object {
+    $_.Name -in @('DeepSeek Harness.exe', 'dsh.exe') -or
+    ($_.Name -eq 'node.exe' -and $_.CommandLine -match '@deepseek-ai[\\/]dsh|\.dsh-mcp-worldanalysis')
+})
+$unbound = @($hosts | Where-Object {
+    -not $_.CommandLine -or $_.CommandLine.IndexOf($dedicated, [System.StringComparison]::OrdinalIgnoreCase) -lt 0
+})
+[pscustomobject]@{
+    recorded_pid_present = (@($rows | Where-Object { $_.ProcessId -eq $recorded }).Count -ne 0)
+    unbound_host_count = $unbound.Count
+    listener_count = @((Get-NetTCPConnection -State Listen) | Where-Object { $_.LocalPort -eq $port }).Count
+} | ConvertTo-Json -Compress
+'''
+    powershell = shutil.which('pwsh') or 'powershell.exe'
+    env = {**os.environ, 'WORLDANALYSIS_LEGACY_CENSUS_PID': str(pid), 'WORLDANALYSIS_LEGACY_CENSUS_PORT': str(port),
+           'WORLDANALYSIS_DEDICATED_CENSUS_ROOT': str(ROOT)}
+    result = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-Command', command],
+                            check=True, capture_output=True, env=env, timeout=8,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    return json.loads(result.stdout)
+
+
+def legacy_dispatches_settled(session):
+    if not exact(DISPATCH_LOCK.parent).is_dir():
+        return False
+    formal = {}
+    for path in DISPATCH_LOCK.parent.glob('*.attempt.json'):
+        attempt = read_json(path)
+        name = path.name.removesuffix('.attempt.json')
+        if (attempt.get('taskId') != name or not TASK_ID.fullmatch(name)
+                or not re.fullmatch(r'session-' + DSH_UUID, attempt.get('sessionId') or '')):
+            return False
+        if attempt['sessionId'] != session:
+            continue
+        accepted = read_json(path.with_name(name + '.accepted.json'))
+        task_raw = read_record_bytes(PROJECT / '_exchange/control/tasks' / (name + '.json'))
+        task = json.loads(task_raw)
+        receipt_path = PROJECT / '_exchange/dsh/receipts' / (name + '.json')
+        receipt_raw = read_record_bytes(receipt_path)
+        receipt = json.loads(receipt_raw)
+        if (accepted.get('accepted') is not True or not re.fullmatch(r'[a-f0-9]{64}', attempt.get('sha256') or '')
+                or any(accepted.get(key) != attempt[key] for key in ('taskId', 'sessionId', 'sha256'))
+                or hashlib.sha256(task_raw).hexdigest() != attempt['sha256']
+                or receipt.get('producer') != 'dsh' or receipt.get('record_type') != 'dsh_receipt'
+                or receipt.get('execution_allowed') is not False
+                or receipt.get('state') not in ('ready_for_review', 'completed', 'blocked', 'needs_followup')
+                or (receipt.get('task_id'), receipt.get('session_id'), receipt.get('task_sha256'))
+                        != (name, session, attempt['sha256'])):
+            return False
+        if task.get('execution_allowed') is True:
+            relative = receipt_path.relative_to(PROJECT).as_posix()
+            formal[relative] = (receipt, hashlib.sha256(receipt_raw).hexdigest())
+    return legacy_schedule_closed(formal)
+
+
+def legacy_schedule_closed(formal):
+    """Require the completed pause readback to close the earlier unsuccessful schedule attempt."""
+    for path, (receipt, _) in formal.items():
+        previous = receipt.get('predecessor_receipt') or {}
+        previous_path = previous.get('path')
+        if (not isinstance(previous_path, str) or previous_path == path or set(formal) != {path, previous_path}
+                or formal[previous_path][1] != previous.get('sha256')):
+            continue
+        predecessor = formal[previous_path][0]
+        schedule = receipt.get('schedule') or {}
+        action_counts = receipt.get('side_effects') or {}
+        preceding_counts = predecessor.get('side_effects') or {}
+        fields = ('baidu_pan_actions', 'source_or_business_writes', 'discovery_runs_or_writes')
+        if (receipt.get('state') == 'completed' and receipt.get('authorization_verified') is True
+                and receipt.get('unresolved') == [] and schedule.get('paused_readback_verified') is True
+                and (schedule.get('after') or {}).get('status') == 'paused'
+                and schedule.get('possible_in_flight_delivery') is False
+                and schedule.get('before_delivery_has_completed_checkpoint') is True
+                and (receipt.get('discovery_checkpoint') or {}).get('unchanged') is True
+                and (receipt.get('protected_state') or {}).get('all_six_sha256_unchanged') is True
+                and predecessor.get('state') == 'blocked'
+                and all(type(counts.get(key)) is int and counts[key] == 0
+                        for counts in (action_counts, preceding_counts) for key in fields)):
+            return True
+    return False
+
+
+def legacy_offline_preflight(discovery, session):
+    if os.name != 'nt':
+        return False
+    census = legacy_host_census(discovery['pid'], endpoint(discovery))
+    return (census.get('recorded_pid_present') is False and type(census.get('unbound_host_count')) is int
+            and census['unbound_host_count'] == 0 and type(census.get('listener_count')) is int
+            and census['listener_count'] == 0 and legacy_dispatches_settled(session))
+
+
+def legacy_preflight(policy):
+    unavailable = {'state': 'unavailable', 'identity_verified': False, 'read_only_ready': False}
+    try:
+        settings = policy.legacy_control_binding(PROJECT)
+        if settings is None:
+            return unavailable
+        session = settings['primary_session_id']
+        binding = {'session_id': session, 'workspace_id': settings['workspace_id'], 'title': settings['sessions'][session]}
+        discovery_path = Path.home() / '.dsh-mcp-worldanalysis/mcp-bridge.json'
+        discovery = read_json(discovery_path)
+        try:
+            observed = bridge_probe(discovery, session_id=session, deadline=time.monotonic() + 4)
+        except ConnectionRefusedError:
+            if legacy_offline_preflight(discovery, session) and read_json(discovery_path) == discovery:
+                return {**unavailable, 'state': 'offline_verified', 'routing_can_suspend': True,
+                        'recorded_pid': discovery['pid']}
+            return unavailable
+        return desktop_session_summary(observed['session'], binding)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, HTTPException, subprocess.SubprocessError):
+        return unavailable
+
+
 def cutover_inspect(task_id=None):
     policy = transfer_policy()
     route = policy.execution_route()
-    state = policy.BRANCH / 'state'
-    queue = (policy.CrawlQueue(state).status() if (state / 'crawl_state.JSON').is_file()
-             else {'control_phase': 'unregistered', 'lease': {'held': False}, 'blocks': [], 'invalid': []})
+    queue = policy.CrawlQueue(policy.BRANCH / 'state').status()
     blocked = {row['scope'] for row in queue['blocks'] if not row['resolved']} | {row['scope'] for row in queue['invalid']}
     desktop = desktop_preflight()
     holds = sorted(blocked & {'site', 'platform:baidu', 'platform:wangzjk'})
     formal = formal_route_status(desktop, task_id)
-    try:
-        intake = intake_binding()
-    except (OSError, ValueError):
-        intake = None
-    result = {'mode': route['mode'], 'revision': route['revision'], 'legacy': {'state': 'not_managed'},
-              'desktop': desktop, 'intake': intake, 'legacy_queue': queue['control_phase'],
+    result = {'mode': route['mode'], 'revision': route['revision'], 'legacy': legacy_preflight(policy),
+              'desktop': desktop, 'intake': intake_binding(), 'legacy_queue': queue['control_phase'],
               'coordinator_held': queue['lease']['held'], 'dispatch_unsettled': DISPATCH_LOCK.exists() or DISPATCH_LOCK.is_symlink(),
               'platform_hold': bool(holds), 'hold_scopes': holds,
               'netdisk_authorization_file_present': NETDISK_CREDENTIAL_RECORD.is_file(),
@@ -1009,15 +1284,1060 @@ def cutover_inspect(task_id=None):
     return result
 
 
-def task_file(task_id, directory):
+def task_file(task_id, directory, *, limit=MAX_RESPONSE):
     if not TASK_ID.fullmatch(task_id or '') or DEVICE_NAME.fullmatch(task_id):
         raise ValueError('任务编号无效')
     path = PROJECT / directory / f'{task_id}.json'
-    raw = read_record_bytes(path)
+    raw = read_record_bytes(path, limit)
     return path, {'path': path.relative_to(PROJECT).as_posix(), 'sha256': hashlib.sha256(raw).hexdigest()}, json.loads(raw)
 
 
-def verified_readback(task_id, policy, binding, *, expected_target=None):
+def serve_download_fixture():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/':
+                content_type = 'text/html; charset=utf-8'
+                body = b'<!doctype html><a href="/sample.txt" download>Download sample</a>'
+            elif self.path == '/sample.txt':
+                content_type = 'text/plain; charset=utf-8'
+                body = DOWNLOAD_RUNNER_SAMPLE
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            if self.path == '/sample.txt':
+                self.send_header('Content-Disposition', 'attachment; filename="sample.txt"')
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(('127.0.0.1', 8782), Handler) as app:
+        print('专用下载验证样本 http://127.0.0.1:8782/', flush=True)
+        app.serve_forever()
+
+
+def saved_download_browser_matches(proof, scope, *, client_account=True):
+    """Accept a current official parent readback without changing transfer provenance."""
+    from confirm_gate import valid_browser_binding
+
+    original = scope.get('browser_binding')
+    current = proof.get('browser_binding')
+    if isinstance(original, dict) and original == current:
+        return True
+    if not valid_browser_binding(original) or not valid_browser_binding(current, share_required=False):
+        return False
+    recovery = proof.get('browser_recovery')
+    if not isinstance(recovery, dict):
+        return False
+    prior_session = original['browserSession']
+    live_session = current['browserSession']
+    account_tab = current['accountTab']
+    target_tab = recovery.get('target_tab_id')
+    if (prior_session == live_session or not re.fullmatch('browser:' + DSH_UUID, live_session)
+            or not re.fullmatch('tab:' + DSH_UUID, account_tab)
+            or not isinstance(target_tab, str) or not re.fullmatch('tab:' + DSH_UUID, target_tab)
+            or recovery.get('prior_browser_session') != prior_session
+            or recovery.get('prior_instance_unavailable') is not True or recovery.get('direct_parent_only') is not True
+            or (target_tab != account_tab and recovery.get('same_official_account_context') is not True)):
+        return False
+
+    if not client_account:
+        return target_tab == account_tab
+    identity = proof.get('same_account_evidence')
+    if not isinstance(identity, dict):
+        return False
+    basis = identity.get('basis')
+    if basis == 'official_stable_identity_match':
+        browser_account = identity.get('web_account_sha256')
+        return (isinstance(browser_account, str) and re.fullmatch(r'[a-f0-9]{64}', browser_account) is not None
+                and identity.get('client_account_sha256') == browser_account)
+    if basis == 'official_private_target_object_match':
+        root_id = scope.get('target_root_id')
+        target = scope.get('target')
+        return (isinstance(root_id, str) and root_id.isdigit() and isinstance(target, str) and target.startswith('/apps/')
+                and identity.get('web_target_root_id') == identity.get('client_target_root_id') == root_id
+                and identity.get('web_target_parent') == identity.get('client_target_parent') == target)
+    return False
+
+
+WEB_FOLDER_HANDOFF = 'official_web_to_windows'
+
+
+def verify_web_folder_handoff(auth, proof, scope, client):
+    from dsh_baidu_client_download import staging_path
+    from dsh_baidu_web_handoff import registered_baidu_browser_handoff
+
+    transfer_id = Path(auth['transfer_task_ref']['path']).stem
+    key = f"{transfer_id}:{auth['item_rank']}:{auth['operation_id']}"
+    task_id = 'download-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:40]
+    local_intake = scope.get('local_intake')
+    staging_parent = (PROJECT / local_intake['default_root'] if local_intake
+                      else (PROJECT / staging_path(task_id, scope['root_name'])).parent)
+    handoff = proof.get('web_client_handoff')
+    handler = handoff.get('handler') if isinstance(handoff, dict) else None
+    if (not isinstance(handoff, dict) or handoff.get('method') != WEB_FOLDER_HANDOFF
+            or handoff.get('web_target_parent') != scope['target']
+            or handoff.get('web_root_id') != scope['target_root_id']
+            or not isinstance(handoff.get('staging_parent_readback'), str)
+            or Path(handoff['staging_parent_readback']) != staging_parent
+            or handoff.get('configured_destination_confirmed') is not True
+            or handoff.get('other_downloads_active') is not False
+            or (local_intake and handoff.get('native_per_download_destination_supported') is not True)
+            or not isinstance(handler, dict) or handler.get('running_client_pinned') is not True
+            or handler.get('client_binary_sha256') != client['binary_sha256']
+            or handler != registered_baidu_browser_handoff()):
+        raise ValueError('官网母项交接须核对验签接管入口、空闲传输及官方统一保存位置')
+
+
+def verify_download_runner(auth, policy, binding, clock=None):
+    from dsh_download_receipt import download_provider, local_file
+    from dsh_baidu_client_download import PROVIDER as WINDOWS_CLIENT, CLIENT_RECEIPT_TYPE, same_binary, windows_client
+
+    workspace = PROJECT
+    provider = download_provider(auth)
+    ref = auth.get('runner_receipt_ref')
+    receipt, _ = policy.pin(ref, policy.RECEIPTS, 65_536, workspace)
+    readback_id = Path(ref['path']).stem
+    _, task_ref, task = task_file(readback_id, policy.TASKS)
+    authenticated = preflight_task(readback_id)
+    proof = (receipt.get('result') or {}).get('dedicated_download_runner_readback') or {}
+    if provider == WINDOWS_CLIENT:
+        proof = (receipt.get('result') or {}).get(CLIENT_RECEIPT_TYPE) or {}
+        client = windows_client()
+        saved_scope = auth.get('download_readback_scope')
+        method = auth.get('folder_initiation')
+        web_handoff = method == WEB_FOLDER_HANDOFF
+        if method not in (None, WEB_FOLDER_HANDOFF) or (web_handoff and saved_scope is None):
+            raise ValueError('无效的母文件夹下载入口')
+        if saved_scope is not None and (
+                task.get('inputs', {}).get('download_readback_scope') != saved_scope
+                or proof.get('download_readback_scope') != saved_scope
+                or auth.get('account_readback_ref') != ref
+                or not saved_download_browser_matches(proof, saved_scope, client_account=not web_handoff)
+                or proof.get('official_account_logged_in') is not True
+                or proof.get('official_challenge_visible') is not False
+                or proof.get('verified_web_root_id') != saved_scope['target_root_id']
+                or (not web_handoff and proof.get('verified_client_root_name') != saved_scope['root_name'])
+                or proof.get('root_download_control_read_only') is not True
+                or proof.get('cloud_subdirectories_entered_or_listed') is not False):
+            raise ValueError('需要已转存同一母项目、官方账号及客户端母项下载控件的新只读回证')
+        if (authenticated.get('dispatch_state') != 'response_received'
+                or (task.get('inputs') or {}).get('kind') != 'dedicated_download_runner_readback'
+                or (task.get('inputs') or {}).get('download_provider') != WINDOWS_CLIENT
+                or receipt.get('task_sha256') != task_ref['sha256'] or receipt.get('session_id') != binding['session_id']
+                or Path(receipt.get('cwd', '')) != workspace or receipt.get('execution_allowed') is not False
+                or receipt.get('state') != 'ready_for_review'
+                or not same_binary(client, auth.get('client_identity')) or proof.get('client_identity') != client
+                or proof.get('provider') != provider or proof.get('transfer_panel_verified') is not True
+                or (not web_handoff and proof.get('folder_download_controls_verified') is not True)
+                or proof.get('client_account_ref') != auth.get('client_account_ref')
+                or (not web_handoff and proof.get('same_account_verified') is not True)
+                or type(proof.get('cloud_submissions')) is not int
+                or proof['cloud_submissions'] != 0 or not policy.fresh(proof, 300, clock or datetime.now(timezone.utc))):
+            raise ValueError('须由登记 DSH 只读核对同一官方客户端、账号及整目录下载和传输面板')
+        if web_handoff:
+            verify_web_folder_handoff(auth, proof, saved_scope, client)
+        return ref
+    if (authenticated.get('dispatch_state') != 'response_received'
+            or (task.get('inputs') or {}).get('kind') != 'dedicated_download_runner_readback'
+            or receipt.get('task_sha256') != task_ref['sha256'] or receipt.get('session_id') != binding['session_id']
+            or Path(receipt.get('cwd', '')) != workspace
+            or proof.get('browser_session') != auth.get('browser_session')
+            or proof.get('provider') != provider or proof.get('saved') is not True
+            or proof.get('internet_accessed') is not False
+            or not policy.fresh(proof, 300, clock or datetime.now(timezone.utc))):
+        raise ValueError('需要专用会话通过同一浏览器能力保存并核对本地样本')
+    if provider == 'dsh_builtin_browser':
+        if receipt.get('state') != 'ready_for_review' or authenticated.get('state') != 'ready':
+            raise ValueError('专用 DSH 本机样本任务或回执尚未就绪')
+        sample = workspace / f'下载暂存/.worldanalysis-download-checks/{readback_id}.txt'
+    else:
+        sample = workspace / f'.runtime/dsh-worldanalysis/download-runner-proofs/{readback_id}.txt'
+    expected = hashlib.sha256(DOWNLOAD_RUNNER_SAMPLE).hexdigest()
+    if proof.get('sample_sha256') != expected:
+        raise ValueError('下载执行器样本或宿主工具回执不匹配')
+    local_file(workspace, sample, size=len(DOWNLOAD_RUNNER_SAMPLE), fingerprint=expected)
+    ack = read_json(DISPATCH_LOCK.parent / f'{readback_id}.accepted.json')
+    if (ack.get('accepted') is not True or ack.get('sessionId') != binding['session_id']
+            or ack.get('taskId') != readback_id or ack.get('sha256') != task_ref['sha256']
+            or type(ack.get('cursorBefore')) is not int):
+        raise ValueError('下载执行器样本未见同一宿主的派发记录')
+    bridge = read_json(DESKTOP_DISCOVERY)
+    session = bridge_probe(bridge, session_id=binding['session_id'], recent=True)['session']
+    if not desktop_session_summary(session, binding)['read_only_ready']:
+        raise ValueError('下载执行器会话未完成')
+    events = [event for event in session.get('recentEvents', []) if event.get('seq', 0) > ack['cursorBefore']]
+    if provider == 'dsh_builtin_browser':
+        native_download_events(events, auth['browser_session'], sample)
+    else:
+        browser_runner_events(events, auth['browser_session'], sample)
+    return ref
+
+
+def native_download_events(events, session_id, sample):
+    browser_checks = set()
+    download_calls = set()
+    browser_verified = False
+    for event in events:
+        call = event.get('callId')
+        if not isinstance(call, str) or not call:
+            continue
+        if event.get('type') == 'tool/call':
+            tool = event.get('tool')
+            if tool == 'dsh_browser_session':
+                browser_checks.add(call)
+            elif tool == 'dsh_browser_download' and browser_verified:
+                args = json.loads(event.get('arguments', '{}'))
+                if (isinstance(args, dict) and args.get('url') == DOWNLOAD_FIXTURE_URL + 'sample.txt'
+                        and Path(args.get('savePath', '')) == sample):
+                    download_calls.add(call)
+        elif event.get('type') == 'tool/result' and not event.get('error') and not event.get('isError'):
+            output = event.get('text', '').splitlines()
+            if call in browser_checks:
+                browser_verified = (bool(output) and output[0] == f'Session {session_id}'
+                                    and any(line.startswith('* ') and line.split()[-1] == DOWNLOAD_FIXTURE_URL
+                                            for line in output[1:]))
+            elif call in download_calls and output and output[0].startswith('Downloaded to ') and output[0].endswith('.'):
+                if Path(output[0][len('Downloaded to '):-1]) == sample:
+                    return
+    raise ValueError('专用宿主未返回同一 DSH 浏览器的本机样本保存结果')
+
+
+def browser_runner_events(events, session_id, sample):
+    locally_opened = False
+    matching_call = None
+    for event in events:
+        if event.get('type') == 'tool/call' and event.get('tool') in ('bsk_page', 'bsk_interact'):
+            args = json.loads(event.get('arguments', '{}'))
+            if args.get('session') != session_id:
+                continue
+            if event['tool'] == 'bsk_page' and args.get('action') == 'navigate':
+                locally_opened = args.get('url') == DOWNLOAD_FIXTURE_URL
+            if (locally_opened and event['tool'] == 'bsk_interact' and args.get('action') == 'download'
+                    and Path(args.get('output', '')) == sample and args.get('overwrite') in (None, False)):
+                matching_call = event.get('callId')
+        elif (matching_call and event.get('type') == 'tool/result' and event.get('callId') == matching_call
+              and not event.get('error') and not event.get('isError')):
+            outcome = event.get('text', '').replace('\\', '/').casefold()
+            if (str(sample).replace('\\', '/').casefold() in outcome
+                    and not re.search(r'\b(error|denied|failed|exception)\b', outcome)):
+                return
+    raise ValueError('专用宿主未返回本机样本对应的原浏览器保存结果')
+
+
+def download_stage_gate(policy, queue, route, scope=None, *, in_dispatch=False):
+    permission = scope.get('permission') if scope is not None else None
+    if route_holds(policy, queue, permission):
+        return 'platform_hold'
+    if scope is not None:
+        relevant = {row['scope'] for row in queue['blocks'] if not row['resolved']} | {row['scope'] for row in queue['invalid']}
+        if ('article:' + scope['article_id'] in relevant
+                or any(name.startswith('share:') and hashlib.sha256(name.removeprefix('share:').encode()).hexdigest() == scope['source_sha256']
+                       for name in relevant)):
+            return 'project_hold'
+    if (queue['control_phase'] != 'paused' or queue['lease']['held']
+            or ((DISPATCH_LOCK.exists() or DISPATCH_LOCK.is_symlink()) and not in_dispatch)):
+        return 'dispatch_requires_reconciliation'
+    if route['mode'] != 'dedicated':
+        return 'dedicated_route_not_enabled'
+    return 'awaiting_verified_runner'
+
+
+def saved_download_readback_id(policy, scope, previous=None):
+    marker = hashlib.sha256(policy.bytes_for({'scope': scope, 'previous': previous})).hexdigest()[:32]
+    return 'dsh-readback-' + marker
+
+
+def _persist_saved_download_readback(policy, verified, previous=None):
+    from dsh_baidu_client_download import PROVIDER
+
+    task_id = saved_download_readback_id(policy, verified, previous)
+    relative = f'{policy.TASKS}{task_id}.json'
+    record = {'schema_version': 1, 'record_type': 'control_task', 'producer': 'codex-control',
+              'plan_version': 'V4', 'state': 'ready', 'task_id': task_id, 'target_role': 'dedicated_dsh',
+              'receipt_path': f'{policy.RECEIPTS}{task_id}.json', 'execution_allowed': False, 'authorization_ref': None,
+              'inputs': {'kind': 'dedicated_download_runner_readback', 'download_provider': PROVIDER,
+                         'download_readback_scope': verified,
+                         **({'previous_download_readback_ref': previous} if previous else {})}}
+    try:
+        create_record(PROJECT / relative, record)
+    except FileExistsError:
+        if read_json(PROJECT / relative) != record:
+            raise ValueError('已有不同的已转存项目下载核对任务') from None
+    return {'task_id': task_id, 'task_path': relative}
+
+
+def prepare_saved_download_readback(transfer_id, rank, operation_id, *, refresh_from=None):
+    from dsh_download_authorize import reviewed_transfer, saved_download_readback_scope, require_download_gate
+
+    policy = transfer_policy()
+    task, route, registered, auth, item, scope, targets = reviewed_transfer(transfer_id, rank, operation_id, policy)
+    require_download_gate(policy, route, item, scope)
+    verified = saved_download_readback_scope(task, route, auth, item, scope, targets)
+    previous = None
+    if refresh_from is not None:
+        _, old_task_ref, old_task = task_file(refresh_from, policy.TASKS)
+        _, old_receipt_ref, old_receipt = task_file(refresh_from, policy.RECEIPTS, limit=65_536)
+        if (old_task.get('inputs', {}).get('download_readback_scope') != verified
+                or old_receipt.get('task_sha256') != old_task_ref['sha256']
+                or old_receipt.get('producer') != 'dsh' or old_receipt.get('execution_allowed') is not False
+                or old_receipt.get('session_id') != registered['session_id']
+                or preflight_task(refresh_from).get('dispatch_state') != 'response_received'):
+            raise ValueError('只可沿已读回的同一原下载核对更新现场证据')
+        previous = old_receipt_ref
+    return _persist_saved_download_readback(policy, verified, previous)
+
+
+def _native_saved_download_context(transfer_id):
+    from dsh_baidu_client_download import UNIFIED_INTAKE_LAYOUT
+    from dsh_download_authorize import reviewed_transfer, saved_download_readback_scope
+
+    policy = transfer_policy()
+    from transfer_requests import DISPATCHES, REQUESTS, ranked_task_id, read_record
+
+    _, task_ref, task = task_file(transfer_id, policy.TASKS, limit=65_536)
+    inputs = task.get('inputs') or {}
+    rank = inputs.get('request_item_rank')
+    if (inputs.get('kind') != 'confirmed_transfer' or inputs.get('acquisition_scope') != 'project_folder'
+            or (inputs.get('intake_binding') or {}).get('layout') != UNIFIED_INTAKE_LAYOUT
+            or type(rank) is not int or rank < 1 or task.get('execution_allowed') is not True):
+        return None
+    request_ref = inputs.get('transfer_request_ref') or {}
+    request_id = Path(request_ref.get('path', '')).stem
+    request, exact_request = read_record(PROJECT, REQUESTS, request_id)
+    if (exact_request != request_ref or request.get('transport_first') is not True or rank > len(request['items'])
+            or ranked_task_id(request_id, rank) != transfer_id):
+        return None
+    for suffix in ('-corrective', '-followup', ''):
+        attempt, _ = read_record(PROJECT, DISPATCHES, transfer_id, missing=True, suffix=f'.native{suffix}-attempt.json')
+        receipt, _ = read_record(PROJECT, policy.RECEIPTS, f'{transfer_id}-native{suffix}-run', missing=True)
+        if attempt is not None or receipt is not None:
+            break
+    else:
+        return None
+    session = task.get('target_session_id')
+    if (not attempt or not receipt or attempt.get('taskId') != transfer_id or attempt.get('taskRef') != task_ref
+            or attempt.get('sessionId') != session or receipt.get('task_id') != transfer_id
+            or receipt.get('task_sha256') != task_ref['sha256'] or receipt.get('session_id') != session
+            or receipt.get('record_type') != 'dsh_receipt' or receipt.get('producer') != 'dsh'):
+        return None
+    native = (receipt.get('result') or {}).get('confirmed_transfer') or {}
+    verified = native.get('verified')
+    if (native.get('state') != 'transferred' or type(native.get('cloud_submissions')) is not int
+            or native['cloud_submissions'] != 1 or native.get('unresolved') != []
+            or not isinstance(verified, list) or len(verified) != 1 or not isinstance(verified[0], dict)
+            or verified[0].get('state') != 'saved_root_verified'):
+        return None
+    operation = verified[0].get('operation_id')
+    checked, route, _, auth, item, scope, targets = reviewed_transfer(transfer_id, 1, operation, policy)
+    if (checked != task or auth['transfer_plan_ref'] != native.get('plan_ref') or auth['transfer_plan_ref'] != attempt.get('planRef')
+            or set(targets.values()) != set(verified[0].get('target_ids') or [])):
+        raise ValueError('原专用转存母项、计划或正式读回已变化')
+    intake_binding(inputs['intake_binding'])
+    verified_scope = saved_download_readback_scope(task, route, auth, item, scope, targets)
+    require_intake = verified_scope.get('local_intake') or {}
+    if require_intake.get('layout') != UNIFIED_INTAKE_LAYOUT:
+        raise ValueError('本次下载核对缺少原任务的统一收件位置')
+    download_id = 'download-' + hashlib.sha256(f'{transfer_id}:1:{operation}'.encode()).hexdigest()[:40]
+    readback_id = saved_download_readback_id(policy, verified_scope)
+    return policy, route, item, scope, verified_scope, {'task_id': readback_id, 'operation_id': operation,
+                                                        'download_task_id': download_id}
+
+
+def _saved_download_notification_state(policy, identity):
+    from dsh_download_receipt import CONFIRMATIONS
+
+    task_id = identity['task_id']
+    approval = PROJECT / CONFIRMATIONS / f"{identity['download_task_id']}.json"
+    if approval.exists() or approval.is_symlink():
+        return 'download_authorization_present'
+    state = preflight_task(task_id).get('dispatch_state', 'awaiting_notification')
+    if state != 'awaiting_notification':
+        return state
+    markers = [PROJECT / policy.RECEIPTS / f'{task_id}.json',
+               *(DISPATCH_LOCK.parent / f'{task_id}.{suffix}.json' for suffix in ('attempt', 'accepted', 'notification-uncertain'))]
+    if any(marker.exists() or marker.is_symlink() for marker in markers):
+        return 'reconcile_required'
+    return state
+
+
+def saved_download_readback_pending(transfer_id):
+    """Read existing files for the current unified Native item without launching the bridge."""
+    try:
+        context = _native_saved_download_context(transfer_id)
+        return bool(context and _saved_download_notification_state(context[0], context[-1]) == 'awaiting_notification')
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def ensure_saved_download_readback(transfer_id):
+    """Persist and notify one original authorized child's read-only signed-client check."""
+    from dsh_download_authorize import require_download_gate
+
+    context = _native_saved_download_context(transfer_id)
+    if context is None:
+        return {'dispatch_state': 'verified_native_transfer_required'}
+    policy, route, item, scope, verified, identity = context
+    state = _saved_download_notification_state(policy, identity)
+    if state != 'awaiting_notification':
+        return {**identity, 'dispatch_state': state}
+    if DISPATCH_LOCK.exists() or DISPATCH_LOCK.is_symlink():
+        return {**identity, 'dispatch_state': 'dispatch_busy'}
+    require_download_gate(policy, route, item, scope)
+    prepared = _persist_saved_download_readback(policy, verified)
+    if not desktop_preflight()['session']['read_only_ready']:
+        return {**identity, **prepared, 'dispatch_state': 'desktop_not_ready'}
+    state = _saved_download_notification_state(policy, identity)
+    if state != 'awaiting_notification':
+        return {**identity, **prepared, 'dispatch_state': state}
+    if policy.execution_route(PROJECT) != route:
+        return {**identity, **prepared, 'dispatch_state': 'route_changed'}
+    try:
+        notify_readback(identity['task_id'])
+    except (OSError, KeyError, TypeError, ValueError):
+        state = _saved_download_notification_state(policy, identity)
+        if state == 'awaiting_notification' and not (DISPATCH_LOCK.exists() or DISPATCH_LOCK.is_symlink()):
+            raise
+        if state == 'awaiting_notification':
+            state = 'dispatch_busy'
+        return {**identity, **prepared, 'dispatch_state': state}
+    return {**identity, **prepared, 'dispatch_state': _saved_download_notification_state(policy, identity)}
+
+
+def latest_saved_download_runner_ref(policy, scope, current):
+    for _ in range(16):
+        successor = saved_download_readback_id(policy, scope, current)
+        try:
+            _, _, task = task_file(successor, policy.TASKS)
+        except FileNotFoundError:
+            break
+        inputs = task.get('inputs') or {}
+        if (inputs.get('download_readback_scope') != scope or inputs.get('previous_download_readback_ref') != current
+                or task.get('execution_allowed') is not False or task.get('authorization_ref') is not None):
+            raise ValueError('原下载能力续核与当前母项目不同')
+        _, current, _ = task_file(successor, policy.RECEIPTS, limit=65_536)
+    else:
+        raise ValueError('下载能力续核链待核对')
+    return current
+
+
+def verify_current_download_runner(auth, policy, binding, *, clock=None):
+    """Refresh only the live evidence, keeping fixed user approval and task bytes."""
+    scope = auth.get('download_readback_scope')
+    if scope is None:
+        return verify_download_runner(auth, policy, binding, clock=clock)
+    current = latest_saved_download_runner_ref(policy, scope, auth['runner_receipt_ref'])
+    verify_download_runner({**auth, 'runner_receipt_ref': current, 'account_readback_ref': current},
+                           policy, binding, clock=clock)
+    return auth['runner_receipt_ref']
+
+
+def download_status(task_id=None, *, in_dispatch=False):
+    from dsh_download_receipt import CONFIRMATIONS, download_dispatch_time, download_provider, latest_receipt, verify_download_receipt
+    from dsh_baidu_client_download import PROVIDER as WINDOWS_CLIENT, ATTEMPTS, UNIFIED_INTAKE_LAYOUT, staging_path
+
+    policy = transfer_policy()
+    queue = policy.CrawlQueue(policy.BRANCH / 'state').status()
+    route = policy.execution_route()
+    result = {'download_enabled': False, 'download_complete': False, 'runner_verified': False,
+              'queue': queue['control_phase'], 'route': route['mode']}
+    gate = download_stage_gate(policy, queue, route, in_dispatch=in_dispatch)
+    result['download_gate'] = gate
+    if task_id is None:
+        return result
+
+    try:
+        _, auth_ref, auth = task_file(task_id, CONFIRMATIONS)
+    except FileNotFoundError:
+        return {**result, 'task_id': task_id, 'state': 'awaiting_download_authorization'}
+    provider = download_provider(auth)
+    receipt_ref = latest_receipt(PROJECT, task_id, provider)
+    registered = read_desktop_binding()
+    progress = verify_download_receipt(PROJECT, authorization_ref=auth_ref,
+                                       transfer_task_ref=auth['transfer_task_ref'], receipt_ref=receipt_ref,
+                                       expected_session=registered['session_id'], for_execution_gate=True)
+    scope = progress.pop('execution_scope')
+    if route.get('task_ref') == auth['transfer_task_ref'] and route.get('session_id') == registered['session_id']:
+        gate = download_stage_gate(policy, queue, route, scope, in_dispatch=in_dispatch)
+        result['download_gate'] = gate
+    result.update(task_id=task_id, **progress)
+    project_folder = progress.get('acquisition_scope') == 'project_folder'
+    if project_folder and provider != WINDOWS_CLIENT:
+        if gate == 'awaiting_verified_runner':
+            result['download_gate'] = 'awaiting_project_folder_provider'
+        return result
+    if (gate != 'awaiting_verified_runner' or receipt_ref is not None
+            or (DISPATCH_LOCK.parent / f'{task_id}.attempt.json').exists()):
+        return result
+    if (route.get('task_ref') != auth['transfer_task_ref'] or route.get('session_id') != registered['session_id']
+            or not desktop_preflight()['session']['read_only_ready']):
+        return {**result, 'download_gate': 'dedicated_session_or_route_unverified'}
+    if project_folder and (PROJECT / ATTEMPTS / f'{task_id}.json').is_file():
+        return {**result, 'download_gate': 'reconcile_official_client_attempt'}
+    if provider == 'dsh_builtin_browser' and (route.get('browser_binding') or {}).get('browserSession') != auth['browser_session']:
+        return {**result, 'download_gate': 'dedicated_session_or_route_unverified'}
+    now = datetime.now(timezone.utc)
+    if not policy.fresh({'observed_at': download_dispatch_time(auth)}, 1800, now):
+        return {**result, 'download_gate': 'fresh_account_or_authorization_required'}
+    if auth.get('download_readback_scope') is None:
+        account_ref = auth.get('account_readback_ref', route['readback_ref'])
+        readback, _ = policy.pin(account_ref, policy.RECEIPTS, 65_536)
+        account = (readback.get('result') or {}).get('dedicated_transfer_readback') or {}
+        if (account.get('account_matches') is not True or account.get('browser_binding') != route.get('browser_binding')
+                or readback.get('session_id') != registered['session_id'] or not policy.fresh(account, 300, now)):
+            return {**result, 'download_gate': 'fresh_account_or_authorization_required'}
+        if account_ref != route['readback_ref']:
+            account_task_id = Path(account_ref['path']).stem
+            _, verified = verified_readback(account_task_id, policy, registered, expected_target=progress['cloud_folder'])
+            if verified != account:
+                return {**result, 'download_gate': 'fresh_account_or_authorization_required'}
+    try:
+        runner_ref = verify_current_download_runner(auth, policy, registered, clock=now)
+    except (OSError, ValueError, KeyError, TypeError):
+        return result
+    unified = (auth.get('intake_binding') or {}).get('layout') == UNIFIED_INTAKE_LAYOUT
+    return {**result, 'runner_verified': True, 'download_enabled': True, 'download_gate': 'ready_for_bound_download',
+            'authorization_ref': auth_ref, 'runner_receipt_ref': runner_ref, 'browser_binding': route['browser_binding'],
+            'download_browser_session': auth['browser_session'], 'session_id': registered['session_id'], 'route_revision': route['revision'],
+            **({'staging_folder': progress['source_folder'] if unified else staging_path(task_id, next(iter(progress['target_roots']))),
+                'client_identity': auth['client_identity'], 'client_account_ref': auth['client_account_ref']}
+               if project_folder else {}),
+            **({'intake_layout': UNIFIED_INTAKE_LAYOUT} if unified else {}),
+            **({'folder_initiation': auth['folder_initiation']} if 'folder_initiation' in auth else {}),
+            **({'download_provider': provider} if 'download_provider' in auth else {})}
+
+
+def prepare_download(task_id):
+    from dsh_download_receipt import TASKS
+
+    view = download_status(task_id)
+    if not view['download_enabled']:
+        raise ValueError(f"本次下载未就绪 {view['download_gate']}")
+    location = f'{TASKS}{task_id}.json'
+    handoff = download_handoff(view)
+    if view.get('acquisition_scope') == 'project_folder':
+        parent = project_directory((PROJECT / view['staging_folder']).parent)
+        if any(parent.iterdir()):
+            raise ValueError('暂存目录已有来件，请先按原尝试对账')
+    for row in view['progress']:
+        destination = PROJECT / view['source_folder'] / row['file']
+        project_directory(destination.parent)
+        if destination.exists() or destination.is_symlink():
+            raise ValueError('下载文件已存在，先核对本地来件')
+    project_directory(PROJECT / Path(handoff['receipt_path']).parent)
+    try:
+        create_record(PROJECT / location, handoff)
+    except FileExistsError:
+        if read_json(PROJECT / location) != handoff:
+            raise ValueError('已有不同的下载任务，先核对原记录')
+    return {'task_id': task_id, 'task_path': location, 'sha256': digest(PROJECT / location)}
+
+
+def download_handoff(view):
+    handoff = {key: view[key] for key in ('task_id', 'authorization_ref', 'runner_receipt_ref', 'session_id',
+                                         'browser_binding', 'download_browser_session', 'source_folder', 'cloud_folder', 'target_roots',
+                                         'range_manifest_ref', 'route_revision')}
+    if view.get('acquisition_scope') == 'project_folder':
+        handoff.update({key: view[key] for key in ('acquisition_scope', 'staging_folder', 'client_identity',
+                                                   'client_account_ref', 'folder_budget_bytes')})
+        if view.get('folder_initiation') is not None:
+            handoff['folder_initiation'] = view['folder_initiation']
+        if view.get('intake_layout') is not None:
+            handoff['intake_layout'] = view['intake_layout']
+    return {**handoff, **({'download_provider': view['download_provider']} if 'download_provider' in view else {}),
+            'schema_version': 1, 'record_type': 'dedicated_download_task', 'producer': 'codex-control',
+            'receipt_path': f"_exchange/dsh/download-receipts/{view['task_id']}.json"}
+
+
+def check_download_dispatch(task_id):
+    from dsh_download_receipt import TASKS
+
+    lock = read_json(DISPATCH_LOCK)
+    if lock.get('kind') != 'dedicated_download' or lock.get('taskId') != task_id:
+        raise ValueError('下载派发未持有本任务锁')
+    view = download_status(task_id, in_dispatch=True)
+    if not view['download_enabled']:
+        raise ValueError(f"本次下载未就绪 {view['download_gate']}")
+    _, ref, task = task_file(task_id, TASKS)
+    if task != download_handoff(view) or lock.get('sha256') != ref['sha256']:
+        raise ValueError('专用下载任务内容或版本已变化')
+    return {'task_id': task_id, 'sha256': ref['sha256'], 'session_id': view['session_id']}
+
+
+def reserve_download_folder(task_id):
+    """Reserve precisely one official-client submission. A repeat is readback only."""
+    from dsh_baidu_client_download import (ATTEMPTS, PROVIDER, UNIFIED_INTAKE_LAYOUT, local_folder_space, same_binary,
+                                          windows_client)
+    from dsh_download_receipt import CONFIRMATIONS, TASKS, download_dispatch_time, no_links
+
+    policy = transfer_policy()
+    _, task_ref, task = task_file(task_id, TASKS)
+    _, auth_ref, auth = task_file(task_id, CONFIRMATIONS)
+    accepted = read_json(DISPATCH_LOCK.parent / f'{task_id}.accepted.json')
+    session = read_desktop_binding()['session_id']
+    client = windows_client()
+    context = desktop_preflight()['session']
+    gate = download_status(task_id)
+    route = policy.execution_route()
+    if (task.get('download_provider') != PROVIDER or task.get('acquisition_scope') != 'project_folder'
+            or task.get('authorization_ref') != auth_ref or task.get('session_id') != session
+            or task.get('folder_initiation') != auth.get('folder_initiation')
+            or not same_binary(client, task.get('client_identity'))
+            or accepted.get('kind') != 'dedicated_download' or accepted.get('accepted') is not True
+            or accepted.get('sessionId') != session or accepted.get('sha256') != task_ref['sha256']
+            or accepted.get('taskId') != task_id or gate['download_gate'] != 'awaiting_verified_runner'
+            or route.get('revision') != task['route_revision'] or route.get('task_ref') != auth['transfer_task_ref']
+            or route.get('session_id') != session or route.get('browser_binding') != task['browser_binding']
+            or not context.get('role_verified') or not context.get('identity_verified') or context.get('state') != 'busy'):
+        raise ValueError('本项官方客户端下载未绑定到正在执行的登记专用任务')
+    path = PROJECT / ATTEMPTS / f'{task_id}.json'
+    staging = PROJECT / task['staging_folder']
+    unified = (auth.get('intake_binding') or {}).get('layout') == UNIFIED_INTAKE_LAYOUT
+    if (unified and (task.get('intake_layout') != UNIFIED_INTAKE_LAYOUT
+            or task.get('staging_folder') != task.get('source_folder'))):
+        raise ValueError('母文件夹下载位置须与正式版本收件目录一致')
+    facts = {'schema_version': 1, 'record_type': 'dedicated_folder_download_attempt', 'state': 'reserved',
+             'task_id': task_id, 'task_sha256': task_ref['sha256'], 'session_id': session,
+             'authorization_ref': auth_ref, 'output_folder': task['source_folder'], 'staging_folder': task['staging_folder'],
+             'target_root_id': next(iter(task['target_roots'].values())), 'client_identity': client}
+    if not path.exists():
+        budget = task.get('folder_budget_bytes')
+        if ('folder_budget_bytes' not in task or 'folder_budget_bytes' not in gate
+                or budget != gate['folder_budget_bytes'] or (budget is None and not unified)):
+            raise ValueError('下载任务容量与已核实的正式收件范围不同')
+        no_links(PROJECT, staging.parent)
+        space = local_folder_space(staging.parent, budget, unified=unified)
+        if (not policy.fresh({'observed_at': download_dispatch_time(auth)}, 1800, datetime.now(timezone.utc))
+                or any(staging.parent.iterdir()) or space['state'] != 'space_available'):
+            raise ValueError('正式下载授权、G 盘暂存或实际可用空间需要重新核对')
+        verify_current_download_runner(auth, policy, read_desktop_binding())
+        try:
+            create_record(path, {**facts, 'reserved_at': datetime.now(timezone.utc).isoformat(),
+                                  'local_space_at_reservation': space})
+        except FileExistsError:
+            pass
+        else:
+            return {'action': 'start_once', 'staging_parent': str(staging.parent), 'local_space': space,
+                    'attempt_ref': {'path': path.relative_to(PROJECT).as_posix(), 'sha256': digest(path)}}
+    saved = read_json(path)
+    if any(saved.get(key) != value for key, value in facts.items() if key != 'client_identity'):
+        raise ValueError('原下载尝试身份发生变化，请先对账')
+    return {'action': 'watch_existing_only', 'staging_parent': str(staging.parent),
+            'attempt_ref': {'path': path.relative_to(PROJECT).as_posix(), 'sha256': digest(path)}}
+
+
+def official_folder_attempt(task_id):
+    from dsh_baidu_client_download import ATTEMPTS, PROVIDER, same_binary
+    from dsh_download_receipt import CONFIRMATIONS, TASKS
+
+    _, task_ref, task = task_file(task_id, TASKS)
+    _, auth_ref, auth = task_file(task_id, CONFIRMATIONS)
+    _, attempt_ref, attempt = task_file(task_id, ATTEMPTS)
+    if (task.get('download_provider') != PROVIDER or task.get('acquisition_scope') != 'project_folder'
+            or task.get('authorization_ref') != auth_ref or attempt.get('authorization_ref') != auth_ref
+            or task.get('task_id') != task_id or attempt.get('task_id') != task_id
+            or task_ref['sha256'] != attempt.get('task_sha256')
+            or read_desktop_binding()['session_id'] != attempt.get('session_id')
+            or auth.get('session_id') != attempt.get('session_id')
+            or not same_binary(auth.get('client_identity'), attempt.get('client_identity'))):
+        raise ValueError('缺少原登记专用 DSH 的官方客户端母文件夹尝试')
+    return task, auth, attempt, auth_ref, attempt_ref
+
+
+def download_folder_space(task_id):
+    """Read the destination volume of the exact reserved attempt without starting or retrying it."""
+    from dsh_baidu_client_download import UNIFIED_INTAKE_LAYOUT, local_folder_space
+    from dsh_download_receipt import no_links
+
+    task, auth, attempt, _, attempt_ref = official_folder_attempt(task_id)
+    staging = task['staging_folder']
+    unified = (auth.get('intake_binding') or {}).get('layout') == UNIFIED_INTAKE_LAYOUT
+    if (staging != attempt.get('staging_folder') or 'folder_budget_bytes' not in task
+            or (unified and staging != task.get('source_folder'))):
+        raise ValueError('收件卷与原客户端下载尝试不同')
+    parent = (PROJECT / staging).parent
+    no_links(PROJECT, parent)
+    budget = task['folder_budget_bytes']
+    space = local_folder_space(parent, budget, unified=unified)
+    return {'task_id': task_id, 'attempt_ref': attempt_ref, 'free_bytes': space['free_bytes'],
+            'total_bytes': space['total_bytes'], 'folder_budget_bytes': budget,
+            'state': 'disk_full' if space['state'] == 'disk_full' else 'space_available',
+            'action': 'pause_original_and_reconcile' if space['state'] == 'disk_full' else 'watch_existing_only'}
+
+
+def observe_download_folder(task_id, pane, row, state, local_path, progress_id=None, file=None, *,
+                            visible_row=False, completed_row=False):
+    from dsh_baidu_client_download import (OBSERVATIONS, UNIFIED_INTAKE_LAYOUT, client_transfer_observation, same_binary,
+                                          signed_visible_transfer_observation, windows_client)
+
+    task, auth, attempt, _, attempt_ref = official_folder_attempt(task_id)
+    policy = transfer_policy()
+    if file is not None and not policy.relative_file(file):
+        raise ValueError('文件不在这次读取的本机原母项下')
+    client = windows_client()
+    if not same_binary(client, attempt['client_identity']):
+        raise ValueError('原尝试的官方客户端已换版本，先核对原结果')
+    target = PROJECT / task['staging_folder']
+    expected = target / file if file is not None else target
+    if visible_row or completed_row:
+        if any(value is not None for value in (pane, row, state, local_path, progress_id)):
+            raise ValueError('自动读取签名客户端时不接受调用者提供的界面控件')
+        if completed_row:
+            from dsh_baidu_client_download import signed_completed_transfer_observation
+
+            if file is not None:
+                raise ValueError('完成表的组合读回只适用于整个母文件夹')
+            options = {'intake_binding': auth['intake_binding']} if task.get('intake_layout') == UNIFIED_INTAKE_LAYOUT else {}
+            pane_result = signed_completed_transfer_observation(client, expected, attempt['reserved_at'], **options)
+        else:
+            pane_result = signed_visible_transfer_observation(client, expected)
+        row_identity = 'signed-absolute-path\0' + os.path.normcase(str(target))
+    else:
+        if not all(value is not None for value in (pane, row, state, local_path)):
+            raise ValueError('指定四个真实控件、--visible-row 或 --completed-row')
+        pane_result = client_transfer_observation(client, pane, row, state, local_path, progress_id)
+        row_identity = pane + '\0' + row
+    if not isinstance(pane_result['path'], str) or Path(pane_result['path']) != expected:
+        raise ValueError('本机传输行的实际落盘位置与预留目标不同')
+    records = project_directory(PROJECT / OBSERVATIONS)
+    folder_rows = []
+    for old in sorted(records.glob(f'{task_id}-*.json')):
+        value = read_json(old)
+        if value.get('scope') == 'whole_project_folder' and value.get('attempt_ref') == attempt_ref:
+            folder_rows.append(value)
+    prior = folder_rows[-1] if folder_rows else None
+    now = datetime.now(timezone.utc).isoformat()
+    if file is not None:
+        if prior is None:
+            raise ValueError('请先在原传输面板读回同一母项的本机传输行')
+        operation_id = prior['operation_id']
+        started, changed = prior['started_at'], prior['progress_changed_at']
+    else:
+        operation_id = 'client-' + hashlib.sha256((attempt_ref['sha256'] + '\0' + row_identity).encode()).hexdigest()[:40]
+        if prior and prior['operation_id'] != operation_id:
+            raise ValueError('客户端出现不同传输行，请核对原下载任务，不创建新操作')
+        started = prior['started_at'] if prior else now
+        unchanged = (prior and all(prior.get(key) == pane_result[key] for key in ('state', 'progress_percent')))
+        changed = prior['progress_changed_at'] if unchanged else now
+    record = {'schema_version': 1, 'record_type': 'official_client_transfer_observation', 'attempt_ref': attempt_ref,
+              'task_id': task_id, 'operation_id': operation_id, 'scope': 'local_file' if file is not None else 'whole_project_folder',
+              **({'file': file} if file is not None else {}), 'state': pane_result['state'],
+              **({'observation_evidence': pane_result['evidence']} if 'evidence' in pane_result else {}),
+              'progress_percent': pane_result['progress_percent'], 'staging_folder': task['staging_folder'],
+              'observed_at': now, 'started_at': started, 'progress_changed_at': changed, 'client_identity': client}
+    path = records / f'{task_id}-{datetime.now(timezone.utc):%Y%m%d%H%M%S%f}-{uuid4().hex[:8]}.json'
+    create_record(path, record)
+    reference = {'path': path.relative_to(PROJECT).as_posix(), 'sha256': digest(path)}
+    return {key: record[key] for key in ('state', 'operation_id', 'progress_percent', 'observed_at')} | {'observation_ref': reference}
+
+
+def receive_download_folder(task_id, observation_id, closed_ids):
+    from dsh_baidu_client_download import (OBSERVATIONS, STABILITY_WINDOW_SECONDS, UNIFIED_INTAKE_LAYOUT,
+                                          copy_closed_file, folder_source_budget, frozen_folder_progress,
+                                          verify_completed_staging_amount)
+    from dsh_download_receipt import RECEIPTS, checked_time, latest_receipt, no_links, verified_transfer
+
+    task, auth, attempt, auth_ref, attempt_ref = official_folder_attempt(task_id)
+    _, parent_ref, parent = task_file(observation_id, OBSERVATIONS)
+    if parent.get('attempt_ref') != attempt_ref or parent.get('scope') != 'whole_project_folder':
+        raise ValueError('母项读回与原下载尝试不同')
+    now = datetime.now(timezone.utc)
+    policy = transfer_policy()
+    staging = PROJECT / task['staging_folder']
+    intake = PROJECT / task['source_folder']
+    prior_ref = latest_receipt(PROJECT, task_id, auth['download_provider'])
+    prior = policy.pin(prior_ref, RECEIPTS, 8_388_608)[0] if prior_ref else None
+    before = (prior or {}).get('client_transfer') or {}
+    if before and (before.get('operation_id') != parent.get('operation_id')
+            or checked_time(parent['observed_at']) < checked_time(before['native_observed_at'])):
+        raise ValueError('母项传输记录回退，须先核对原任务进度')
+    if before.get('state') == 'complete':
+        return {'state': 'already_received', 'receipt_ref': prior_ref}
+    current = policy.Journal(policy.BRANCH / 'state')
+    _, _, scope, targets = verified_transfer(vars(policy), PROJECT, auth, auth['transfer_task_ref'], current)
+    unified = (auth.get('intake_binding') or {}).get('layout') == UNIFIED_INTAKE_LAYOUT
+    budget = folder_source_budget(scope, unified=unified)
+    if 'folder_budget_bytes' not in task or task['folder_budget_bytes'] != budget:
+        raise ValueError('本次正式收件容量与原授权范围不同')
+    complete = parent.get('state') == 'complete'
+    closed = {row['file']: row for row in before.get('closed_files', [])}
+    new_sources = {}
+    received_directories = []
+    if complete:
+        stack = [staging]
+        while stack:
+            parent_path = stack.pop()
+            no_links(PROJECT, parent_path)
+            for path in parent_path.iterdir():
+                if path.is_symlink() or not path.is_dir():
+                    no_links(PROJECT, path, file=True)
+                    new_sources[path.relative_to(staging).as_posix()] = (parent_ref, parent['observed_at'])
+                else:
+                    no_links(PROJECT, path)
+                    relative = path.relative_to(staging).as_posix()
+                    if not policy.relative_file(relative):
+                        raise ValueError('暂存目录的目录名未得到核实')
+                    received_directories.append(relative)
+                    stack.append(path)
+    else:
+        for closed_id in closed_ids:
+            _, leaf_ref, leaf = task_file(closed_id, OBSERVATIONS)
+            if (leaf.get('attempt_ref') != attempt_ref or leaf.get('scope') != 'local_file'
+                    or leaf.get('state') != 'complete' or leaf.get('operation_id') != parent.get('operation_id')
+                    or not policy.relative_file(leaf.get('file'))):
+                raise ValueError('部分实收只能登记原任务中已经完成的本机下载文件')
+            new_sources[leaf['file']] = (leaf_ref, leaf['observed_at'])
+    files = []
+    for file, (observation, recorded_at) in new_sources.items():
+        if now.timestamp() - checked_time(recorded_at).timestamp() < STABILITY_WINDOW_SECONDS:
+            raise ValueError('等本机文件完成写入后再验证实收')
+        if not policy.relative_file(file) or file.casefold().endswith(('.part', '.tmp', '.crdownload', '.baiduyun.p.downloading', '.bdtmp')):
+            raise ValueError('暂存还有未完成文件，请留在原传输任务核实')
+        path = staging / file
+        source = no_links(PROJECT, path, file=True)
+        files.append((file, observation, recorded_at, path, source.st_size))
+    total = sum(size for _, _, _, _, size in files) + sum(row['bytes'] for name, row in closed.items() if name not in new_sources)
+    if budget is not None and total > budget:
+        raise ValueError('本次来件超出已确认的母文件夹下载范围预算')
+    if complete:
+        verify_completed_staging_amount(parent, len(files), total)
+    for file, observation, recorded_at, path, size in files:
+        fingerprint = digest(path)
+        if staging != intake:
+            copy_closed_file(PROJECT, path, intake / file, size, fingerprint)
+        closed[file] = {'file': file, 'bytes': size, 'sha256': fingerprint,
+                        'official_closed': True, 'completed_at': recorded_at, 'observation_ref': observation}
+    if complete:
+        for name in sorted(received_directories):
+            project_directory(intake / name)
+    transfer = {'observation': 'official_windows_transfer_panel', 'observation_ref': parent_ref,
+                'scope': 'whole_project_folder', 'target_root_id': attempt['target_root_id'],
+                'staging_folder': task['staging_folder'], 'output_folder': task['source_folder'],
+                'account_ref': auth['client_account_ref'], 'client_identity': parent['client_identity'],
+                'operation_id': parent['operation_id'], 'state': parent['state'], 'folder_selected_without_listing': True,
+                'started_at': parent['started_at'], 'progress_changed_at': parent['progress_changed_at'],
+                'native_observed_at': parent['observed_at'], 'closed_files': sorted(closed.values(), key=lambda item: item['file']),
+                **({'all_children_completed': True, 'pending_count': 0, 'failed_count': 0,
+                    'closed_directories': sorted(received_directories)} if complete else {})}
+    receipt = {'schema_version': 1, 'record_type': 'dsh_download_receipt', 'producer': 'dsh',
+               'task_id': task_id, 'task_sha256': attempt['task_sha256'], 'authorization_ref': auth_ref,
+               'session_id': auth['session_id'], 'browser_session': auth['browser_session'], 'provider': auth['download_provider'],
+               'acquisition_scope': 'project_folder', 'observed_at': now.isoformat(), 'attempt_ref': attempt_ref,
+               'client_transfer': transfer}
+    # Validate the candidate directly before making the new immutable receipt visible to production.
+    result = frozen_folder_progress(PROJECT, vars(policy), auth, receipt, auth_ref, task_id, task['source_folder'], scope, targets)
+    revision = 1 if prior_ref is None else int(Path(prior_ref['path']).stem.rsplit('-', 1)[1]) + 1
+    target_path = PROJECT / RECEIPTS / f'{task_id}-{revision:06d}.json'
+    create_record(target_path, receipt)
+    reference = {'path': target_path.relative_to(PROJECT).as_posix(), 'sha256': digest(target_path)}
+    return {'state': result['state'], 'received_files': len(result['files']), 'received_bytes': result['stable_bytes'],
+            'download_complete': result['download_complete'], 'receipt_ref': reference}
+
+
+def authorized_download_file(task_id, name):
+    from dsh_download_receipt import CONFIRMATIONS, TASKS, download_provider, verify_download_receipt
+
+    policy = transfer_policy()
+    _, task_ref, task = task_file(task_id, TASKS)
+    _, auth_ref, auth = task_file(task_id, CONFIRMATIONS)
+    accepted = read_json(DISPATCH_LOCK.parent / f'{task_id}.accepted.json')
+    session = read_desktop_binding()['session_id']
+    route = policy.execution_route()
+    queue = policy.CrawlQueue(policy.BRANCH / 'state').status()
+    holds = {row['scope'] for row in queue['blocks'] if not row['resolved']} | {row['scope'] for row in queue['invalid']}
+    current = desktop_preflight()['session']
+    if (route.get('mode') != 'dedicated' or route.get('revision') != task.get('route_revision')
+            or route.get('task_ref') != auth.get('transfer_task_ref') or route.get('session_id') != session
+            or route.get('browser_binding') != task.get('browser_binding')
+            or not current.get('identity_verified') or not current.get('role_verified') or current.get('state') != 'busy'
+            or task.get('session_id') != session or task.get('authorization_ref') != auth_ref
+            or accepted.get('kind') != 'dedicated_download' or accepted.get('accepted') is not True
+            or accepted.get('sessionId') != session or accepted.get('sha256') != task_ref['sha256']
+            or accepted.get('taskId') != task_id or holds & {'site', 'platform:baidu', 'platform:wangzjk'}
+            or queue['control_phase'] != 'paused' or queue['lease']['held']):
+        raise ValueError('专用下载任务未运行、平台已暂停或实际授权已变化')
+    if not policy.fresh({'observed_at': auth.get('confirmed_at')}, 1800, datetime.now(timezone.utc)):
+        raise ValueError('本次下载授权已失效')
+    progress = verify_download_receipt(PROJECT, authorization_ref=auth_ref, transfer_task_ref=route['task_ref'], expected_session=session)
+    candidates = [item for item in progress['progress'] if item['file'] == name]
+    if len(candidates) != 1 or task['range_manifest_ref'] != progress['range_manifest_ref']:
+        raise ValueError('文件不在当前授权下载范围')
+    output = PROJECT / progress['source_folder'] / name
+    exact(output.parent)
+    key = hashlib.sha256(name.encode()).hexdigest()
+    reservation = ROOT / 'download-file-attempts' / task_id / f'{key}.json'
+    facts = {'task_id': task_id, 'file': name, 'task_ref': task_ref, 'session_id': session,
+             'expected_bytes': candidates[0]['bytes'], 'output': str(output),
+             'cloud_path': progress['cloud_folder'] + '/' + name,
+             'target_root_id': progress['target_roots'][name.split('/', 1)[0]],
+             'download_browser_session': auth['browser_session']}
+    if download_provider(auth) == 'dsh_builtin_browser':
+        stage = PROJECT / '下载暂存/.worldanalysis-downloads' / task_id / f'{key}.part'
+        facts['download_path'] = str(stage)
+    return reservation, facts
+
+
+def reserve_download_file(task_id, name):
+    reservation, facts = authorized_download_file(task_id, name)
+    output = Path(facts['output'])
+    if output.exists() or output.is_symlink():
+        raise ValueError('实际文件已存在，先核对原下载结果')
+    if 'download_path' in facts:
+        stage = Path(facts['download_path'])
+        project_directory(stage.parent)
+        if stage.exists() or stage.is_symlink():
+            raise ValueError('暂存文件已存在，先核对原下载结果')
+    try:
+        create_record(reservation, {**facts, 'reserved_at': datetime.now(timezone.utc).isoformat()})
+    except FileExistsError:
+        raise ValueError('已有该文件的下载尝试，核对同一原操作后续查') from None
+    return facts
+
+
+def finalize_download_file(task_id, name, fingerprint):
+    from dsh_download_receipt import HASH, local_file, no_links
+
+    reservation, facts = authorized_download_file(task_id, name)
+    recorded = read_json(reservation)
+    if ('download_path' not in facts or set(recorded) != {*facts, 'reserved_at'}
+            or any(recorded[key] != value for key, value in facts.items()) or not HASH.fullmatch(fingerprint)):
+        raise ValueError('下载预留、暂存文件或摘要不匹配')
+    stage, output = Path(facts['download_path']), Path(facts['output'])
+    local_file(PROJECT, stage, size=facts['expected_bytes'], fingerprint=fingerprint)
+    if no_links(PROJECT, stage.parent).st_dev != no_links(PROJECT, output.parent).st_dev:
+        raise ValueError('暂存与实际收件必须位于同一卷')
+    if os.name != 'nt':
+        raise ValueError('专用桌面下载使用 Windows 的同卷收件操作')
+    # On Windows rename fails when the destination exists. A retry must reconcile the same receipt.
+    stage.rename(output)
+    verified = local_file(PROJECT, output, size=facts['expected_bytes'], fingerprint=fingerprint)
+    return {'task_id': task_id, 'file': name, 'output': str(output), **verified}
+
+
+def verify_ranked_readback(task_id, task_ref, inputs, request, policy, session, proof, rank, *, acquisition_scope=None,
+                           library=None, receipt_ref=None):
+    from catalog_model import open_index
+    from confirm_gate import stamp
+    from transfer_requests import (DISPATCHES, IDENTITY, MAX_BATCH, RANGES, REQUEST_ID, REQUESTS,
+                                   current_account_selection, current_scope, read_record, scope_dispatch, valid_scope_inputs,
+                                   validate_elastic_capacity, verified_previous_step)
+
+    request_ref = inputs.get('transfer_request_ref')
+    scope_options = {} if acquisition_scope is None else {'acquisition_scope': acquisition_scope}
+    capacity_policy_ref = inputs.get('capacity_policy_ref')
+    if capacity_policy_ref is not None:
+        validate_elastic_capacity(PROJECT, request_ref, capacity_policy_ref)
+        if proof.get('capacity_policy_ref') != capacity_policy_ref:
+            raise ValueError('单项核对的容量政策与任务不一致')
+    project_folder = acquisition_scope == 'project_folder'
+    request_id = request.get('record_id') if request else None
+    items = request.get('items') if request else None
+    if (type(rank) is not int or not isinstance(items, list) or not 1 <= rank <= len(items) <= MAX_BATCH
+            or (len(items) == 1 and request.get('transport_first') is not True)
+            or not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id)
+            or request_ref['path'] != REQUESTS + request_id + '.json'
+            or request.get('record_type') != 'transfer_request' or request.get('producer') != 'codex-control'
+            or request.get('state') != 'await_dsh_scope' or request.get('execution_allowed') is not False
+            or request.get('order_mode') != 'strict' or request.get('receive_target') != proof['target']
+            or not valid_scope_inputs(inputs, request_ref) or inputs.get('item_rank') != rank
+            or not verified_previous_step(PROJECT, request, request_ref, rank, inputs)
+            or inputs.get('acquisition_scope') != acquisition_scope or proof.get('acquisition_scope') != acquisition_scope):
+        raise ValueError('单项核对须匹配原申请、顺位及目标目录')
+    current_id, _, current_ref = current_scope(PROJECT, request_id, request_ref)
+    if (current_id != task_id or current_ref != task_ref
+            or scope_dispatch(PROJECT, task_id, task_ref) != ('notification_accepted', session)):
+        raise ValueError('单项核对缺少当前任务的专用 DSH 接收记录')
+    account_ref = inputs.get('current_account_ref')
+    if account_ref is not None:
+        if (proof.get('current_account_ref') != account_ref or proof.get('account_logged_in') is not True
+                or proof.get('current_official_challenge_visible') is not False or proof.get('account_matches') is not True):
+            raise ValueError('当前官网账号、用户选择或验证状态尚未读回')
+        current_account_selection(PROJECT, account_ref, request_ref, proof['browser_binding'], session, readback_ref=receipt_ref)
+    attempt, _ = read_record(PROJECT, DISPATCHES, task_id, suffix='.attempt.json')
+    accepted, _ = read_record(PROJECT, DISPATCHES, task_id, suffix='.accepted.json')
+    attempted_at, received_at, observed_at = (stamp(attempt.get('at')), stamp(accepted.get('at')),
+                                               stamp(proof.get('observed_at')))
+    if not (attempted_at and received_at and observed_at and attempted_at <= received_at <= observed_at):
+        raise ValueError('单项核对的实际派发、接收与观察时间不一致')
+
+    item = items[rank - 1]
+    manifests = proof.get('range_manifests')
+    observations = proof.get('item_results')
+    if (not isinstance(item, dict) or type(item.get('item_rank')) is not int or item['item_rank'] != rank
+            or not isinstance(manifests, list) or len(manifests) != 1
+            or not isinstance(observations, list) or len(observations) != 1 or not isinstance(observations[0], dict)):
+        raise ValueError('单项核对须提供唯一的实际清单和单项观察')
+    observation = observations[0]
+    item_at = stamp(observation.get('observed_at'))
+    if (type(observation.get('item_rank')) is not int or observation['item_rank'] != rank
+            or any(observation.get(key) != item.get(key) for key in ('article_id', 'resource_version_id'))
+            or not item_at or not received_at <= item_at <= observed_at
+            or observation.get('project_folder_visible' if project_folder else 'share_file_list_visible') is not True
+            or any(observation.get(key) is True for key in ('security_verification_visible', 'login_required',
+                                                           'site_rejection_visible'))):
+        raise ValueError('单项核对缺少同版资料清单的实际观察')
+    manifest, _ = policy.pin(manifests[0], RANGES, 2_000_000)
+    if any(not item.get(key) or item[key] != manifest.get(key) for key in IDENTITY):
+        raise ValueError('单项核对清单的发布来源或资料版本不同')
+    if library is None:
+        library = open_index()
+    version = library.by_id.get(item['resource_version_id']) or {}
+    if not any(all(source.get(key) == item[key] for key in ('site_id', 'article_id', 'article_revision'))
+               for source in version.get('sources', ())):
+        raise ValueError('原申请的同版资料入口已变化')
+    article = policy.current_article(library.adapters[policy.SITE].articles, library.share_locations,
+                                     {**item, 'receive_target': request['receive_target']})
+    share = article['shares'][0]['url']
+    source_key = policy.source_key(share)
+    source_id = f'src_{source_key}'
+    source_revision = manifest.get('source_revision')
+    if (not source_key or manifest.get('source_id') != source_id
+            or manifest.get('share_sha256') != hashlib.sha256(share.encode()).hexdigest()
+            or item.get('source_id') not in (None, source_id)
+            or item.get('source_revision') not in (None, source_revision)):
+        raise ValueError('单项核对清单与同版获授权分享不一致')
+    fact = policy.range_facts({**item, 'source_id': source_id, 'source_revision': source_revision}, manifest, **scope_options)
+    if fact.get('capacity_policy_ref') != capacity_policy_ref:
+        raise ValueError('单项清单的容量政策与任务不一致')
+    if (observation.get('browser_tab_id') != proof['browser_binding']['panTab']
+            or observation.get('canonical_share_sha256') != fact['source_sha256']):
+        raise ValueError('单项核对的原分享标签或网址指纹不一致')
+    counts = {'root_count': len(fact['roots'])}
+    if project_folder:
+        size = fact['size_evidence']
+        size_at = stamp(size['observed_at'])
+        size_deadline = observed_at if size.get('evidence_class') == 'prior_official_listing_estimate' else item_at
+        if (observation.get('source_root_id') != fact['roots'][0]['source_id'] or observation.get('size_evidence') != size
+                or (size.get('evidence_class') == 'prior_official_listing_estimate'
+                    and size.get('basis_ref') != inputs.get('capacity_estimate_ref'))
+                or not size_at or not received_at <= size_at <= size_deadline):
+            raise ValueError('母文件夹标识或官方整项容量未获同一回证')
+    else:
+        counts.update(recursive_file_count=len(fact['files']), total_bytes=fact['bytes'])
+    if (fact['destination'] != proof['target']
+            or any(type(observation.get(key)) is not int or observation[key] != count for key, count in counts.items())):
+        raise ValueError('单项核对的原目标、件数或字节不一致')
+    floor = read_json(policy.BRANCH / 'state/capacity-policy.json')['minimum_free_bytes']
+    if type(floor) is not int or floor <= 0:
+        raise ValueError('网盘容量策略不可用')
+    verify_route_capacity(policy, proof, fact['bytes'], floor=floor, capacity_policy_ref=capacity_policy_ref)
+
+
+def verified_readback(task_id, policy, binding, *, expected_target=None, expected_item_rank=None, acquisition_scope=None, library=None):
+    return _verified_readback(task_id, policy, binding, expected_target=expected_target,
+                              expected_item_rank=expected_item_rank, acquisition_scope=acquisition_scope, library=library)
+
+
+def verified_takeover_readback(task_id, policy, binding, *, expected_target):
+    """Verify the current account for native takeover separately from historical identity."""
+    return _verified_readback(task_id, policy, binding, expected_target=expected_target, verification_takeover=True)
+
+
+def _verified_readback(task_id, policy, binding, *, expected_target, expected_item_rank=None, verification_takeover=False,
+                       acquisition_scope=None, library=None):
+    from confirm_gate import valid_browser_binding
+
     if not desktop_preflight()['session']['read_only_ready']:
         raise ValueError('专用桌面会话未就绪')
     _, task_ref, task = task_file(task_id, policy.TASKS)
@@ -1025,16 +2345,30 @@ def verified_readback(task_id, policy, binding, *, expected_target=None):
     inputs = task.get('inputs') or {}
     result = receipt.get('result') or {}
     proof = result.get('dedicated_transfer_readback') or {}
+    if (acquisition_scope not in (None, 'project_folder')
+            or (acquisition_scope is not None and (type(expected_item_rank) is not int or not 1 <= expected_item_rank <= 4
+                                                  or inputs.get('item_rank') != expected_item_rank))
+            or inputs.get('acquisition_scope') != acquisition_scope or proof.get('acquisition_scope') != acquisition_scope):
+        raise ValueError('专用 DSH 回执的母文件夹范围未获当次明确核对')
     session = binding['session_id']
     portable = task.get('target_role') == 'dedicated_dsh' and task.get('execution_allowed') is False
+    if verification_takeover:
+        takeover = proof.get('verification_takeover')
+        account_id = takeover.get('account_id_sha256') if isinstance(takeover, dict) else None
+        valid_account = (portable and isinstance(account_id, str) and re.fullmatch(r'[a-f0-9]{64}', account_id) is not None
+                         and takeover.get('current_account_verified') is True)
+    else:
+        valid_account = proof.get('account_matches') is True
     if portable:
         handoff = preflight_task(task_id)
         session_matches = handoff['dispatch_session_id'] == session and handoff['receipt'] == 'task_identity_matched'
     else:
         session_matches = task.get('target_session_id') == session
+    request = None
     request_ref = inputs.get('transfer_request_ref')
     if request_ref is not None:
-        policy.pin(request_ref, '_exchange/control/transfer-requests/', 65_536)
+        request, _ = policy.pin(request_ref, '_exchange/control/transfer-requests/', 65_536)
+    expected_state = 'ready_for_review' if expected_item_rank is None else 'needs_followup'
     if (not session_matches or task.get('authorization_ref') is not None
             or task.get('demo') is True or inputs.get('kind') != 'dedicated_transfer_readback'
             or not receipt_path_matches(task.get('receipt_path'), receipt_path) or task.get('state') != 'ready'
@@ -1044,60 +2378,80 @@ def verified_readback(task_id, policy, binding, *, expected_target=None):
             or receipt.get('schema_version') != 1 or receipt.get('plan_version') != 'V4'
             or Path(receipt.get('cwd', '')) != PROJECT
             or receipt.get('task_id') != task_id or receipt.get('session_id') != session
-            or receipt.get('task_sha256') != task_ref['sha256'] or receipt.get('state') != 'ready_for_review'
+            or receipt.get('task_sha256') != task_ref['sha256'] or receipt.get('state') != expected_state
             or receipt.get('demo') is True or receipt.get('execution_allowed') is not False
             or type(proof.get('cloud_submissions')) is not int or proof['cloud_submissions'] != 0
             or proof.get('evidence_class') != 'normal_dsh_browser_readback'
-            or proof.get('account_matches') is not True or proof.get('target') != (expected_target or policy.TARGET)
+            or not valid_account or proof.get('target') != (expected_target or policy.TARGET)
             or proof.get('transfer_request_ref') != request_ref
-            or proof.get('target_readback_verified') is not True or not policy.fresh(proof, 300, datetime.now(timezone.utc))):
+            or proof.get('target_readback_verified') is not True or not policy.fresh(proof, scope_readback_age(proof), datetime.now(timezone.utc))):
         raise ValueError('缺少专用会话当次账号及目标目录只读回执')
-    browser = proof.get('browser_binding')
-    if (type(browser) is not dict or set(browser) != {'browserSession', 'siteTab', 'panTab', 'accountTab'}
-            or any(not isinstance(item, str) or not 0 < len(item) <= 128 for item in browser.values())
-            or len({browser['siteTab'], browser['panTab'], browser['accountTab']}) != 3):
+    require_share = not verification_takeover or takeover.get('original_page_accessible') is not False
+    if not valid_browser_binding(proof.get('browser_binding'), share_required=require_share):
         raise ValueError('网盘浏览器绑定不完整')
+    if expected_item_rank is not None:
+        if not portable:
+            raise ValueError('单项核对须经专用 DSH 只读任务处理')
+        verify_ranked_readback(task_id, task_ref, inputs, request, policy, session, proof, expected_item_rank,
+                               acquisition_scope=acquisition_scope, library=library, receipt_ref=receipt_ref)
     return receipt_ref, proof
 
 
 def change_route(action, revision, task_id=None, readback_task_id=None):
     policy = transfer_policy()
-    state = policy.BRANCH / 'state'
-    if not (state / 'crawl_state.JSON').is_file():
-        raise ValueError('尚未登记可核对的本机转存队列')
-    queue = policy.CrawlQueue(state)
+    queue = policy.CrawlQueue(policy.BRANCH / 'state')
     with dispatch_lock('dsh_cutover'):
         with queue.lease('dsh-cutover'):
             route = policy.execution_route()
             live = queue.status()
             if route['revision'] != revision or live['control_phase'] != 'paused':
                 raise ValueError('执行归属已变化或旧队列未停止，请重新检查')
-            if action == 'enable':
+            if action == 'suspend':
+                if route['mode'] != 'legacy' or not desktop_preflight()['session']['read_only_ready']:
+                    raise ValueError('旧入口未绑定或专用接收端尚未验证')
+                legacy = legacy_preflight(policy)
+                if not legacy['read_only_ready'] and legacy.get('routing_can_suspend') is not True:
+                    raise ValueError('旧会话尚未读回空闲，请先核对已有任务')
+                change = {'mode': 'paused'}
+            elif action == 'enable':
                 if route['mode'] != 'paused':
                     raise ValueError('请先暂停旧入口并核对执行归属')
-                platform = {row['scope'] for row in live['blocks'] if not row['resolved']} | {row['scope'] for row in live['invalid']}
-                if platform & {'site', 'platform:baidu', 'platform:wangzjk'}:
+                holds = route_holds(policy, live)
+                if holds and holds != {'platform:baidu'}:
                     raise ValueError('平台门禁尚未解除')
-                if not TRANSFER_RUNNER.is_file() or not exact(TRANSFER_RUNNER).is_file():
-                    raise ValueError('专用转存执行器尚未在本机部署')
                 binding = read_desktop_binding()
                 _, task_ref, task = task_file(task_id, policy.TASKS)
                 _, _, readback_task = task_file(readback_task_id, policy.TASKS)
-                inputs = task.get('inputs') or {}
-                request_ref = inputs.get('transfer_request_ref')
-                if (request_ref is None or inputs.get('kind') != 'confirmed_transfer'
-                        or (readback_task.get('inputs') or {}).get('transfer_request_ref') != request_ref):
+                task_inputs = task.get('inputs') or {}
+                request_ref = task_inputs.get('transfer_request_ref')
+                if (readback_task.get('inputs') or {}).get('transfer_request_ref') != request_ref:
                     raise ValueError('任务与专用读回使用不同的转存申请')
-                receipt_ref, proof = verified_readback(readback_task_id, policy, binding,
-                                                       expected_target=policy.receive_target(PROJECT))
-                if inputs.get('scope_receipt_ref') != receipt_ref:
-                    raise ValueError('网盘范围回执已变化，请重新核对并确认')
-                observed_intake = inputs.get('intake_binding')
+                if request_ref is not None:
+                    rank_options = {}
+                    if 'request_item_rank' in task_inputs:
+                        rank = task_inputs['request_item_rank']
+                        if type(rank) is not int or not 1 <= rank <= 4:
+                            raise ValueError('正式单件任务须绑定原申请的当前顺位')
+                        rank_options['expected_item_rank'] = rank
+                    if 'acquisition_scope' in task_inputs:
+                        if task_inputs['acquisition_scope'] != 'project_folder' or not rank_options:
+                            raise ValueError('正式母文件夹范围须明确绑定原申请的当前顺位')
+                        rank_options['acquisition_scope'] = 'project_folder'
+                    receipt_ref, proof = verified_readback(readback_task_id, policy, binding,
+                                                           expected_target=policy.receive_target(PROJECT), **rank_options)
+                    if receipt_ref != task_inputs.get('scope_receipt_ref'):
+                        raise ValueError('本次范围回执与正式任务锁定的回执不一致')
+                else:
+                    receipt_ref, proof = verified_readback(readback_task_id, policy, binding)
+                observed_intake = task_inputs.get('intake_binding')
                 if observed_intake is None or not intake_binding(observed_intake):
                     raise ValueError('正式任务尚未锁定收件位置')
                 _, _, _, scopes = policy.build_artifacts(task_ref, expected_session=binding['session_id'])
+                permission = scopes[0].get('current_project_historical_hold') if len(scopes) == 1 else None
+                if route_holds(policy, live, permission):
+                    raise ValueError('平台门禁尚未解除')
                 minimum = int(read_json(policy.BRANCH / 'state/capacity-policy.json')['minimum_free_bytes'])
-                policy.revalidate_capacity(proof.get('capacity'), sum(scope['bytes'] for scope in scopes), floor=minimum)
+                verify_scoped_route_capacity(policy, proof, scopes, floor=minimum)
                 change = {'mode': 'dedicated', 'task_ref': task_ref, 'session_id': binding['session_id'],
                           'readback_ref': receipt_ref, 'browser_binding': proof['browser_binding'], 'intake_binding': observed_intake,
                           'desktop_binding_ref': {'path': policy.DEDICATED_BINDING, 'sha256': digest(DESKTOP_READBACK_BINDING)}}
@@ -1105,6 +2459,11 @@ def change_route(action, revision, task_id=None, readback_task_id=None):
                 if route['mode'] != 'dedicated':
                     raise ValueError('目前没有已启用的专用任务')
                 change = {'mode': 'paused'}
+            elif action == 'restore-legacy':
+                if (route['mode'] != 'paused' or not legacy_preflight(policy)['read_only_ready']
+                        or not desktop_preflight()['session']['read_only_ready']):
+                    raise ValueError('双端会话尚未核实空闲，暂不能恢复旧接收端')
+                change = {'mode': 'legacy'}
             else:
                 raise ValueError('不支持的执行归属操作')
             saved = {**change, 'schema_version': 1, 'revision': revision + 1,
@@ -1116,7 +2475,7 @@ def change_route(action, revision, task_id=None, readback_task_id=None):
                     'task_bound': saved['mode'] == 'dedicated'}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     install = commands.add_parser("prepare", help="从本机签名发行件准备项目内运行目录")
@@ -1134,19 +2493,63 @@ def main():
     rebind = commands.add_parser('rebind-desktop', help='现场核对并登记替换后的专用桌面会话')
     rebind.add_argument('session_id')
     readback = commands.add_parser('prepare-readback', help='持久化一项无执行授权的专用 DSH 读回任务')
-    readback.add_argument('kind', choices=('dedicated_local_readback', 'dedicated_transfer_readback'))
+    readback.add_argument('kind', choices=('dedicated_local_readback', 'dedicated_transfer_readback', 'dedicated_download_runner_readback'))
     readback.add_argument('--transfer-request-id')
+    readback.add_argument('--windows-download-client', action='store_true')
+    saved_download = commands.add_parser('prepare-saved-download-readback', help='核对已转存的同一母项目的官方客户端下载能力')
+    saved_download.add_argument('transfer_task_id')
+    saved_download.add_argument('rank', type=int)
+    saved_download.add_argument('operation_id')
+    saved_download.add_argument('--refresh-from')
+    auto_readback = commands.add_parser('ensure-saved-download-readback', help='接续 Native 已转存的统一收件项目的只读下载核对')
+    auto_readback.add_argument('transfer_task_id')
     notify = commands.add_parser('notify-readback', help='通知专用 DSH 读取既有只读任务')
     notify.add_argument('task_id')
     transfer = commands.add_parser('notify-transfer', help='派发已切换且已授权的单份正式转存任务')
     transfer.add_argument('task_id')
+    download = commands.add_parser('download-status', help='只读核对单项下载门禁、回执及本地文件')
+    download.add_argument('--task-id')
+    for action, help_text in (('prepare-download', '准备已单独授权的专用下载任务'),
+                              ('notify-download', '通知专用 DSH 领取既有下载任务'),
+                              ('check-download-dispatch', '核对已持专用派发锁的下载任务')):
+        command = commands.add_parser(action, help=help_text)
+        command.add_argument('task_id')
+    commands.add_parser('serve-download-fixture', help='只在本机 8782 提供固定下载验证样本')
+    reserve_download = commands.add_parser('reserve-download-file', help='专用 DSH 在实际点击前持久登记单个已授权的文件')
+    reserve_download.add_argument('task_id')
+    reserve_download.add_argument('file')
+    reserve_folder = commands.add_parser('reserve-download-folder', help='仅为原母文件夹登记一次官方客户端下载尝试')
+    reserve_folder.add_argument('task_id')
+    folder_space = commands.add_parser('download-folder-space', help='只读取原下载尝试所用收件卷的实际可用空间')
+    folder_space.add_argument('task_id')
+    commands.add_parser('probe-official-download-client', help='只核对本机打开的官方百度网盘客户端')
+    focus_download = commands.add_parser('focus-official-download-client', help='在当前桌面切换到经过签名核对的下载客户端')
+    focus_download.add_argument('--owned-window', type=int, help='当前验签客户端实际拥有的对话框')
+    commands.add_parser('probe-official-browser-handoff', help='只核对官方网页转客户端的本机注册处理器')
+    observe_folder = commands.add_parser('observe-download-folder', help='读取原尝试对应的本机官方客户端传输行')
+    observe_folder.add_argument('task_id')
+    for element in ('pane', 'row', 'state', 'path'):
+        observe_folder.add_argument('--' + element)
+    observation_mode = observe_folder.add_mutually_exclusive_group()
+    observation_mode.add_argument('--visible-row', action='store_true')
+    observation_mode.add_argument('--completed-row', action='store_true')
+    observe_folder.add_argument('--progress')
+    observe_folder.add_argument('--file')
+    receive_folder = commands.add_parser('receive-download-folder', help='接收已由同一正式传输明确完成的本机实物')
+    receive_folder.add_argument('task_id')
+    receive_folder.add_argument('observation_id')
+    receive_folder.add_argument('--closed-file', action='append', default=[])
+    finalize_download = commands.add_parser('finalize-download-file', help='核对没有覆盖的专用下载并接收入库')
+    finalize_download.add_argument('task_id')
+    finalize_download.add_argument('file')
+    finalize_download.add_argument('sha256')
     commands.add_parser('intake-binding', help='只读取得当前收件目录及版本，供新任务保存')
     cutover = commands.add_parser('cutover', help='核对或切换现有正式派发归属')
-    cutover.add_argument('step', choices=('inspect', 'enable', 'rollback'))
+    cutover.add_argument('step', choices=('inspect', 'suspend', 'enable', 'rollback', 'restore-legacy'))
     cutover.add_argument('--revision', type=int)
     cutover.add_argument('--task-id')
     cutover.add_argument('--readback-task-id')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.action == "status":
             record = read_json(CHECKPOINT) if CHECKPOINT.exists() else {"production_execution": "disabled", "readback": None}
@@ -1155,11 +2558,49 @@ def main():
         elif args.action == 'rebind-desktop':
             record = rebind_desktop(args.session_id)
         elif args.action == 'prepare-readback':
-            record = new_readback_task(args.kind, args.transfer_request_id)
+            record = new_readback_task(args.kind, args.transfer_request_id, windows_download_client=args.windows_download_client)
+        elif args.action == 'prepare-saved-download-readback':
+            record = prepare_saved_download_readback(args.transfer_task_id, args.rank, args.operation_id,
+                                                     refresh_from=args.refresh_from)
+        elif args.action == 'ensure-saved-download-readback':
+            record = ensure_saved_download_readback(args.transfer_task_id)
         elif args.action == 'notify-readback':
             record = notify_readback(args.task_id)
         elif args.action == 'notify-transfer':
             record = notify_transfer(args.task_id)
+        elif args.action == 'download-status':
+            record = download_status(args.task_id)
+        elif args.action == 'prepare-download':
+            record = prepare_download(args.task_id)
+        elif args.action == 'notify-download':
+            record = notify_bound_task('dsh_send_dedicated_download', {'taskId': args.task_id})
+        elif args.action == 'check-download-dispatch':
+            record = check_download_dispatch(args.task_id)
+        elif args.action == 'serve-download-fixture':
+            serve_download_fixture()
+            return 0
+        elif args.action == 'reserve-download-file':
+            record = reserve_download_file(args.task_id, args.file)
+        elif args.action == 'reserve-download-folder':
+            record = reserve_download_folder(args.task_id)
+        elif args.action == 'download-folder-space':
+            record = download_folder_space(args.task_id)
+        elif args.action == 'probe-official-download-client':
+            from dsh_baidu_client_download import windows_client
+            record = windows_client()
+        elif args.action == 'focus-official-download-client':
+            from dsh_baidu_web_handoff import focus_official_download_client
+            record = focus_official_download_client(owned_window=args.owned_window)
+        elif args.action == 'probe-official-browser-handoff':
+            from dsh_baidu_web_handoff import registered_baidu_browser_handoff
+            record = registered_baidu_browser_handoff()
+        elif args.action == 'observe-download-folder':
+            record = observe_download_folder(args.task_id, args.pane, args.row, args.state, args.path, args.progress,
+                                             args.file, visible_row=args.visible_row, completed_row=args.completed_row)
+        elif args.action == 'receive-download-folder':
+            record = receive_download_folder(args.task_id, args.observation_id, args.closed_file)
+        elif args.action == 'finalize-download-file':
+            record = finalize_download_file(args.task_id, args.file, args.sha256)
         elif args.action == 'intake-binding':
             install_v4_import_path()
             record = intake_binding()

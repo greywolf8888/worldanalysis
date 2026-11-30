@@ -2,17 +2,21 @@
 from __future__ import annotations
 import argparse
 from collections import OrderedDict
+from contextlib import closing
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
-from threading import RLock
+from threading import Event, RLock, Thread
 from time import perf_counter
 from urllib.parse import parse_qs, urlsplit
-from catalog_model import CATEGORIES, STATUS, ROOT, catalog_input_stamp, compact, digest, now, open_index
+from catalog_model import CATEGORIES, FILES, STATUS, ROOT, catalog_input_stamp, compact, digest, now, open_index
 
 from production_bridge import LocalProjection
 from catalog_decisions import analysis_decision, cross_author_playbooks
@@ -29,7 +33,15 @@ from catalog_semantics import CatalogStore, article_key
 from catalog_topics import valid_browse_topic
 from intro_inputs import intro_revision
 from catalog_model import SEMANTIC_DB
-from transfer_requests import MAX_BATCH, request_status as transfer_status, submit_request as submit_transfer
+from workspace_paths import BASE
+from transfer_requests import (DECISIONS, DESKTOP_ACTIONS, MAX_BATCH, ORDER_MODES, READBACK_ACTIONS, REQUEST_ID, REQUESTS,
+                               SCOPE_ID, SOURCE_FIELDS,
+                               batch_control_status, change_batch_control,
+                               current_scope, delivery_helper, desktop_paused, desktop_status, desktop_step, download_status,
+                               project_folder_advance_ready, ranked_task_id, read_record, saved_request,
+                               request_status as transfer_status,
+                               scoped_project_folder_available, source_preflight_status,
+                               submit_request as submit_transfer, verified_previous_step)
 
 sys.path.append(str(ROOT.parent))
 from lib.manual_verification import read_status as read_verification_status
@@ -46,6 +58,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261130-019'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -233,6 +246,75 @@ class Draft:
                 'verified_remaining_bytes':None,'blocked_reason':'资料范围、实际余量和用户明确授权未核；本记录不是 confirmed_plan，不能执行。'}
             c.execute('INSERT INTO review VALUES(?,?)',(key,compact(v).decode()));c.commit();return v
         finally:c.close()
+
+    def saved_review(self, request, workspace, *, include_received=False):
+        from workspace_paths import cloud_destination
+
+        event_id = request.get('review_id', '')
+        if not re.fullmatch(r'draft_[a-f0-9]{64}', event_id) or not self.path.is_file():
+            return None
+        with closing(self.connect()) as connection:
+            found = connection.execute('SELECT body FROM review WHERE identity=?', (event_id[6:],)).fetchone()
+        if not found or request['receive_target'] != cloud_destination(workspace):
+            return None
+        review = json.loads(found[0])
+        items = request['items']
+        fields = ('resource_version_id', *SOURCE_FIELDS, 'queue_item_id', 'item_rank')
+        if (review['selection_sha256'] != request['selection_sha256'] or review['order_mode'] != request['order_mode']
+                or review['revision'] != request['draft_revision'] or review['event_id'] != event_id
+                or len(review['items']) != len(items)):
+            return None
+        unavailable = set()
+        for item, original in zip(items, review['items'], strict=True):
+            key = item['resource_version_id']
+            row = self.lib.by_id.get(key, {})
+            if (any(item[field] != original[field] for field in fields)
+                    or any(item[field] != row.get(field) for field in SOURCE_FIELDS)):
+                return None
+            if not requestable(row):
+                unavailable.add(item['item_rank'])
+        if unavailable and not unavailable <= self.completed_ranks(workspace, request, include_received):
+            return None
+        return review
+
+    @staticmethod
+    def completed_ranks(workspace, request, include_received):
+        if request['order_mode'] != 'strict':
+            return set()
+        request_id = request['record_id']
+        persisted, ref = read_record(workspace, REQUESTS, request_id, missing=True)
+        if persisted != request:
+            return set()
+        _, scope, _ = current_scope(workspace, request_id, ref)
+        inputs = (scope or {}).get('inputs') or {}
+        rank = inputs.get('item_rank')
+        if inputs.get('acquisition_scope') != 'project_folder' or type(rank) is not int or not 1 <= rank <= len(request['items']):
+            return set()
+        if rank > 1 and not verified_previous_step(workspace, request, ref, rank, inputs):
+            return set()
+        done = set(range(1, rank))
+        if not include_received:
+            return done
+        # Only the projection and proof-sealing worker may consume the active
+        # item's completed intake. A new external action still needs eligibility.
+        report = transfer_status(workspace, request_id)
+        child = ranked_task_id(request_id, rank)
+        if report.get('active_task_id') != child or report.get('active_item_rank') != rank:
+            return done
+        if report['state'] == 'projects_delivered':
+            return done | {rank}
+        if report['state'] != 'execution_response_received':
+            return done
+        item = request['items'][rank - 1]
+        item_id = item['queue_item_id']
+        intake, _ = read_record(workspace, '_exchange/codex/intake/', item_id, missing=True)
+        if (intake and intake.get('record_type') == 'local_intake' and intake.get('producer') == 'codex-course'
+                and intake.get('state') == 'matched' and intake.get('record_id') == intake.get('queue_item_id') == item_id
+                and intake.get('batch_id') == child and intake.get('resource_version_id') == item['resource_version_id']
+                and intake.get('download_complete') is True and intake.get('analysis_ready') is True
+                and intake.get('download_authorization_ref') and intake.get('download_receipt_ref')):
+            done.add(rank)
+        return done
 
 
 class LiveSnapshot:
@@ -436,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, result)
         except (OSError, ValueError, TypeError, RecursionError) as error:
             raise RequestError(422, str(error) if isinstance(error, ValueError) else '无法核对该路径') from None
-    def request_transfer_confirmation(self):
+    def transfer_body(self):
         if not self.server.confirmation_enabled:
             raise RequestError(403, '当前服务未连接本机转存交接。')
         if (self.headers.get_all('Origin') != ['http://' + self.server.authority]
@@ -452,11 +534,16 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw.decode('utf-8'))
         except (ValueError, UnicodeError):
             raise RequestError(400, '转存请求数据不可解析。') from None
-        if (len(raw) != int(sizes[0]) or type(body) is not dict
-                or set(body) != {'revision', 'snapshot_id', 'order_mode'}
-                or type(body['revision']) is not int
-                or not isinstance(body['snapshot_id'], str)
-                or body['order_mode'] not in ('ready_ordered', 'strict')):
+        if len(raw) != int(sizes[0]) or type(body) is not dict:
+            raise RequestError(400, '转存请求数据不可解析。')
+        return body
+    def request_transfer_confirmation(self):
+        body = self.transfer_body()
+        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first'}
+                or type(body.get('transport_first', False)) is not bool
+                or type(body.get('revision')) is not int
+                or not isinstance(body.get('snapshot_id'), str)
+                or body.get('order_mode') not in ORDER_MODES):
             raise RequestError(400, '请重新核对当前资料和顺序。')
         with self.server.snapshot.lock:
             lib, draft, _, pending = self.server.snapshot.get()
@@ -469,12 +556,103 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError(422, '请选择 1 至 4 项资料。')
             if any(lib.by_id.get(key, {}).get('demo') is True for key in choice['ids']):
                 raise RequestError(422, '请使用实际来源的资料。')
-            frozen = draft.freeze({'revision': body['revision'], 'order_mode': body['order_mode']})
             try:
-                result = submit_transfer(self.server.path_workspace, frozen, lib.snapshot_id)
+                workspace = self.server.path_workspace
+                transport_first = body.get('transport_first', False)
+                existing = saved_request(workspace, choice['revision'], body['order_mode'], choice['ids'],
+                                         transport_first=transport_first)
+                if existing:
+                    result = transfer_status(workspace, existing)
+                    if result['state'] == 'scope_submission_incomplete':
+                        request, _ = read_record(workspace, REQUESTS, existing)
+                        frozen = draft.saved_review(request, workspace)
+                        if frozen is None:
+                            raise RequestError(409, '资料或草稿已变更，请重新核对。')
+                        result = submit_transfer(workspace, frozen, request['snapshot_id'], transport_first=transport_first)
+                else:
+                    frozen = draft.freeze({'revision': body['revision'], 'order_mode': body['order_mode']})
+                    result = submit_transfer(workspace, frozen, lib.snapshot_id, transport_first=transport_first)
             except ValueError as error:
                 raise RequestError(422, str(error)) from None
             return self.send(202, result)
+    def transfer_desktop_action(self):
+        body = self.transfer_body()
+        if not self.server.transfer_desktop_enabled:
+            raise RequestError(403, '当前服务未连接本机操作窗口。')
+        request_id, action = body.get('request_id'), body.get('action')
+        scope_id = body.get('scope_id')
+        if (body.keys() - {'request_id', 'action', 'scope_id'} or not isinstance(request_id, str)
+                or REQUEST_ID.fullmatch(request_id) is None or not isinstance(action, str)
+                or action not in DESKTOP_ACTIONS
+                or ('scope_id' in body and (action not in READBACK_ACTIONS
+                    or not isinstance(scope_id, str) or SCOPE_ID.fullmatch(scope_id) is None))
+                or (action in READBACK_ACTIONS and action != 'readback' and scope_id is None)):
+            raise RequestError(400, '请选择当前申请的操作。')
+        with self.server.snapshot.lock:
+            _, draft, local, pending = self.server.snapshot.get()
+            if pending:
+                raise RequestError(409, '平台暂停或目录更新中，请保留申请。')
+            if self.server.transfer_worker is not None and self.server.transfer_worker.poll() is None:
+                raise RequestError(409, '本机已有转存操作，请先查看结果。')
+            try:
+                workspace = self.server.path_workspace
+                status = transfer_status(workspace, request_id)
+                request, _ = read_record(workspace, REQUESTS, request_id)
+            except ValueError as error:
+                raise RequestError(404, str(error)) from None
+            if action != 'reconcile_readback' and batch_control_status(workspace, request_id)['paused']:
+                raise RequestError(409, '本批接续已暂停，请先恢复本批。')
+            if not scoped_project_folder_available(workspace, request_id, action, local.crawl.get('global_holds')):
+                raise RequestError(409, '平台暂停或当前所选账号的正式核对未完成，请保留申请。')
+            if (desktop_step(status) != action
+                    or (action in ('approve', 'dispatch', 'project_folder_approve', 'project_folder_dispatch')
+                        and desktop_status(workspace, request_id, item_rank=status.get('active_item_rank', 1)).get(action)
+                        in ('finished', 'notified'))):
+                raise RequestError(409, '申请状态已变化，请刷新。')
+            if action in READBACK_ACTIONS and status.get('scope_id') != (scope_id or request_id + '-scope'):
+                raise RequestError(409, '核对任务已变化，请刷新。')
+            if draft.saved_review(request, workspace) is None:
+                raise RequestError(409, '资料或草稿已变更，请重新核对。')
+            self.server.start_transfer_worker(request_id, action, scope_id)
+        return self.send(202, {'request_id': request_id, 'action': action, 'state': 'starting'})
+    def control_batch_continuation(self):
+        body = self.transfer_body()
+        request_id, action, expected = body.get('request_id'), body.get('action'), body.get('expected')
+        if not self.server.transfer_desktop_enabled:
+            raise RequestError(403, '当前服务未连接本机调度。')
+        if (set(body) != {'request_id', 'action', 'expected'} or not isinstance(request_id, str)
+                or REQUEST_ID.fullmatch(request_id) is None or action not in ('pause', 'resume')
+                or not isinstance(expected, str) or re.fullmatch(r'[a-f0-9]{64}', expected) is None):
+            raise RequestError(400, '请选择当前申请的接续操作。')
+        workspace = self.server.path_workspace
+        with self.server.snapshot.lock:
+            try:
+                report = transfer_status(workspace, request_id)
+                control = change_batch_control(workspace, request_id, action, expected, report)
+            except (OSError, ValueError, KeyError, TypeError):
+                raise RequestError(409, '申请状态已变化或接续记录待核对，请刷新。') from None
+        return self.send(200, {'request_id': request_id, 'batch_control': control})
+    def open_batch_folder(self):
+        body = self.transfer_body()
+        request_id, rank, area = body.get('request_id'), body.get('item_rank'), body.get('area')
+        if (set(body) != {'request_id', 'item_rank', 'area'} or not isinstance(request_id, str)
+                or REQUEST_ID.fullmatch(request_id) is None or type(rank) is not int or not 1 <= rank <= MAX_BATCH
+                or area not in ('source', 'work', 'reader', 'resource')):
+            raise RequestError(400, '请选择当前资料的文件位置。')
+        workspace = self.server.path_workspace
+        if os.name != 'nt' or workspace != BASE:
+            raise RequestError(403, '只能在正式本机入口打开文件夹。')
+        try:
+            request, _ = read_record(workspace, REQUESTS, request_id)
+            _, _, local, _ = self.server.snapshot.get()
+            if area == 'resource':
+                os.startfile(str(local.batch_resource(workspace, request, rank)))
+            else:
+                folder = local.batch_folder(workspace, request, rank, area)
+                os.startfile(str(folder), 'explore')
+        except (OSError, ValueError, KeyError, TypeError):
+            raise RequestError(422, '文件位置尚未核实或已经变化，请刷新。') from None
+        return self.send(200, {'opened': True})
     def route(self,method):
         if self.headers.get_all('Host')!=[self.server.authority]:raise RequestError(403,'仅支持本机绑定地址')
         if len(self.path)>4096 or not self.path.startswith('/') or self.path.startswith('//'):raise RequestError(400,'请求路径无效')
@@ -527,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, {'error': '课程筛选或日期无效。'})
             if p == '/api/control' and not u.query and self.server.control is not None:
                 return self.send(200, self.server.control.overview(lib, draft.read(), local, pending, analysis.read(lib, local)))
-            if p=='/api/meta':return self.send(200,{**lib.meta,'catalog_page_limits':CATALOG_PAGE_LIMITS,'catalog_version_filter':True,'playbooks':True,'production_integration':'v4-dsh-cutover-20261126-004','public_checkpoint_pending_sync':pending})
+            if p=='/api/meta':return self.send(200,{**lib.meta,'catalog_page_limits':CATALOG_PAGE_LIMITS,'catalog_version_filter':True,'playbooks':True,'production_integration':PRODUCTION_INTEGRATION,'public_checkpoint_pending_sync':pending})
             if p=='/api/draft':
                 selection = draft.read()
                 if u.query=='view=selection':
@@ -547,13 +725,54 @@ class Handler(BaseHTTPRequestHandler):
             if p=='/api/preconfirmation' and not u.query:
                 return self.send(200, {**readiness(lib, local, draft.read()),
                                        'request_available': self.server.confirmation_enabled and not pending,
+                                       'recovery_available': self.server.confirmation_enabled,
                                        'maximum_request_items': MAX_BATCH})
             if p == '/api/confirm' and self.server.confirmation_enabled:
                 match = re.fullmatch(r'request_id=(transfer-[a-f0-9]{40})', u.query)
-                if not match:
+                order_mode = u.query.removeprefix('order_mode=') if u.query.startswith('order_mode=') else None
+                if not match and order_mode not in {*ORDER_MODES, 'recover'}:
                     raise RequestError(400, '转存请求编号无效。')
                 try:
-                    return self.send(200, transfer_status(self.server.path_workspace, match[1]))
+                    workspace = self.server.path_workspace
+                    if match:
+                        request_id = match[1]
+                    else:
+                        choice = draft.read()
+                        request_id = saved_request(workspace, choice['revision'],
+                                                   None if order_mode == 'recover' else order_mode, choice['ids'])
+                        if request_id is None:
+                            return self.send(200, {'request_id': None})
+                    report = transfer_status(workspace, request_id)
+                    request, _ = read_record(workspace, REQUESTS, request_id)
+                    if self.server.transfer_desktop_enabled:
+                        worker = self.server.transfer_worker
+                        next_action = desktop_step(report)
+                        control = batch_control_status(workspace, request_id, report=report)
+                        if report['state'] != 'projects_delivered':
+                            report['batch_control'] = control
+                        batch_paused = control['paused'] and next_action != 'reconcile_readback'
+                        current = draft.saved_review(request, workspace, include_received=True) is not None
+                        paused = bool(next_action and not scoped_project_folder_available(
+                            workspace, request_id, next_action, local.crawl.get('global_holds')))
+                        report.update(desktop_available=bool(next_action and current and not pending and not paused and not batch_paused),
+                                      desktop_busy=bool(worker is not None and worker.poll() is None),
+                                      desktop_actions=desktop_status(workspace, request_id, item_rank=report.get('active_item_rank', 1)),
+                                      desktop_block=('updating' if pending else 'selection_changed' if not current
+                                                     else 'paused' if paused else None))
+                    if report['state'] == 'execution_response_received':
+                        report['download'] = download_status(workspace, report.get('active_task_id', request_id))
+                    report['batch_items'] = local.batch_items(workspace, request, report)
+                    if request.get('transport_first') is True:
+                        for project in report['batch_items']:
+                            rank = project['item_rank']
+                            if (rank > report.get('active_item_rank', 1) and project.get('phase') == 'waiting'
+                                    and request['items'][rank-1].get('site_id') == 'wangzjk.com'):
+                                observed = source_preflight_status(workspace, request_id, rank)
+                                if observed['state'] != 'not_prepared':
+                                    project['source_preflight'] = {key: observed[key] for key in
+                                                                   ('state', 'project_folder_visible') if key in observed}
+                    report['open_folder_available'] = os.name == 'nt' and workspace == BASE
+                    return self.send(200, report)
                 except ValueError as error:
                     raise RequestError(404, str(error)) from None
             if p=='/api/cleanup-readiness' and not u.query:return self.send(200,local.cleanup_preparation())
@@ -607,6 +826,12 @@ class Handler(BaseHTTPRequestHandler):
                     'hidden_selected':len(selected-visible),'query_ms':round((perf_counter()-t)*1000,3),'snapshot_id':lib.snapshot_id})
         elif method=='POST' and p=='/api/confirm' and not u.query:
             return self.request_transfer_confirmation()
+        elif method=='POST' and p=='/api/confirm/desktop' and not u.query:
+            return self.transfer_desktop_action()
+        elif method=='POST' and p=='/api/confirm/continuation' and not u.query:
+            return self.control_batch_continuation()
+        elif method=='POST' and p=='/api/confirm/open-folder' and not u.query:
+            return self.open_batch_folder()
         elif method=='POST' and p=='/api/member-share-import' and not u.query:
             if (self.headers.get_all('Origin')!=['http://'+self.server.authority] or self.headers.get_content_type()!='application/json'
                     or self.headers.get('Sec-Fetch-Site')!='same-origin' or self.headers.get('Transfer-Encoding')):
@@ -662,30 +887,206 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):self.serve('POST')
 
 
+class LocalServer(ThreadingHTTPServer):
+    def start_transfer_worker(self, request_id, action, scope_id=None):
+        command = {'advance_project_folder': 'advance-project-folder',
+                   'approve_user_order': 'approve-user-order'}.get(action, 'desktop-' + action)
+        args = [sys.executable, '-B', '-X', 'utf8', str(ROOT / 'transfer_requests.py'), command, request_id]
+        if scope_id:
+            args.append(scope_id)
+        self.start_local_worker(args, ROOT)
+
+    def start_local_worker(self, args, directory):
+        self.transfer_worker = subprocess.Popen(
+            args, cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        Thread(target=self.transfer_worker.wait, daemon=True).start()
+
+    def refresh_course_intake(self):
+        from workspace_paths import dispatch_paths
+
+        paths = dispatch_paths(self.path_workspace)
+        command = Path(paths['entry'])
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell or not command.is_file():
+            return False
+        self.start_local_worker([shell, "-NoProfile", "-NonInteractive", "-File", str(command),
+                                 "batch", "dispatch", paths["input"], "--registry", paths["registry"], "--refresh"],
+                                command.parent.parent.parent)
+        return True
+
+    def start_pending_source_preflight(self, workspace, request, report):
+        request_id = request['record_id']
+        active = report.get('active_item_rank', 1)
+        for rank in range(max(2, active + 1), report['item_count'] + 1):
+            if request['items'][rank-1].get('site_id') != 'wangzjk.com':
+                continue
+            observed = source_preflight_status(workspace, request_id, rank)['state']
+            if observed == 'probe_complete':
+                continue
+            if observed in ('not_prepared', 'awaiting_notification'):
+                self.start_local_worker([sys.executable, '-B', '-X', 'utf8', str(ROOT / 'transfer_requests.py'),
+                                         'source-preflight', request_id, '--item-rank', str(rank)], ROOT)
+                return True
+            return False
+        return False
+
+    def start_pending_download_readback(self, workspace, child):
+        from workspace_paths import BASE
+
+        if workspace != BASE:
+            return False
+        tools = workspace / "_tools"
+        if str(tools) not in sys.path:
+            sys.path.append(str(tools))
+        from dsh_dedicated import saved_download_readback_pending
+
+        if not saved_download_readback_pending(child):
+            return False
+        self.start_local_worker([sys.executable, "-B", "-X", "utf8", str(tools / "dsh_dedicated.py"),
+                                 "ensure-saved-download-readback", child], workspace)
+        return True
+
+    def start_confirmed_batch_approval(self, workspace, request, request_ref, status, holds):
+        if not status.get('scope_project_folder_reviewable'):
+            return False
+        request_id = request['record_id']
+        from batch_work_order import validate_user_batch_order
+
+        _, order = read_record(workspace, DECISIONS, request_id + '-user-work-order', missing=True)
+        if order is None:
+            return False
+        try:
+            validate_user_batch_order(workspace, request_ref, order, status['active_item_rank'])
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        if not scoped_project_folder_available(workspace, request_id, 'project_folder_approve', holds):
+            return False
+        self.start_transfer_worker(request_id, 'approve_user_order')
+        return True
+
+    def start_pending_batch_download(self, workspace, request_id, child):
+        from workspace_paths import BASE
+
+        if workspace != BASE:
+            return False
+        tools = workspace / '_tools'
+        if str(tools) not in sys.path:
+            sys.path.append(str(tools))
+        from dsh_download_authorize import batch_download_dispatch_pending
+
+        if not batch_download_dispatch_pending(request_id, child):
+            return False
+        self.start_local_worker([sys.executable, '-B', '-X', 'utf8', str(tools / 'dsh_download_authorize.py'),
+                                 'ensure-current-batch-download', request_id], workspace)
+        return True
+
+    def recover_saved_request(self, workspace, draft, local, request_id):
+        if batch_control_status(workspace, request_id)['paused']:
+            return False
+        status = transfer_status(workspace, request_id)
+        if status['state'] not in ('scope_submission_incomplete', 'await_dsh_scope', 'scope_needs_followup',
+                                   'project_folder_authorized', 'execution_response_received'):
+            return False
+        request, request_ref = read_record(workspace, REQUESTS, request_id)
+        if status['state'] == 'scope_needs_followup':
+            if request.get('transport_first') is not True or not draft.saved_review(request, workspace):
+                return False
+            if self.start_confirmed_batch_approval(workspace, request, request_ref, status, local.crawl.get('global_holds')):
+                return True
+            return ((status.get('scope_progress') or {}).get('whole_folder_size_missing') is True
+                    and self.start_pending_source_preflight(workspace, request, status))
+        read_only = status['state'] == 'execution_response_received'
+        review = draft.saved_review(request, workspace, include_received=read_only)
+        if read_only and request.get('transport_first') is True:
+            rank = status.get('active_item_rank')
+            child = status.get('active_task_id')
+            if rank and child:
+                item = request['items'][rank-1]['queue_item_id']
+                intake, _ = read_record(workspace, '_exchange/codex/intake/', item, missing=True)
+                if not intake or intake.get('download_complete') is not True:
+                    if download_status(workspace, child).get('state') == 'verified':
+                        return self.refresh_course_intake()
+                    if self.start_pending_download_readback(workspace, child):
+                        return True
+                    if self.start_pending_batch_download(workspace, request_id, child):
+                        return True
+        if review is None:
+            return False
+        if status['state'] == 'scope_submission_incomplete':
+            status = submit_transfer(workspace, review, request['snapshot_id'],
+                                     transport_first=request.get('transport_first') is True)
+        if status['state'] == 'await_dsh_scope':
+            self.start_transfer_worker(request_id, 'readback', status['scope_id'])
+            return True
+        if status['state'] == 'project_folder_authorized' and scoped_project_folder_available(
+                workspace, request_id, 'project_folder_dispatch', local.crawl.get('global_holds')):
+            self.start_transfer_worker(request_id, 'project_folder_dispatch')
+            return True
+        if (status['state'] == 'execution_response_received' and status.get('active_task_id')
+                and (project_folder_advance_ready(workspace, request, request_ref, status)
+                     if request.get('transport_first') is True else
+                     delivery_helper(workspace)['ranked_delivery_ready'](workspace, request_ref, status['active_item_rank']))):
+            self.start_transfer_worker(request_id, 'advance_project_folder')
+            return True
+        return False
+
+    def recover_transfer_dispatch(self):
+        """Advance untouched handoffs. Recorded attempts are resolved by their original evidence."""
+        with self.snapshot.lock:
+            if not self.transfer_desktop_enabled or (self.transfer_worker and self.transfer_worker.poll() is None):
+                return
+            _, draft, local, pending = self.snapshot.get()
+            if pending or desktop_paused(local.crawl.get('global_holds'), 'readback'):
+                return
+            choice = draft.read()
+            workspace = self.path_workspace
+            selected = saved_request(workspace, choice['revision'], None, choice['ids']) if choice['ids'] else None
+            other = sorted(path.stem for path in (workspace / REQUESTS).glob("transfer-*.json")
+                           if REQUEST_ID.fullmatch(path.stem) and path.stem != selected)
+            for request_id in ([selected] if selected else []) + other:
+                if self.recover_saved_request(workspace, draft, local, request_id):
+                    return
+
+    def run_transfer_dispatch(self, stop):
+        while not stop.is_set():
+            try:
+                self.recover_transfer_dispatch()
+            except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+                # No side effect is inferred from a failed tick. The next tick reads the persisted attempt first.
+                pass
+            stop.wait(20)
+
+
 def make_server(library,db_path,port,*,local=None,watch=None,enable_control=False,catalog_db=None,path_workspace=None,
                 enable_confirmation=False):
-    from workspace_paths import BASE
-
     draft=Draft(db_path,library); state=local if local is not None else LocalProjection(library)
-    http=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    http=LocalServer(('127.0.0.1',port),Handler)
     http.snapshot=LiveSnapshot(library,draft,state,watch,catalog_db);http.authority='127.0.0.1:'+str(http.server_port)
     http.path_workspace = BASE if path_workspace is None else path_workspace
     http.confirmation_enabled = enable_confirmation
+    http.transfer_desktop_enabled = bool(enable_control and enable_confirmation and os.name == 'nt' and http.path_workspace == BASE)
+    http.transfer_worker = None
     http.catalog_directory = Path(catalog_db or SEMANTIC_DB).parent.as_posix()
     http.control = PipelineControl(http.server_port) if enable_control else None
     return http
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description='Worldanalysis local resource library');p.add_argument('--port',type=int,default=DEFAULT_PORT)
-    args=p.parse_args()
-    try:
-        lib=open_index()
-    except FileNotFoundError:
-        p.exit(1, '缺少本机资源库数据。请按 README 准备目录登记和公开详情后再启动。\n')
+    args=p.parse_args(); lib=open_index()
     watch = (*(SEMANTIC_DB.parent/name for name in ('discovery-head.json', 'codex-public.json', 'public-details.json')),
-             *(ROOT.parent/'state'/name for name in ('catalog.json', 'journal.json', 'downloaded-project-markers.json')))
+             *(ROOT.parent/'state'/name for name in FILES))
     with make_server(lib,ROOT/'data'/'draft.sqlite3',args.port,watch=watch,enable_control=True,
                      catalog_db=SEMANTIC_DB,enable_confirmation=True) as h:
         print('Worldanalysis: http://'+h.authority+'/',flush=True)
-        try:h.serve_forever()
-        except KeyboardInterrupt:pass
+        stop = Event()
+        dispatch = Thread(target=h.run_transfer_dispatch, args=(stop,), daemon=True)
+        dispatch.start()
+        try:
+            h.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            dispatch.join(timeout=2)

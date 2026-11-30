@@ -103,9 +103,15 @@ def require_worker_publication(package, action, *, vault=None, folder=None):
     published = row["status"] in batch.PUBLISHED and action in ("confirm-vault", "verify-reader")
     if row.get("package") != str(package) or not (claimed or published):
         raise ValueError("请从正式队列接手独立分析目录")
-    if (vault is not None and batch.safe_path(vault) != batch.safe_path(binding["vault"])) or (
-            folder is not None and folder != (row.get("course_folder") or row["name"])):
+    if vault is not None and batch.safe_path(vault) != batch.safe_path(binding["vault"]):
         raise ValueError("请选择该项目已登记的教材位置")
+    if folder is not None and folder != (row.get("course_folder") or row.get("project_name", row["name"])):
+        from batch_dispatch import UNIFIED_LAYOUT
+        from vault_delivery import validate_unified_archive_folder
+
+        if not (claimed and action == "deliver" and binding.get("layout") == UNIFIED_LAYOUT and not row.get("publication")):
+            raise ValueError("请选择该项目已登记的教材位置")
+        validate_unified_archive_folder((workers.parent / REGISTRY.name).parents[2], row, folder)
 
 
 def present_assignments(settings, pairs):
@@ -120,13 +126,14 @@ def validate_session(session):
 
 def new_assignment(workspace, binding, row, version, session, previous=None):
     ticket = uuid4().hex
-    package = batch.safe_path(workspace / PACKAGES / row["id"] / ticket / row["name"])
+    name = row.get("project_name", row["name"])
+    package = batch.safe_path(workspace / PACKAGES / row["id"] / ticket / name)
     if package.exists() or not package.is_relative_to(workspace / PACKAGES):
         raise ValueError("无法准备独立分析目录")
     job = {"ticket": ticket, "session": session, "state": "working", "project_id": row["id"],
            "sequence": row["sequence"], "manifest": binding["manifest"],
            "source": str(Path(binding["source"]) / row["name"]), "package": str(package),
-           "course_folder": row.get("course_folder") or row["name"], "source_version": version,
+           "course_folder": row.get("course_folder") or name, "source_version": version,
            "pending_revision": pending_revision(row),
            "assigned_at": batch.timestamp()}
     if previous:

@@ -14,6 +14,7 @@ import win32event
 import win32gui
 import win32process
 import win32ui
+from pywintypes import error as Win32Error
 
 
 TITLE = "DeepSeek Harness"
@@ -33,6 +34,8 @@ KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
 KERNEL32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                ctypes.POINTER(wintypes.DWORD))
 KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+READY = {"workspace_after_skip", "workspace_ready"}
+VISIBLE_STATES = READY | {"workspace_background", "welcome_entry", "welcome_setup", "welcome_waiting"}
 
 
 def process_windows(pid):
@@ -98,7 +101,8 @@ def recognize_action(rows):
 
 def click_welcome_action(win, pid, rect, point):
     if (not same_window(win, pid) or win32gui.GetWindowRect(win) != rect
-            or win32gui.GetWindowText(win) != TITLE or process_windows(pid) != [win]):
+            or win32gui.GetWindowText(win) != TITLE or process_windows(pid) != [win]
+            or win32gui.GetForegroundWindow() != win):
         return False
     x, y = win32gui.ScreenToClient(win, point)
     _, _, width, height = win32gui.GetClientRect(win)
@@ -111,44 +115,80 @@ def click_welcome_action(win, pid, rect, point):
     return True
 
 
-def open_workspace(pid, process):
-    from rapidocr_onnxruntime import RapidOCR
+def restore_window(win):
+    if win32gui.IsIconic(win):
+        win32gui.ShowWindow(win, win32con.SW_RESTORE)
+    if win32gui.GetForegroundWindow() != win:
+        try:
+            win32gui.SetForegroundWindow(win)
+        except Win32Error:
+            # Windows owns focus. Leave the verified app open if it rejects activation.
+            pass
 
-    deadline = time.monotonic() + 35
+
+def open_workspace(pid, process, *, existing=False):
+    deadline = time.monotonic() + (3 if existing else 12)
     sent = set()
-    blocked = False
+    activated = False
+    state = "workspace_not_read_back"
     recognizer = None
+    next_capture = 0.0
+
     while time.monotonic() < deadline:
         if win32event.WaitForSingleObject(process, 0) == win32con.WAIT_OBJECT_0:
             return "process_exited"
         windows = process_windows(pid)
-        if any(win32gui.GetWindowText(w).endswith("— " + TITLE) for w in windows):
+        if existing and not windows:
+            return "workspace_not_read_back"
+        workspace = next((win for win in windows if win32gui.GetWindowText(win).endswith("— " + TITLE)), None)
+        if workspace is not None:
+            if existing:
+                restore_window(workspace)
+                if win32gui.GetForegroundWindow() != workspace:
+                    return "workspace_background"
             return "workspace_after_skip" if "skip" in sent else "workspace_ready"
-        if len(windows) == 1 and "skip" not in sent:
+        if len(windows) == 1 and "skip" not in sent and time.monotonic() >= next_capture:
             win = windows[0]
             left, top, right, bottom = rect = win32gui.GetWindowRect(win)
             scale = (USER32.GetDpiForWindow(win) or 96) / 96
             width, height = right - left, bottom - top
             if win32gui.GetWindowText(win) == TITLE and 570 <= width / scale <= 650 and 670 <= height / scale <= 750:
+                state = "welcome_waiting"
+                if not activated:
+                    restore_window(win)
+                    activated = True
                 if recognizer is None:
-                    recognizer = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+                    try:
+                        from rapidocr_onnxruntime import RapidOCR
+                        recognizer = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+                    except ImportError:
+                        return state
                 capture = rendered_footer(win, width, height)
+                next_capture = time.monotonic() + .75
                 if capture is not None:
                     image, dx, dy = capture
                     rows, _ = recognizer(image, use_cls=False)
                     control = recognize_action(rows or [])
-                    if control and control[0] not in sent:
+                    if control is not None:
                         action, x, y = control
-                        if click_welcome_action(win, pid, rect, (left + dx + x, top + dy + y)):
+                        state = "welcome_entry" if action == "options" else "welcome_setup"
+                        if win32gui.GetForegroundWindow() != win:
+                            return state
+                        if existing and action == "skip" and "options" not in sent:
+                            # Preserve a setup form the operator opened before this launch.
+                            return state
+                        if action not in sent and click_welcome_action(win, pid, rect, (left + dx + x, top + dy + y)):
                             sent.add(action)
-                        else:
-                            blocked = True
-        time.sleep(.3)
-    return "welcome_action_unavailable" if blocked else "workspace_not_read_back"
+                            if existing and action == "options":
+                                deadline = time.monotonic() + 8
+                    elif existing:
+                        return state
+        time.sleep(.2)
+    return "workspace_not_read_back" if "skip" in sent else state
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--existing"):
         return 2
     USER32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     pid = int(sys.argv[1])
@@ -162,9 +202,9 @@ def main():
         if Path(filename.value) != Path(sys.argv[2]):
             print("target_path_mismatch")
             return 2
-        status = open_workspace(pid, process)
+        status = open_workspace(pid, process, existing=len(sys.argv) == 4)
         print(status)
-        return 0 if status in {"workspace_after_skip", "workspace_ready", "process_exited"} else 3
+        return 0 if status in VISIBLE_STATES else 3
     finally:
         process.Close()
 

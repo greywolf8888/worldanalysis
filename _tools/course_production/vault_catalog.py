@@ -19,22 +19,31 @@ HEADING = "# 项目总览"
 CATALOG_SOURCES = Path(".obsidian/worldanalysis-catalog-sources.json")
 SCOPE_STATUSES = ("完整验收", "配套待补", "核心待补")
 READING_STATUSES = (*SCOPE_STATUSES, HISTORICAL_STATUS, UNCONFIRMED_STATUS, UNBOUND_STATUS)
+COURSE_REDIRECT = "<!-- Worldanalysis:course-entry-redirect -->"
 
 
 def published_notes(vault):
-    for folder in vault.iterdir():
-        if (folder.name.startswith(".") or not folder.is_dir()
-                or folder.is_symlink() or folder.is_junction()):
-            continue
-        try:
-            entry = named_entry(folder)
-        except ValueError:
-            continue
-        if entry.is_file() and not set(entry.parent.rglob("*.md")) - {entry}:
-            try:
-                yield entry, sha(entry)
-            except FileNotFoundError:
+    def candidates(root, depth=0):
+        for folder in root.iterdir():
+            if (folder.name.startswith(".") or not folder.is_dir()
+                    or folder.is_symlink() or folder.is_junction()):
                 continue
+            try:
+                entry = named_entry(folder)
+            except ValueError:
+                continue
+            if entry.is_file() and not set(entry.parent.rglob("*.md")) - {entry}:
+                try:
+                    with entry.open("rb") as note:
+                        if note.readline().removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n") == COURSE_REDIRECT.encode():
+                            continue
+                    yield entry, sha(entry)
+                except FileNotFoundError:
+                    continue
+            elif depth == 0 or depth == 1 and re.fullmatch(r"rv_[a-f0-9]{64}", folder.name):
+                yield from candidates(folder, depth + 1)
+
+    yield from candidates(vault)
 
 
 def configured_sources(vault, packages, manifests):

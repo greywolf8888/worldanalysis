@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote, unquote
 
 from course_companions import ORIGINALS, course_file_references, image_outputs, verify_published_companions
-from project import ENTRY, copy_file, file_lock, local_child, named_entry, put, read, sha
+from project import ENTRY, ROOT, copy_file, file_lock, local_child, named_entry, put, read, sha
 from publish import verify_links
 from reader_review import chapters
 from vault_catalog import refresh_catalog
@@ -27,12 +27,60 @@ def delivery(project):
     return read(path) if path.is_file() else None
 
 
+def course_folder_parts(folder):
+    parts = folder.split("/") if isinstance(folder, str) else ()
+    if (not 1 <= len(parts) <= 3 or len(parts) == 3 and not re.fullmatch(r"rv_[a-f0-9]{64}", parts[1]) or any(
+            not part or part.startswith(".") or part.endswith((".", " "))
+            or any(char in part for char in '\\:*?"<>|') or any(ord(char) < 32 for char in part)
+            for part in parts)):
+        raise ValueError("阅读库课程路径使用原课程目录，或业务大类下的原课程目录")
+    return parts
+
+
+def validate_unified_archive_folder(workspace, row, folder):
+    from vault_relocation import business_categories
+
+    parts = course_folder_parts(folder)
+    if (len(parts) not in (2, 3) or parts[0] not in business_categories(workspace).values()
+            or parts[-1] != row.get("project_name")
+            or len(parts) == 3 and parts[1] != Path(row["name"]).parts[0]):
+        raise ValueError("统一来件按实际教学用途归入正式业务大类，并保留原项目名和资料版本")
+
+
+def registered_unified_project(project):
+    from batch_dispatch import UNIFIED_LAYOUT
+    from handoff_order import COURSE_REGISTRY
+
+    workspace = ROOT.parent.parent if ROOT.parent.name == ".runtime" else ROOT
+    if not project.folder.is_relative_to(workspace):
+        return None
+    registry = local_child(workspace, COURSE_REGISTRY)
+    if not registry.is_file():
+        return None
+    origin = Path(read(project.state / "project.json")["origin"])
+    for binding in read(registry)["bindings"].values():
+        if binding.get("layout") != UNIFIED_LAYOUT:
+            continue
+        manifest = Path(binding["manifest"])
+        if not manifest.is_relative_to(workspace / "整理结果") or not manifest.is_file():
+            continue
+        queue = read(local_child(workspace, manifest.relative_to(workspace).as_posix()))
+        if (queue["source"], queue["vault"]) != (binding["source"], binding["vault"]):
+            raise ValueError("统一来件批次与登记位置不一致")
+        for row in queue["projects"]:
+            if row.get("package") == str(project.folder) or origin == Path(queue["source"]) / row["name"]:
+                if (row.get("package") != str(project.folder) or not row.get("package_ready")
+                        or row.get("status") not in ("处理中", "已验收", "已验收（配套待补）", "已分析（核心待补）")):
+                    raise ValueError("请从正式队列领取同一份统一来件后交付")
+                return workspace, queue, row
+    return None
+
+
 def destination(vault, folder):
     vault = Path(vault).resolve(strict=True)
     if not local_child(vault, ".obsidian").is_dir():
         raise ValueError(f"请选择实际使用的 Obsidian 库 {vault}")
-    if Path(folder).name != folder or folder.startswith("."):
-        raise ValueError("阅读库课程目录须为一个普通的一级目录名")
+    course_folder_parts(folder)
     return vault, local_child(vault, folder)
 
 
@@ -138,7 +186,14 @@ def install(project, publication, vault=None, folder=None, reviewed_previous=Non
         raise ValueError("首次交付请指定日常阅读所用的 Obsidian 库")
     vault, target = destination(vault or previous["vault"],
                                 folder or (previous["folder"] if previous else project.folder.name))
-    binding = {"vault": str(vault), "folder": target.name}
+    binding = {"vault": str(vault), "folder": target.relative_to(vault).as_posix()}
+    if registered := registered_unified_project(project):
+        workspace, queue, row = registered
+        if vault != Path(queue["vault"]):
+            raise ValueError("当前项目沿领取时绑定的正式阅读库交付")
+        validate_unified_archive_folder(workspace, row, binding["folder"])
+        if previous is None and target.exists():
+            raise ValueError("相同项目名已有阅读入口，请在业务大类下使用本项目的稳定版本目录")
     if previous and any(previous[key] != value for key, value in binding.items()):
         raise ValueError("课程已经绑定阅读库入口，请沿同一入口更新")
     if target != project.folder and (target.is_relative_to(project.folder)
@@ -186,7 +241,7 @@ def install(project, publication, vault=None, folder=None, reviewed_previous=Non
     return state
 
 
-def confirm(project, publication, observed):
+def confirm(project, publication, observed, *, refresh=True):
     state = delivery(project)
     if not state:
         raise ValueError("请先交付到日常 Obsidian 阅读库")
@@ -203,7 +258,8 @@ def confirm(project, publication, observed):
         raise ValueError("需记录同一版教材在日常 Obsidian 库重开后的章节、配图和阅读结果")
     state["observation"] = observed
     put(project.ledger / DELIVERY, state)
-    refresh_catalog(Path(state["vault"]), packages=(project.folder,))
+    if refresh:
+        refresh_catalog(Path(state["vault"]), packages=(project.folder,))
     return state
 
 
@@ -216,7 +272,8 @@ def automated_observation(project, publication, state, render_file):
                  companions=publication.get("review", {}).get("snapshot", {}).get("companions"),
                  require_companion_reading="companion_reading" in publication.get("obsidian", {}))
     view = render["checks"][0]
-    relative = f"{state['folder']}/{entry.relative_to(entry.parent.parent).as_posix()}"
+    target = entry.parent.parent
+    relative = f"{target.name}/{entry.relative_to(target).as_posix()}"
     sections = tuple(chapters(publication["body"]))
     files = image_outputs(publication)
     rendered_images = {f"{ENTRY.parent.as_posix()}/原图/{item['name']}" for item in view["images"]}

@@ -43,6 +43,30 @@ class CourseBatchTest(unittest.TestCase):
         self.assertEqual(code == 0, success, out.getvalue() + error.getvalue())
         return json.loads(out.getvalue()) if success else error.getvalue()
 
+    def test_unified_archive_versions_keep_the_original_title_in_existing_business_category(self):
+        from vault_catalog import published_notes
+        from vault_delivery import destination, validate_unified_archive_folder
+        from project import named_entry
+
+        title = "同名课程"
+        version, other = "rv_" + "a" * 64, "rv_" + "b" * 64
+        row = {"name": f"{version}/{title}", "project_name": title}
+        with patch("vault_relocation.business_categories", return_value={"content": "内容创作与自媒体"}):
+            validate_unified_archive_folder(self.root, row, f"内容创作与自媒体/{title}")
+            validate_unified_archive_folder(self.root, row, f"内容创作与自媒体/{version}/{title}")
+            for invalid in (title, f"内容创作与自媒体/{other}/{title}", "内容创作与自媒体/另一课程"):
+                with self.assertRaisesRegex(ValueError, "保留原项目名和资料版本"):
+                    validate_unified_archive_folder(self.root, row, invalid)
+
+        expected = []
+        for token in (version, other):
+            _, folder = destination(self.vault, f"内容创作与自媒体/{token}/{title}")
+            entry = named_entry(folder)
+            entry.parent.mkdir(parents=True)
+            entry.write_text(f"# {title}\n\n{token}", encoding="utf-8")
+            expected.append((entry, sha(entry)))
+        self.assertCountEqual(published_notes(self.vault), expected)
+
     def source_folder(self, name, data):
         path = self.source / name
         (path / "资料").mkdir(parents=True)
@@ -206,13 +230,8 @@ class CourseBatchTest(unittest.TestCase):
         self.assertEqual(row["status"], batch.COMPLETE)
         self.assertEqual(row["publication"]["entry"], str(target))
         self.assertEqual(row["publication"]["sha256"], sha(target))
-        pressure = row.pop("cleanup_pressure")
-        self.assertTrue(pressure["read_only"])
-        self.assertTrue(pressure["stage_complete"])
         saved = self.state.read_bytes()
-        retried = self.command("finish", self.state, 1, package)
-        self.assertTrue(retried.pop("cleanup_pressure")["read_only"])
-        self.assertEqual(retried, row)
+        self.assertEqual(self.command("finish", self.state, 1, package), row)
         self.assertEqual(self.state.read_bytes(), saved)
 
     def test_cannot_finish_into_wrong_vault_or_different_course_folder(self):
