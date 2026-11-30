@@ -307,7 +307,7 @@ class BoundScopeTests(unittest.TestCase):
             item = {key: 'same-' + key for key in ('resource_version_id', 'site_id', 'article_id',
                                                     'article_revision', 'queue_item_id')}
             item['item_rank'] = 1
-            target = 'sample-target'
+            target = '/apps/sample-target'
             request = {**base_record('transfer_request', request_id, 'await_dsh_scope', stamp),
                        'items': [item], 'receive_target': target, 'order_mode': 'strict',
                        'draft_revision': 1, 'snapshot_id': 'a' * 64}
@@ -346,13 +346,15 @@ class BoundScopeTests(unittest.TestCase):
                       'receive_target': target}
             task = task_record(request_id, stamp, {**intent, 'kind': 'confirmed_transfer'}, session=session)
             decision = {**intent, 'order_mode': 'strict'}
-            items = [{**item, 'range_manifest_ref': manifest_ref}]
+            items = [{**item, 'range_manifest_ref': manifest_ref, 'receive_target': target}]
 
             dispatch(successor, successor_ref, accepted=False)
             with self.assertRaisesRegex(ValueError, 'FROZEN_BROWSER_SCOPE_DISPATCH_REQUIRED'):
                 policy['web_intent_binds'](task, decision, items, root)
             accepted = dispatch(successor, successor_ref, accepted=True)
             policy['web_intent_binds'](task, decision, items, root)
+            with self.assertRaisesRegex(ValueError, 'FROZEN_BROWSER_SCOPE_CHANGED'):
+                policy['web_intent_binds'](task, decision, [{**items[0], 'receive_target': '/apps/other'}], root)
 
             original = accepted.read_text(encoding='utf-8')
             accepted.write_text(json.dumps({**json.loads(original), 'sha256': '0' * 64}), encoding='utf-8')

@@ -321,7 +321,9 @@ class CutoverBatch(unittest.TestCase):
         self.store(sender.EXECUTOR_ROUTE, paused)
         request_ref = {'path': sender.TRANSFER_REQUESTS + 'fixture-web.json', 'sha256': 'a' * 64}
         approved = {'path': sender.RECEIPTS + 'fixture-scope.json', 'sha256': 'b' * 64}
-        task = {'inputs': {'transfer_request_ref': request_ref, 'scope_receipt_ref': approved}}
+        frozen_target = '/apps/核对夹/原申请接收目录'
+        task = {'inputs': {'transfer_request_ref': request_ref, 'scope_receipt_ref': approved,
+                           'receive_target': frozen_target}}
         readback_task = {'inputs': {'transfer_request_ref': request_ref}}
         policy = SimpleNamespace(BRANCH=self.root, CrawlQueue=sender.CrawlQueue, TASKS=sender.TASKS,
                                  execution_route=lambda: sender.execution_route(self.root),
@@ -339,7 +341,7 @@ class CutoverBatch(unittest.TestCase):
                     readback.return_value = wrong, {}
                     with self.assertRaisesRegex(ValueError, '与正式任务锁定的回执不一致'):
                         desktop.change_route('enable', 1, 'fixture-transfer', 'fixture-live-scope')
-                    readback.assert_called_with('fixture-live-scope', policy, binding, expected_target=sender.TARGET)
+                    readback.assert_called_with('fixture-live-scope', policy, binding, expected_target=frozen_target)
                     self.assertEqual(sender.execution_route(self.root), paused)
 
     def test_partial_scope_is_opt_in_and_requires_actual_matching_readback(self):

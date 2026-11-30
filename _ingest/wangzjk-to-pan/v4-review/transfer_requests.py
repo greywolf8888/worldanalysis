@@ -1231,22 +1231,25 @@ def submit_request(workspace, review, snapshot_id, *, transport_first=False):
     require(1 <= len(items) <= MAX_BATCH, "每次最多核对 4 项转存资料。")
     require(all(all(isinstance(row.get(name), str) and OPAQUE.fullmatch(row[name])
                     for name in IDENTITY) for row in items), "请先核对资料的版本和发布来源。")
-    from workspace_paths import UNIFIED_INTAKE_LAYOUT, cloud_destination, path_bindings
+    from workspace_paths import UNIFIED_INTAKE_LAYOUT, path_bindings, validate_cloud_destination
 
-    receive_target = cloud_destination(workspace)
+    existing_id = saved_request(workspace, review["revision"], review["order_mode"],
+                                [item["resource_version_id"] for item in items], transport_first=transport_first)
+    previous, _ = read_record(workspace, REQUESTS, existing_id) if existing_id else (None, None)
+    binding = path_bindings(workspace=workspace) if previous is None else None
+    receive_target = validate_cloud_destination(previous["receive_target"] if previous else binding["cloud_destination"])
     identity = [review["event_id"], review["selection_sha256"], snapshot_id, receive_target]
     if transport_first:
         require(review["order_mode"] == "strict", "连续制作按清单顺位取得资料。")
         identity.append("transport_first")
     request_id = "transfer-" + digest(identity)[:40]
+    require(existing_id is None or request_id == existing_id, "原申请的资料或接收目录不一致，请核对原记录。")
     stamp = review["created_at"]
     fixed_intake = {}
     if transport_first:
-        previous, _ = read_record(workspace, REQUESTS, request_id, missing=True)
         if previous is not None:
             fixed_intake = {"intake_binding": previous["intake_binding"]}
         else:
-            binding = path_bindings(workspace=workspace)
             path = binding["paths"].get("intake")
             require(path and binding.get("intake_layout") == UNIFIED_INTAKE_LAYOUT,
                     "请先在设置中启用统一收件位置。")
@@ -1701,13 +1704,16 @@ def perform_approval(workspace, request_id, confirm, *, channel, expected_item_r
         require(channel == "local_operator_console" or ((local_dialog or unattended) and scope_options), "本项须由本机操作者确认。")
 
     def inspect():
+        from workspace_paths import validate_cloud_destination
+
         dsh, status = ready_dsh(workspace, request_id, "approve", **rank_options, **scope_options)
         allowed_modes = ("paused", "legacy") if local_dialog or scope_options else ("paused",)
         require(status["mode"] in allowed_modes, "专用执行归属尚未暂停。")
         binding = dsh.read_desktop_binding()
         policy = dsh.transfer_policy()
         library, review = current_desktop_review(workspace, request_id)
-        target = policy.receive_target(workspace)
+        request, _ = read_record(workspace, REQUESTS, request_id)
+        target = validate_cloud_destination(request["receive_target"])
         proof = dsh.verified_readback(scope_for_request(workspace, request_id), policy, binding, expected_target=target, library=library,
                                      **rank_options, **scope_options)
         selection = checked_selection(workspace, request_id, review, library, proof, policy, receive_target=target,

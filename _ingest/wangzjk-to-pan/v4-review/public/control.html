@@ -35,13 +35,18 @@
         <button id="control-refresh" type="button">刷新状态</button>
       </div>
     </div>
-    <div id="control-verification" role="alert" aria-atomic="true"></div>
+    <p class="control-queue muted" id="control-legacy-queue" hidden></p>
+    <div id="control-verification" aria-live="polite"></div>
     <p class="control-notice" id="control-feedback" role="status" hidden></p>
     <p class="notice control-notice" id="control-error" role="alert" hidden></p>
     <div class="control-layout" id="control-content" aria-busy="true">
+      <section class="control-panel control-batch" id="control-batch" aria-labelledby="control-batch-title" hidden>
+        <h2 id="control-batch-title">最近提交的批次</h2>
+        <div id="control-batch-record"></div>
+      </section>
       <section class="control-panel" aria-labelledby="control-flow-title">
         <div class="control-panel-header">
-          <h2 id="control-flow-title">运行流程</h2>
+          <h2 id="control-flow-title">业务状态</h2>
         </div>
         <p class="control-empty" id="control-stage-note">正在读取各环节…</p>
         <ol class="control-stages" id="control-stages" hidden></ol>
@@ -52,6 +57,10 @@
         </div>
         <p class="control-empty" id="control-run-note">正在读取运行记录…</p>
         <ol class="control-runs" id="control-runs" hidden></ol>
+        <details id="control-extra-history" hidden>
+          <summary id="control-extra-history-label">其他运行记录</summary>
+          <ol class="control-runs" id="control-extra-runs"></ol>
+        </details>
       </section>
     </div>
     <details class="control-panel control-paths" id="control-paths">
@@ -61,9 +70,12 @@
       <form class="control-path-form" id="control-path-form" hidden>
         <div class="control-path-fields" id="control-path-fields"></div>
         <div class="control-actions">
+          <button id="control-cloud-verify" type="button" hidden>核对网盘目标</button>
           <button type="submit">核对路径</button>
           <button id="control-path-save" type="button" hidden>保存这组位置</button>
         </div>
+        <p id="control-cloud-status" role="status" hidden></p>
+        <dl class="control-metrics" id="control-path-preview" hidden></dl>
       </form>
       <div class="control-path-form" id="control-path-versions" hidden>
         <label>已保存的位置

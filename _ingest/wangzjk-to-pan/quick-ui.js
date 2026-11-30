@@ -3,16 +3,17 @@
  * Compact chunks are business data, not authorization or a fake grant.
  */
 (() => {
-  const VERSION='20261130.occupancy.4';
+  const VERSION='20261201.occupancy.5';
   const settings=typeof worldanalysisQuickUiSettings==='object' ? worldanalysisQuickUiSettings : {};
   const ROOT=settings.targetRoot;
   if(typeof ROOT!=='string'||!ROOT.startsWith('/apps/'))throw Error('PINNED_CLOUD_TARGET_REQUIRED');
-  const ancestors=ROOT.split('/').slice(1).map((_,i,parts)=>'/'+parts.slice(0,i+1).join('/'));
   if(location.hostname!=='pan.baidu.com')throw Error('PAN_PAGE_REQUIRED');
   if(window.wzQuickPage){if(window.wzQuickPage.version!==VERSION||window.wzQuickPage.targetRoot!==ROOT)throw Error('FRESH_DOCUMENT_REQUIRED');return {reused:true}}
   let data='';
   const until=(fn,ms=12000)=>new Promise((resolve,reject)=>{let observer,timer;const test=()=>{try{const value=fn();if(value){observer?.disconnect();clearTimeout(timer);resolve(value);return true}}catch(e){observer?.disconnect();clearTimeout(timer);reject(e);return true}return false};if(test())return;observer=new MutationObserver(test);observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});timer=setTimeout(()=>{observer.disconnect();reject(Error('UI_NOT_READY_NO_SUBMIT'))},ms)});
   const pack=value=>{data=JSON.stringify(value);if(data.length>560)throw Error('EXACT_INVENTORY_TOO_LARGE_FOR_QUICK_PATH');return data.length};
+  const privateTarget=path=>typeof path==='string'&&path.startsWith('/apps/')&&path.length<=768&&!/[%\\:\p{Cc}\p{Cf}\p{Cs}]/u.test(path)&&
+    path.slice(6).split('/').every(part=>part&&part.length<=256&&part===part.trim()&&part!=='.'&&part!=='..'&&!part.endsWith('.'));
   const account=(selection=null)=>{
     if(selection===null)return typeof settings.legacyAccountLabel==='string'&&settings.legacyAccountLabel.length>0&&document.body.textContent.includes(settings.legacyAccountLabel);
     const proof=selection?.liveProof,reference=(a,b)=>a?.path===b?.path&&a?.sha256===b?.sha256&&/^[a-f0-9]{64}$/.test(a?.sha256??'');
@@ -21,7 +22,7 @@
     const age=Date.now()-Date.parse(proof?.verifiedAt);
     if(location.origin!=='https://pan.baidu.com'||!/^\/s\/1[A-Za-z0-9_-]+\/?$/.test(location.pathname)||
       !chosen||!readback||chosen[1]!==readback[1]||
-      selection?.target!==ROOT||proof?.target!==ROOT||proof.loggedIn!==true||proof.browserSession!==selection.browserSession||
+      !privateTarget(selection?.target)||selection.target!==ROOT||proof?.target!==selection.target||proof.loggedIn!==true||proof.browserSession!==selection.browserSession||
       proof.accountTab!==selection.accountTab||!/^\d+(?:\.\d+)?$/.test(proof.documentId??'')||
       !Number.isFinite(age)||age<0||age>30000||!reference(selection.selectionRef,proof.selectionRef)||
       !reference(selection.receiptRef,proof.receiptRef))return false;
@@ -31,8 +32,9 @@
         .some(e=>visible(e)&&(e.tagName==='IFRAME'||/安全验证|人机验证|请完成验证|请先登录|登录已过期|扫码登录/.test((e.innerText||'').slice(0,160))));
   };
   const prepare=async(id,dest,checkpoint,redactSource=false,folderOnlyPin=null,currentAccount=null)=>{
-    const directRoot=dest===ROOT&&typeof folderOnlyPin==='object'&&folderOnlyPin!==null;
-    const category=typeof dest==='string'&&dest.startsWith(ROOT+'/')&&!dest.slice(ROOT.length+1).includes('/');
+    const parent=currentAccount===null?ROOT:currentAccount.target;
+    const directRoot=privateTarget(parent)&&dest===parent&&typeof folderOnlyPin==='object'&&folderOnlyPin!==null;
+    const category=folderOnlyPin===null&&currentAccount===null&&typeof dest==='string'&&dest.startsWith(ROOT+'/')&&!dest.slice(ROOT.length+1).includes('/');
     if(!/^[0-9]{1,12}$/.test(String(id))||(!directRoot&&!category))throw Error('CATALOG_ARTICLE_AND_CLASSIFICATION_REQUIRED');
     const capture=()=>{
       if(folderOnlyPin&&window.wzBoundShareDocument?.isRoot?.(folderOnlyPin)!==true)throw Error('PROJECT_FOLDER_PARENT_REQUIRED');
@@ -47,6 +49,7 @@
     if(count.length!==1)throw Error('DECLARED_ROOT_COUNT_REQUIRED');
     if(Number(count[0].replace(/[^0-9]/g,''))!==src.roots.length||src.roots.some(x=>x.size!==0))throw Error('EXACT_COMPLETE_ROOTS_REQUIRED_BEFORE_UI');
     window.wzPanUI.openChooser();
+    const ancestors=parent.split('/').slice(1).map((_,index,parts)=>'/'+parts.slice(0,index+1).join('/'));
     for(const path of ancestors){await until(()=>document.querySelector('.treeview-txt[node-path='+JSON.stringify(path)+']'));window.wzPanUI.selectDestination(path);await until(()=>document.querySelector('.treeview-node-on .treeview-txt')?.getAttribute('node-path')===path)}
     if(directRoot){
       await until(()=>{const c=capture().chooser;return c.visible&&c.selected===dest&&!c.loading;});
@@ -73,6 +76,6 @@
     const rows=c.target.rows.filter(x=>names.includes(x.name));
     return pack([c.target.destination,rows.map(x=>[x.target_id,x.name,x.is_dir,x.size]),account(),c.observed_at]);
   };
-  Object.defineProperty(window,'wzQuickPage',{value:Object.freeze({version:VERSION,targetRoot:ROOT,supportsRedactedSource:true,supportsProjectFolderParent:true,account,prepare,target,size:()=>data.length,part:i=>{if(!Number.isInteger(i)||i<0||i>7)throw Error('BOUNDED_CHUNK_REQUIRED');return data.slice(i*70,(i+1)*70)||'*'}}),configurable:false});
+  Object.defineProperty(window,'wzQuickPage',{value:Object.freeze({version:VERSION,targetRoot:ROOT,supportsRedactedSource:true,supportsProjectFolderParent:true,supportsConfiguredProjectFolderParent:true,account,prepare,target,size:()=>data.length,part:i=>{if(!Number.isInteger(i)||i<0||i>7)throw Error('BOUNDED_CHUNK_REQUIRED');return data.slice(i*70,(i+1)*70)||'*'}}),configurable:false});
   return {installed:true,version:VERSION,final_submit:false,credential_reads:false};
 })()

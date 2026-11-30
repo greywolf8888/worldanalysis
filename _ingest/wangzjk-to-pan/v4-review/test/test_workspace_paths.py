@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from cloud_destination_readback import BINDING, KIND, inspect_cloud_destinations, prepare_cloud_check
+from transfer_requests import DISPATCHES, RECEIPTS, TASKS, protocol_path, publish_record, read_record
 from workspace_paths import (
     CATALOG_CHECKPOINT_SCHEMA, CATALOG_DETAILS_SCHEMA, CLOUD_DESTINATION, INPUT, LEGACY_VERSION, UNIFIED_INTAKE_LAYOUT,
     PATH_CONFIG, REGISTRY, activate_version, cloud_destination, job_target, path_bindings,
@@ -82,7 +84,8 @@ class WorkspacePathsTest(unittest.TestCase):
         legacy = path_bindings(workspace=self.workspace, category="分类")
         self.assertEqual(legacy["paths"]["delivery_vault"], self.vault.as_posix())
         self.assertIsNone(legacy["paths"]["history_backup"])
-        proposal = {role["key"]: f'未来工作/{role["key"]}' for role in initial["proposal_roles"]}
+        proposal = {role["key"]: f'未来工作/{role["key"]}' for role in initial["proposal_roles"]
+                    if role.get("kind") != "cloud"}
         before = self.registry.read_bytes()
         preview = self.verify(proposal)
         args = {"workspace": self.workspace, "revision": preview["revision"], "proposal_id": preview["proposal_id"]}
@@ -244,6 +247,68 @@ class WorkspacePathsTest(unittest.TestCase):
             with self.subTest(unsafe=unsafe), self.assertRaisesRegex(ValueError, "唯一的实际路径"):
                 path.write_text(json.dumps({**candidate, "cloud_destination": unsafe}), encoding="utf-8")
                 cloud_destination(self.workspace)
+
+    def test_cloud_versions_bind_only_future_requests_after_exact_readback(self):
+        candidate = "/apps/百度应用/拟用目录"
+        registered = self.workspace / BINDING
+        registered.parent.mkdir(parents=True)
+        session = "session-88888888-8888-4888-8888-888888888888"
+        registered.write_text(json.dumps({"schema_version": 2, "project_path": ".", "session_id": session,
+                                           "purpose": "read_only_preflight"}), encoding="utf-8")
+        for prefix in (TASKS, RECEIPTS):
+            (self.workspace / prefix).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "/apps/"):
+            self.verify({"cloud_destination": "/普通目录"})
+        for invalid in ("/apps/目录\u200b", "/apps/" + "汉" * 257):
+            with self.assertRaisesRegex(ValueError, "不可见字符或名称过长"):
+                self.verify({"cloud_destination": invalid})
+        initial = path_bindings(workspace=self.workspace)
+        proposal = {"cloud_destination": candidate}
+        preview = self.verify(proposal)
+        self.assertEqual(preview["paths"][0]["state"], "unverified")
+        saved = save_version(proposal, workspace=self.workspace, revision=preview["revision"], proposal_id=preview["proposal_id"])
+        version_id = saved["saved_version_id"]
+        self.assertIn("cloud_destination", saved["path_config"]["versions"][0]["blocked_roles"])
+        self.assertEqual(path_bindings(workspace=self.workspace), initial)
+        with self.assertRaisesRegex(ValueError, "专用 DSH"):
+            activate_version(version_id, workspace=self.workspace, revision=saved["revision"])
+
+        pending = prepare_cloud_check(self.workspace, candidate)
+        self.assertEqual(pending, prepare_cloud_check(self.workspace, candidate))
+        self.assertEqual(pending["state"], "awaiting_notification")
+        task_id = pending["task_id"]
+        task, ref = read_record(self.workspace, TASKS, task_id)
+        self.assertFalse(task["execution_allowed"])
+        self.assertIsNone(task["authorization_ref"])
+        self.assertEqual(task["inputs"], {"kind": KIND, "cloud_destination": candidate})
+        identity = {"taskId": task_id, "sha256": ref["sha256"], "sessionId": session,
+                    "kind": KIND, "at": task["observed_at"]}
+        accepted = protocol_path(self.workspace, DISPATCHES, task_id, suffix=".accepted.json")
+        accepted.parent.mkdir(parents=True)
+        protocol_path(self.workspace, DISPATCHES, task_id, suffix=".attempt.json").write_text(json.dumps(identity), encoding="utf-8")
+        accepted.write_text(json.dumps({**identity, "accepted": True, "sha256": "0" * 64}), encoding="utf-8")
+        self.assertEqual(inspect_cloud_destinations(self.workspace, {candidate})[candidate]["state"], "needs_review")
+        accepted.write_text(json.dumps({**identity, "accepted": True}), encoding="utf-8")
+        self.assertEqual(inspect_cloud_destinations(self.workspace, {candidate})[candidate]["state"], "pending")
+        proof = {"target": candidate, "observed_at": task["observed_at"], "evidence_class": "normal_dsh_browser_readback",
+                 "account_matches": True, "account_logged_in": True, "current_official_challenge_visible": False,
+                 "target_readback_verified": True, "cloud_submissions": 0,
+                 "cloud_subdirectories_entered_or_listed": False, "legacy_queue_changed": False,
+                 "browser_binding": {"browserSession": "test-browser", "accountTab": "actual-candidate-tab"}}
+        receipt = {"schema_version": 1, "plan_version": "V4", "record_type": "dsh_receipt", "producer": "dsh",
+                   "state": "ready_for_review", "task_id": task_id, "session_id": session, "task_sha256": ref["sha256"],
+                   "cwd": ".", "execution_allowed": False, "authorization_ref": None, "result": {KIND: proof}}
+        publish_record(self.workspace, RECEIPTS, task_id, receipt)
+        checked = snapshot(self.workspace)
+        self.assertEqual(checked["path_config"]["versions"][0]["cloud_destination"]["state"], "verified")
+        self.assertEqual(checked["revision"], saved["revision"])
+        active = activate_version(version_id, workspace=self.workspace, revision=saved["revision"])
+        self.assertNotEqual(active["revision"], checked["revision"])
+        self.assertEqual(path_bindings(workspace=self.workspace)["cloud_destination"], candidate)
+        self.assertEqual(path_bindings(workspace=self.workspace, version_id=LEGACY_VERSION), initial)
+        rolled = rollback_version(workspace=self.workspace, revision=active["revision"])
+        self.assertEqual(rolled["cloud_destination"]["path"], CLOUD_DESTINATION)
+        self.assertEqual(path_bindings(workspace=self.workspace, version_id=version_id)["cloud_destination"], candidate)
 
     def test_competing_save_and_failed_replace_preserve_consistent_versions(self):
         revision = snapshot(self.workspace)["revision"]

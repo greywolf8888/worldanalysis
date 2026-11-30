@@ -7,6 +7,7 @@
   const sourceId = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
   const capacity = 500;
   const finishedStates = new Set(['completed', 'completed_received_scope', 'same_source_reuse']);
+  const continuationStates = new Set(['archive_only', 'awaiting_re_review', 'awaiting_acceptance']);
   const labels = {
     queued: '待分析', in_progress: '分析中', awaiting_originals: '待补原件',
     awaiting_intake: '待本地资料', source_changed: '来源版本有变', pending_sync: '进度待同步',
@@ -500,7 +501,7 @@
     const id = row?.resource_version_id || row?.id;
     const site = row?.site_id;
     const article = row?.article_id;
-    if (row?.action_pending || finishedStates.has(row?.analysis_state) ||
+    if (row?.action_pending || finishedStates.has(row?.analysis_state) || continuationStates.has(row?.analysis_state) ||
         typeof id !== 'string' || !resourceId.test(id) || typeof site !== 'string' ||
         !sourceId.test(site) || typeof article !== 'string' || !sourceId.test(article)) return null;
     return projectAction({kind: 'article', resource_id: id, site_id: site, article_id: article}, entryTitle(row), options);
@@ -509,7 +510,7 @@
   function localAction(project, options) {
     const id = project?.project_id || project?.local_project_id;
     const bookMatches = ['same_registered_bytes', 'same_verified_independent_derivative'].includes(project?.textbook_integrity);
-    if ((bookMatches && finishedStates.has(project?.analysis_state)) ||
+    if ((bookMatches && finishedStates.has(project?.analysis_state)) || continuationStates.has(project?.analysis_state) ||
         typeof id !== 'string' || !localId.test(id)) return null;
     return projectAction({kind: 'local', project_id: id}, entryTitle(project), options);
   }

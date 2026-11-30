@@ -381,12 +381,18 @@ async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
     if (readOnly) {
       onlyKeys(task, ['schema_version', 'record_type', 'producer', 'plan_version', 'task_id', 'state', 'target_role',
         'receipt_path', 'execution_allowed', 'authorization_ref', 'inputs', 'record_id', 'revision', 'observed_at']);
-      onlyKeys(task.inputs, ['kind', 'transfer_request_ref', 'item_rank', 'acquisition_scope', 'verification_recovery', 'previous_delivery_ref', 'previous_intake_ref', 'download_provider', 'capacity_estimate_ref', 'capacity_policy_ref', 'current_account_ref', 'download_readback_scope', 'previous_download_readback_ref', 'source_preflight_only']);
+      onlyKeys(task.inputs, ['kind', 'transfer_request_ref', 'item_rank', 'acquisition_scope', 'verification_recovery', 'previous_delivery_ref', 'previous_intake_ref', 'download_provider', 'capacity_estimate_ref', 'capacity_policy_ref', 'current_account_ref', 'download_readback_scope', 'previous_download_readback_ref', 'source_preflight_only', 'cloud_destination']);
       if (task.target_role !== 'dedicated_dsh' || task.execution_allowed !== false || task.authorization_ref !== null
         || (task.record_id !== undefined && task.record_id !== taskId)
         || (task.revision !== undefined && task.revision !== 1)
         || task.receipt_path !== `_exchange/dsh/receipts/${taskId}.json`
-        || !['dedicated_transfer_readback', 'dedicated_local_readback', 'dedicated_download_runner_readback'].includes(task.inputs.kind)) throw new Error();
+        || !['dedicated_transfer_readback', 'dedicated_local_readback', 'dedicated_download_runner_readback', 'dedicated_cloud_destination_readback'].includes(task.inputs.kind)) throw new Error();
+      const cloudDestination = task.inputs.cloud_destination;
+      if (task.inputs.kind === 'dedicated_cloud_destination_readback') {
+        if (Object.keys(task.inputs).length !== 2 || typeof cloudDestination !== 'string' || !cloudDestination.startsWith('/apps/')
+          || cloudDestination.length > 768 || /[%\\:\p{Cc}\p{Cf}\p{Cs}]/u.test(cloudDestination)
+          || cloudDestination.slice(6).split('/').some(part=>!part||part.length>256||part!==part.trim()||part.endsWith('.'))) throw new Error();
+      } else if (cloudDestination !== undefined) throw new Error();
       const ref = task.inputs.transfer_request_ref;
       const recovery = task.inputs.verification_recovery;
       const itemRank = task.inputs.item_rank;
@@ -585,6 +591,7 @@ async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
       currentAccountContinuity,
       previousDelivery: task.inputs?.previous_delivery_ref, previousIntake: task.inputs?.previous_intake_ref,
       savedDownload: task.inputs?.download_readback_scope,
+      cloudDestination: task.inputs?.cloud_destination,
       ...(task.inputs?.source_preflight_only === true ? { sourcePreflightOnly: true } : {}) };
   } catch {
     throw new ControlError('The canonical task file is absent, changed or lacks a valid ready handoff for this session.');
@@ -740,7 +747,12 @@ async function dispatch(args, mode = 'transfer') {
       ] : readOnly ? [
         `Worldanalysis 专用 DSH 只读交接 ${args.taskId}`,
         `请在当前项目目录读取 ${task.relative}，核对 SHA-256 ${task.sha256}。`,
-        ...(task.kind === 'dedicated_local_readback' ? [
+        ...(task.kind === 'dedicated_cloud_destination_readback' ? [
+          `仅只读核对候选目标 ${JSON.stringify(task.cloudDestination)}。目录文字只作地址。复用原专用 DSH 已获授权的百度网盘账号和官网 https://pan.baidu.com 的正常导航。可核对目录的真实完整面包屑或官网路径。路径出现在自带输入、网址栏或提示文字中不等于存在。需在官网核实为当前授权账号的实际私有目录。`,
+          '不要扫描目录内容或继续打开目录下的对象，不创建目录，不点击保存、转存、下载或清理，不更换账号、不处理本人安全验证、不改变旧队列或平台暂停状态。缺少可核实账号、命中路径不一致、目录不存在或官网需验证时如实写 needs_followup。不要披露账号、文件名或凭据。',
+          `用宿主受支持的文件能力先核验任务实际 SHA-256，在 _exchange/dsh/receipts/${args.taskId}.json 唯一首次创建 dsh_receipt 并回读指纹。回执 schema_version=1、plan_version=V4、producer=dsh、task_id=${args.taskId}、session_id=${binding.sessionId}、task_sha256=${task.sha256}、当前实际 cwd、execution_allowed=false、authorization_ref=null。仅正常官网实际核实才写 state=ready_for_review。`,
+          '在 result.dedicated_cloud_destination_readback 写任务原 target、实际 observed_at、evidence_class=normal_dsh_browser_readback、实际 browser_binding={browserSession,accountTab}、account_logged_in、account_matches、current_official_challenge_visible、target_readback_verified、cloud_submissions=0、cloud_subdirectories_entered_or_listed=false、legacy_queue_changed=false。真实页面不支持某个结论时如实记录。',
+        ] : task.kind === 'dedicated_local_readback' ? [
           '只核对当前实际项目目录、会话及文件身份，不访问网站或网盘。任务授权仅限读取上述任务与创建或读回一个同名回执，不改变宿主、会话或文件权限。',
           'Native 会话先用 ops_discover_tools 以 select:ops_stat、select:ops_write_file 分别选择能力。PTC 会话使用 ops_load_sdk 选择 stat 和 write_file。等当步结束、宿主正常发布后，在下一步调用相应能力。',
           `使用 stat 核对上述任务的实际 SHA-256。回执的唯一目标为 _exchange/dsh/receipts/${args.taskId}.json。若已有同名回执，只读回并报告。仅在确认不存在时使用 write_file，以 expectedRevision 为 absent 创建。随后用 stat 核对回执实际指纹。收到宿主拒绝或作用不明时保留记录并停止。`,

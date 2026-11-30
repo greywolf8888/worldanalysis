@@ -188,8 +188,6 @@ class CatalogProgress:
         candidates = names.get(key, ())
         if len(candidates) == 1 and self.public_titles.get(key) == {article_identity(row)}:
             result['analysis_state'] = 'local_result_available'
-            if include_book and (book := file_inside(str(next(iter(candidates))), roots)):
-                result['textbook_href'] = 'obsidian://open?path=' + quote(book.as_posix(), safe='')
         return result
 
 

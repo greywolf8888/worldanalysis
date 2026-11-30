@@ -175,7 +175,8 @@ class CatalogProgressTest(TestCase):
             local.roots.return_value = [workspace / LEGACY_VAULT]
             progress = CatalogProgress(library, local)
             first = progress.read()
-            self.assertEqual(progress.fields(plain, first), {'analysis_state': 'local_result_available'})
+            self.assertEqual(progress.fields(plain, first, include_book=True),
+                             {'analysis_state': 'local_result_available'})
             self.assertEqual(progress.fields(saved, first), {'transfer_state': 'transferred_previously'})
             self.assertEqual(progress.fields(new, first), {})
             note.unlink()

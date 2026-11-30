@@ -232,18 +232,20 @@ async function changeSelection(run, control, duringClear = false) {
 function courseActions(course, element, snapshotId) {
   const actions = node('span', undefined, 'calendar-row-actions');
   if (course.action_pending) return actions;
-  const pick = node('button', '选择转存', 'calendar-pick');
-  pick.type = 'button';
-  pick.setAttribute('aria-label', '转存选择 ' + course.title);
-  const view = {element, course, button: pick, snapshotId};
-  const linked = coursesByResource.get(course.id) || [];
-  linked.push(view);
-  coursesByResource.set(course.id, linked);
-  pick.addEventListener('click', () => {
-    void changeSelection(() => selection.toggle(course, !selection.isPicked(course), snapshotId), pick);
-  });
-  paintPick(view);
-  actions.append(pick);
+  if (course.requestable || course.selected || selection?.isPicked(course)) {
+    const pick = node('button', '选择转存', 'calendar-pick');
+    pick.type = 'button';
+    pick.setAttribute('aria-label', '转存选择 ' + course.title);
+    const view = {element, course, button: pick, snapshotId};
+    const linked = coursesByResource.get(course.id) || [];
+    linked.push(view);
+    coursesByResource.set(course.id, linked);
+    pick.addEventListener('click', () => {
+      void changeSelection(() => selection.toggle(course, !selection.isPicked(course), snapshotId), pick);
+    });
+    paintPick(view);
+    actions.append(pick);
+  }
   const analysis = window.worldanalysisAnalysisPriority?.articleAction(course, {compact: true});
   if (analysis) actions.append(analysis);
   return actions;
@@ -270,7 +272,7 @@ function addCourses(items, multipleSites, snapshotId) {
       show.href = catalogFacets.detailPath(course, relation);
       meta.append(show);
     }
-    if (course.has_baidu) meta.append(node('span', '有百度链接', 'calendar-baidu'));
+    if (course.has_baidu && course.requestable && !course.analysis_state) meta.append(node('span', '有百度链接', 'calendar-baidu'));
     const states = catalogFacets.statusText(course).split(' · ').filter(Boolean);
     for (const state of states) meta.append(node('span', state, 'calendar-state'));
     row.append(title, meta, courseActions(course, row, snapshotId));

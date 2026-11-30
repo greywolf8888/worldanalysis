@@ -57,7 +57,7 @@ function driverFixture({switchReject=false,stale=true,restoreFalse=false,onResto
       else if(script==='JSON.stringify(window.wzTargetInventory.context())')value={directory,category:'all',search:null,document_id:documentId};
       else if(script.startsWith('JSON.stringify(window.wzTargetInventory.status'))value={generation:7};
       else if(script.includes('let lastScroll=')){
-        const observer=createTargetListObserver(),at=now()-12;
+        const observer=createTargetListObserver(currentAccount?.target??null),at=now()-12;
         const selected={...ctx,directory,document_id:documentId};
         const request=observer.begin('GET',url().replace(encodeURIComponent(DIR),encodeURIComponent(directory)),selected,at);
         observer.receive(request,{errno:0,list:[],has_more:false},200,selected,at+1);
@@ -79,8 +79,8 @@ test('approved archive root uses the same fresh terminal read and forbids other 
   await assert.rejects(f.run({destination:frozen.receive_target+'/unapproved'}),/EXACT_ARCHIVE_CATEGORY/);
   assert.deepEqual(f.switches,['A','P']);
 });
-test('selected current account stays bound to the archive parent and terminal coverage',async()=>{
-  const request='transfer-'+'a'.repeat(40),target='/apps/教育分析学习/wangzjk.com';
+test('selected current account can verify only its exact configured parent and terminal coverage',async()=>{
+  const request='transfer-'+'a'.repeat(40),target='/apps/SYNTHETIC/收件';
   const currentAccount={browserSession:'browser:10000000-1000-4000-8000-100000000000',
     accountTab:'tab:10000000-2000-4000-8000-100000000000',target,
     selectionRef:{path:`_exchange/control/decisions/${request}-current-account.json`,sha256:'1'.repeat(64)},
@@ -91,7 +91,11 @@ test('selected current account stays bound to the archive parent and terminal co
   assert.equal(result.coverage.document_id,'42');
   assert.deepEqual(f.switches,[currentAccount.accountTab,'P']);
   await assert.rejects(f.run({destination:DIR}),/APPROVED_CURRENT_ACCOUNT_TARGET_REQUIRED/);
+  await assert.rejects(f.run({destination:target+'/01_not_approved'}),/APPROVED_CURRENT_ACCOUNT_TARGET_REQUIRED/);
   assert.deepEqual(f.switches,[currentAccount.accountTab,'P']);
+  const child=target+'/01_not_approved';
+  assert.equal(createTargetListObserver(target).begin('GET',url().replace(encodeURIComponent(DIR),encodeURIComponent(child)),
+    {...ctx,directory:child},T),null);
 });
 test('partial initial switch rejection still restores original Pan',async()=>{const f=driverFixture({switchReject:true});await assert.rejects(f.run({destination:DIR}),/PARTIAL_SWITCH/);assert.deepEqual(f.switches,['A','P']);});
 test('unproven restore cannot return successful inventory',async()=>{const f=driverFixture({stale:false,restoreFalse:true});await assert.rejects(f.run({destination:DIR}),/RESTORE_NOT_PROVEN/);});

@@ -326,12 +326,13 @@ class TransferRequestsTests(unittest.TestCase):
             self.assertIsNone(draft.saved_review(request, self.root))
 
     def test_make_textbooks_freezes_unified_root_and_dispatches_exact_first_parent(self):
-        from workspace_paths import UNIFIED_INTAKE_LAYOUT
+        from workspace_paths import CLOUD_DESTINATION, PATH_CONFIG, UNIFIED_INTAKE_LAYOUT
 
         root = self.root / "unified"
         root.mkdir()
         fields = {**self.input, "order_mode": "strict", "transport_first": True}
-        binding = {"version_id": "a" * 64, "paths": {"intake": str(root)}, "intake_layout": UNIFIED_INTAKE_LAYOUT}
+        binding = {"version_id": "a" * 64, "paths": {"intake": str(root)}, "intake_layout": UNIFIED_INTAKE_LAYOUT,
+                   "cloud_destination": CLOUD_DESTINATION}
         with patch("workspace_paths.path_bindings", return_value=binding):
             code, report = self.request("/api/confirm", fields)
         self.assertEqual(code, 202)
@@ -343,10 +344,41 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(scope["inputs"], {"kind": "dedicated_transfer_readback", "transfer_request_ref": ref,
                                           "item_rank": 1, "acquisition_scope": "project_folder"})
         self.assertFalse(scope["execution_allowed"])
+
+        config = self.root / PATH_CONFIG
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"schema_version": 1, "workspace": self.root.as_posix(), "versions": {},
+                                      "switches": [], "cloud_destination": "/apps/future-intake"}), encoding="utf-8")
+        (self.root / TASKS / (report["scope_id"] + ".json")).unlink()
         with patch("workspace_paths.path_bindings") as changed_paths:
             repeated, same = self.request("/api/confirm", fields)
             changed_paths.assert_not_called()
         self.assertEqual((repeated, same["request_id"]), (202, report["request_id"]))
+        self.assertEqual(read_record(self.root, REQUESTS, same["request_id"]), (request, ref))
+        self.assertEqual(read_record(self.root, TASKS, same["scope_id"])[0], scope)
+        self.assertEqual(len(list((self.root / REQUESTS).glob("*.json"))), 1)
+
+    def test_formal_entry_uses_each_requests_frozen_destination(self):
+        from hashlib import sha256
+
+        sender = runpy.run_path(str(Path(__file__).resolve().parents[2] / "v4-confirmed.py"))
+        frozen = "/apps/approved-intake"
+        share = "https://pan.baidu.com/s/1WorldanalysisFrozenExample1"
+        site, article_id, version, revision = sender["SITE"], "900001", "fixture-version", "fixture-revision"
+        item = {"site_id": site, "article_id": article_id, "resource_version_id": version, "item_rank": 1,
+                "source_id": "src_" + source_key(share), "receive_target": frozen}
+        catalog = {article_id: {"url": f'{sender["ORIGIN"]}/{article_id}.html', "access_state": "public",
+                               "shares": [{"url": share}]}}
+        versions = {version: {"article_id": article_id, "article_revision": revision, "selectable": True}}
+        view = {"control_phase": "paused", "lease": {"held": False}}
+        scope = {"destination": frozen, "article_revision": revision, "source_sha256": sha256(share.encode()).hexdigest(),
+                 "roots": [{"name": "course"}]}
+        entries = sender["confirmed_entries"]
+        with patch.dict(entries.__globals__, {"receive_target": Mock(return_value="/apps/future-intake")}) as context:
+            self.assertEqual(entries({"items": [item]}, [scope], view, catalog, versions, [], [])[0]["range"], scope)
+            context["receive_target"].assert_not_called()
+            with self.assertRaisesRegex(ValueError, "EXACT_RECEIVE_TARGET_CHANGED"):
+                entries({"items": [item]}, [{**scope, "destination": "/apps/future-intake"}], view, catalog, versions, [], [])
 
     def test_original_dispatch_records_recovered_without_notification_retry(self):
         from unittest.mock import patch
@@ -585,7 +617,7 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(plan["items"][0]["receive_target"], target)
         self.assertEqual(scope_facts[0]["bytes"], 12)
         workspace = Path(__file__).resolve().parents[4]
-        receiver = runpy.run_path(str(workspace / ".runtime/course-production-worktree/_tools/course_production/handoff_order.py"))
+        receiver = runpy.run_path(str(workspace / "_tools/course_production/handoff_order.py"))
         auth_path = Path(plan["authorization_ref"]["path"])
         publish_record(self.root, auth_path.parent.as_posix() + "/", auth_path.stem, authorization)
         self.assertEqual(receiver["check_confirmation"](self.root, plan), set())

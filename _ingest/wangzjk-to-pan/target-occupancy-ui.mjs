@@ -1,11 +1,13 @@
-import {currentAccountMatches,proveCurrentAccountTab} from './current-account-ui.mjs';
+const {currentAccountMatches,proveCurrentAccountTab}=await import(
+  new URL('./current-account-ui.mjs'+new URL(import.meta.url).search,import.meta.url));
 
 /** Observe ONLY normal personal-drive UI-issued GET list responses.
  * No direct network calls, credentials, account internals, or cloud writes.
  * Only archive category ROOTS are read, never package descendants.
  */
-export function createTargetListObserver() {
+export function createTargetListObserver(approvedRoot=null) {
   const ROOT='/apps/教育分析学习/wangzjk.com',version='20261117.3',books=new Map();
+  const observedRoot=approvedRoot??ROOT;
   let serial=0,installed=false;
   const iso=ms=>new Date(ms).toISOString();
   const critical=['dir','page','num','order','desc','showempty','folder','folder_type','isdir','category','file_type','type','filter','search','keyword','ext','suffix'];
@@ -19,8 +21,8 @@ export function createTargetListObserver() {
       if(u.username||u.password)return null;const contract=parameters(u);if(!contract)return null;
       const dir=contract.dir;
       if(String(method||'GET').toUpperCase()!=='GET'||u.origin!=='https://pan.baidu.com'||u.pathname!=='/api/list'||!dir||
-        !(dir===ROOT||(dir.startsWith(ROOT+'/')&&!dir.slice(ROOT.length+1).includes('/'))))return null;
-      if(dir!==ROOT){const name=dir.slice(ROOT.length+1);if(!/^[0-9]{2}_/.test(name)||name.includes('%')||name.includes(String.fromCharCode(92)))return null;}
+        !(dir===observedRoot||(approvedRoot===null&&dir.startsWith(ROOT+'/')&&!dir.slice(ROOT.length+1).includes('/'))))return null;
+      if(dir!==observedRoot){const name=dir.slice(ROOT.length+1);if(!/^[0-9]{2}_/.test(name)||name.includes('%')||name.includes(String.fromCharCode(92)))return null;}
       if(ctx?.origin!=='https://pan.baidu.com'||ctx?.pathname!=='/disk/main'||typeof ctx?.document_id!=='string'||!ctx.document_id)return null;
       const page=Number(u.searchParams.get('page')),size=Number(u.searchParams.get('num'));
       if(!Number.isSafeInteger(page)||page<1||!Number.isSafeInteger(size)||size<1||size>10000||!ctx)return null;
@@ -91,7 +93,7 @@ export function createTargetListObserver() {
     if(typeof fetch==='function')window.fetch=function(input,init){const req=begin(init?.method||(typeof input==='object'?input.method:'GET'),input);let answer;try{answer=Reflect.apply(fetch,this,arguments);}catch(error){if(req)receive(req,null,0);throw error;}if(req)answer.then(r=>{if(!delivered(req,r.url)){mismatch(req);return;}return r.clone().json().then(v=>receive(req,v,r.status)).catch(()=>receive(req,null,r.status));}).catch(()=>receive(req,null,0));return answer;};
     return {installed:true,observes_only_page_issued_reads:true};
   }
-  return Object.freeze({version,begin,receive,status,install,context});
+  return Object.freeze({version,approvedRoot,begin,receive,status,install,context});
 }
 
 export function scrollNormalTargetList() {
@@ -127,7 +129,7 @@ export function createTargetOccupancyInspector(tools,{sessionId,panTab,accountTa
     const key=typeof article_id==='string'&&typeof source?.share_url==='string'&&Array.isArray(source.roots)?JSON.stringify([article_id,destination,source.share_url,source.observed_at,source.roots.map(r=>[r.source_id,r.name,r.is_dir,r.size])]):null;
     const reuse=stage==='before_click'&&key&&cached?.key===key&&now()-Date.parse(cached.inventory.observed_at)>=0&&now()-Date.parse(cached.inventory.observed_at)<=8000?cached:null;
     cached=null;let reusedReturn=null;
-    if(!expectedDirectory(destination))throw Error('EXACT_ARCHIVE_CATEGORY_REQUIRED');
+    if(currentAccount===null&&!expectedDirectory(destination))throw Error('EXACT_ARCHIVE_CATEGORY_REQUIRED');
     if(currentAccount!==null&&!currentAccountMatches(currentAccount,{browserSession:sessionId,accountTab,target:destination}))
       throw Error('APPROVED_CURRENT_ACCOUNT_TARGET_REQUIRED');
     const session=await tools.dsh_browser_session({});if(session.session!==sessionId||!session.tabs.some(x=>x.id===panTab)||!session.tabs.some(x=>x.id===accountTab))throw Error('ORIGINAL_TARGET_SESSION_REQUIRED');
@@ -147,7 +149,8 @@ export function createTargetOccupancyInspector(tools,{sessionId,panTab,accountTa
       if(currentAccount&&currentOwner.displaySha&&before.displaySha&&currentOwner.displaySha!==before.displaySha)
         throw Error('CURRENT_OFFICIAL_ACCOUNT_CHANGED');
       await tools.dsh_browser_hover({target:{by:'css',value:'.wp-s-aside-nav__quota-body-text'},settleMs:150});
-      await evaluate('(()=>{if(!window.wzTargetInventory){Object.defineProperty(window,"wzTargetInventory",{value:('+createTargetListObserver.toString()+')(),writable:false,configurable:false});window.wzTargetInventory.install();}if(window.wzTargetInventory.version!=="20261117.3")throw Error("FRESH_TARGET_DOCUMENT_REQUIRED");return JSON.stringify({installed:true})})()');
+      const approvedRoot=JSON.stringify(currentAccount?.target??null);
+      await evaluate('(()=>{const approvedRoot='+approvedRoot+';if(!window.wzTargetInventory){Object.defineProperty(window,"wzTargetInventory",{value:('+createTargetListObserver.toString()+')(approvedRoot),writable:false,configurable:false});window.wzTargetInventory.install();}if(window.wzTargetInventory.version!=="20261117.3"||(window.wzTargetInventory.approvedRoot??null)!==approvedRoot)throw Error("FRESH_TARGET_DOCUMENT_REQUIRED");return JSON.stringify({installed:true})})()');
       // Ordinary SPA address routing only: the real page issues its own GET.
       const current=await evaluate('JSON.stringify(window.wzTargetInventory.context())');
       const previous=await evaluate('JSON.stringify(window.wzTargetInventory.status('+JSON.stringify(destination)+'))');

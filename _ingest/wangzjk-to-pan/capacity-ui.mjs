@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { readLegacyBrowserSettings, validCloudTarget } from './browser-runtime-config.mjs';
-import {currentAccountDOM,currentAccountMatches,proveCurrentAccountTab} from './current-account-ui.mjs';
+const {currentAccountDOM,currentAccountMatches,proveCurrentAccountTab}=await import(
+  new URL('./current-account-ui.mjs'+new URL(import.meta.url).search,import.meta.url));
 
 /** Observed live Baidu disk sidebar only; never reads private application state. */
 export function captureCapacityDOM(account=null,inspect=null,legacyLabel=null){

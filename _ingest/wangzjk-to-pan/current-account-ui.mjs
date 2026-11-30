@@ -1,5 +1,4 @@
 /** Read the account the operator selected for this live registered session. */
-const ROOT='/apps/教育分析学习/wangzjk.com';
 const decision=/^_exchange\/control\/decisions\/(transfer-[a-f0-9]{40})-current-account\.json$/;
 const receipt=/^_exchange\/dsh\/receipts\/(transfer-[a-f0-9]{40})-scope(?:-[a-f0-9]{24})?\.json$/;
 const hash=/^[a-f0-9]{64}$/;
@@ -7,12 +6,17 @@ const uuid='[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const browserId=new RegExp('^browser:'+uuid+'$');
 const tabId=new RegExp('^tab:'+uuid+'$');
 
+export function isPrivateTarget(path) {
+  return typeof path==='string'&&path.startsWith('/apps/')&&path.length<=768&&!/[%\\:\p{Cc}\p{Cf}]/u.test(path)&&
+    path.slice(6).split('/').every(part=>part&&part.length<=256&&part===part.trim()&&part!=='.'&&part!=='..'&&!part.endsWith('.'));
+}
+
 export function currentAccountMatches(selection,{browserSession,accountTab,target}={}) {
   if(!selection||typeof selection!=='object')return false;
   const source=decision.exec(selection.selectionRef?.path??''),scope=receipt.exec(selection.receiptRef?.path??'');
   return !!source&&!!scope&&source[1]===scope[1]&&hash.test(selection.selectionRef?.sha256??'')&&hash.test(selection.receiptRef?.sha256??'')&&
     browserId.test(selection.browserSession??'')&&tabId.test(selection.accountTab??'')&&
-    selection.browserSession===browserSession&&selection.accountTab===accountTab&&selection.target===ROOT&&
+    selection.browserSession===browserSession&&selection.accountTab===accountTab&&isPrivateTarget(selection.target)&&
     (target===undefined||target===selection.target)&&
     (selection.accountDisplaySha256===undefined||hash.test(selection.accountDisplaySha256));
 }

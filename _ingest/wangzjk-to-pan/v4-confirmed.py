@@ -408,7 +408,8 @@ def web_intent_binds(task, decision, items, root):
     require(proof.get('transfer_request_ref')==request_ref
             and acquisition==proof.get('acquisition_scope')
             and proof.get('range_manifests')==[item['range_manifest_ref'] for item in items]
-            and request.get('receive_target')==inputs.get('receive_target')==decision.get('receive_target')==proof.get('target'),
+            and request.get('receive_target')==inputs.get('receive_target')==decision.get('receive_target')==proof.get('target')
+            and all(item.get('receive_target')==request.get('receive_target') for item in items),
             'FROZEN_BROWSER_SCOPE_CHANGED')
     if ranked:
         require(keys_match(proof,cloud_submissions=0,account_matches=True,target_readback_verified=True),
@@ -679,8 +680,10 @@ def confirmed_entries(plan,facts,view,catalog,versions,ops,markers,*,owned=False
         require(sk and ver.get('article_id')==aid and ver.get('article_revision')==scope['article_revision'] and eligible
             and x['source_id']=='src_'+sk and sha256(key.encode()).hexdigest()==scope['source_sha256'] and key not in seen_share,'FROZEN_ARTICLE_VERSION_OR_SHARE_CHANGED')
         if 'receive_target' in x:
-            dest=receive_target(root)
-            require(x['receive_target']==dest==scope['destination'],'EXACT_RECEIVE_TARGET_CHANGED')
+            from workspace_paths import validate_cloud_destination
+
+            dest=validate_cloud_destination(x['receive_target'])
+            require(dest==scope['destination'],'EXACT_RECEIVE_TARGET_CHANGED')
         else:
             folder=a.get('classification',{}).get('folder',''); dest=TARGET+'/'+folder
             require(folder and '/' not in folder and chr(92) not in folder and dest==scope['destination'],'EXACT_CLASSIFIED_DESTINATION_CHANGED')

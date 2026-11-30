@@ -57,27 +57,26 @@ class PipelineControlTests(unittest.TestCase):
             self.assertEqual(check_dsh(8772), ('complete', '专用 DSH 已连接。百度网盘账号待核对。'))
             old.assert_not_called()
 
-    def test_synced_local_inventory_does_not_show_download_as_ready(self):
+    def test_legacy_pause_and_actual_batch_are_separate_from_local_inventory(self):
         library = SimpleNamespace(discovery={}, meta={'totals': {'articles': 0}})
         local = SimpleNamespace(
             overview=lambda: {'sync_state': 'live', 'counts': {'registered_projects': 166}},
             cleanup_preparation=lambda: {},
+            crawl={'phase': 'paused'},
         )
-        preflight = {'ordered_items': [], 'eligible_for_confirmation': 0, 'platform_hold_present': True}
+        batch = {'state': 'projects_delivered', 'received_files': 150}
         control = PipelineControl(8772, store=self.store)
         with patch('pipeline_control.build_worklist', return_value={'counts': {'missing_direct_url': 0, 'known_direct_url': 0}}), \
                 patch('pipeline_control.read_observations', return_value={}), \
-                patch('pipeline_control.read_non_projects', return_value={}), \
-                patch('pipeline_control.dedicated_dsh_status', return_value=None), \
-                patch('pipeline_control.readiness', return_value=preflight):
-            stages = {row['id']: row for row in control.overview(library, {}, local, False, {})['stages']}
-            self.assertEqual(stages['transfer']['state'], 'paused')
-            self.assertEqual(stages['download']['state'], 'waiting')
-            self.assertEqual(stages['download']['metrics'], [{'label': '本地登记项目', 'value': 166}])
-            preflight['platform_hold_present'] = False
-            stages = {row['id']: row for row in control.overview(library, {}, local, False, {})['stages']}
-            self.assertEqual(stages['transfer']['state'], 'waiting')
-            self.assertEqual(stages['download']['state'], 'waiting')
+                patch('pipeline_control.read_non_projects', return_value={}):
+            result = control.overview(library, local, False, {}, latest_batch=batch)
+            stages = {row['id']: row for row in result['stages']}
+            self.assertEqual(result['legacy_queue'], 'paused')
+            self.assertEqual(result['latest_batch'], batch)
+            self.assertEqual(stages['transfer']['state'], 'idle')
+            self.assertNotIn('download', stages)
+            self.assertNotIn('member', stages)
+            self.assertNotIn(166, [metric['value'] for row in stages.values() for metric in row['metrics']])
 
     def test_disconnected_worker_does_not_look_complete_or_retry_automatically(self):
         key = self.store.reserve('collect')

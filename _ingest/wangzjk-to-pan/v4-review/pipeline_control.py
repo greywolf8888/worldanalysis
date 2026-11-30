@@ -20,14 +20,13 @@ from uuid import uuid4
 from catalog_model import CATALOG_PATH_ENV, CATALOG_PATH_VERSION, ROOT, SEMANTIC_DB, now
 from collect_public import (HOME_TZ, REGULAR_DETAIL_BUDGET, REGULAR_PAGES, STATE, collect,
                             collector_lock, load, local_clock)
-from confirm_gate import readiness
 from dsh_health import BRIDGE, dedicated_dsh_status, probe_dsh
 from member_queue import (
     DEFAULT_NON_PROJECTS, DEFAULT_OBSERVATIONS, build_worklist, read_non_projects, read_observations,
 )
 
 DEFAULT_PORT = 8772
-JOBS = {'collect': '采集公开目录', 'verify': '检查全链路', 'check_dsh': '检查 DSH 连接'}
+JOBS = {'collect': '采集公开目录', 'verify': '检查网站状态', 'check_dsh': '检查 DSH 连接'}
 CATALOG_RUNS = {'catalog_export': '导出简介识别', 'catalog_import': '保存简介识别', 'catalog_resume': '恢复简介任务'}
 RUN_ID = re.compile(r'[a-f0-9]{32}\Z')
 DB_PATH = SEMANTIC_DB
@@ -223,7 +222,7 @@ def verify_pipeline(port):
         return 'failed', '分类或平台的筛选数量与目录不一致。'
     if local.get('sync_state') != 'live' or cleanup.get('sync_state') != 'live':
         return 'waiting', '本地进度或清理依据待同步，请稍后再次检查。'
-    return 'complete', '已读回目录、分类筛选、百度入口、转存复核、本地进度、分析顺序和清理资格。'
+    return 'complete', '目录、筛选和本地进度读回一致。'
 
 
 def check_dsh(_port):
@@ -284,7 +283,7 @@ class PipelineControl:
             raise
         return {'message': f'已提交{JOBS[action]}，可在运行记录查看进度。', 'run_id': key}
 
-    def overview(self, lib, draft, local, pending, priority):
+    def overview(self, lib, local, pending, priority, *, latest_batch=None):
         runs = self.store.recent()
         active = next((row['action'] for row in runs if row['state'] in ('pending', 'running')), None)
         public = lib.discovery or {}
@@ -292,55 +291,40 @@ class PipelineControl:
                                 non_projects=read_non_projects(DEFAULT_NON_PROJECTS), limit=1)['counts']
         progress = local.overview()
         cleanup = local.cleanup_preparation()
-        preflight = readiness(lib, local, draft)
         ready = progress['sync_state'] == 'live'
         current = progress.get('current_production') or {}
         submitted = priority.get('submitted') or {}
-        preservation = progress.get('local_preservation') or {}
-        local_counts = progress.get('counts') or {}
-        last_dsh_check = next((row for row in runs if row['action'] == 'check_dsh' and row['finished_at']), None)
-        dedicated = dedicated_dsh_status()
-        transfer_note = '请按顺序确认所选项目，由 DSH 核对范围与网盘容量。'
-        if dedicated and dedicated['connected'] and not dedicated['execution_enabled']:
-            transfer_note += '专用 DSH 已连接。'
-            if dedicated['awaiting_account']:
-                transfer_note += '百度网盘账号待核对。'
+        batch_counts = (progress.get('counts') or {}).get('batch_status') or {}
+        in_progress = batch_counts.get('处理中')
+        crawl = getattr(local, 'crawl', {})
+        phase = crawl.get('phase')
+        legacy_queue = phase if phase in ('paused', 'active') else 'unknown'
         discovery = public.get('last_discovery') or {}
-        collection_waiting = pending or public.get('discovery_status') == 'incomplete' or not public.get('observed_at')
-        transfer_state = 'blocked' if preflight['ordered_items'] else 'waiting'
-        if preflight['platform_hold_present']:
-            transfer_state = 'paused'
+        collection_waiting = pending or public.get('discovery_status') == 'incomplete'
+        collection_state = ('running' if active == 'collect' else 'blocked' if public.get('stop_reason')
+                            else 'waiting' if collection_waiting else 'ready' if discovery.get('completed_at') else 'unknown')
         stages = [
-            stage('collection', '公开采集', 'running' if active == 'collect' else
-                  'blocked' if public.get('stop_reason') else 'waiting' if collection_waiting else 'ready',
+            stage('collection', '公开采集', collection_state,
                   '原站公开采集待核对。' if public.get('stop_reason') else '公开目录正在更新。' if collection_waiting else
-                  '从原站采集公开目录和图文。', discovery.get('completed_at'),
+                  '', discovery.get('completed_at'),
                   {'目录条目': lib.meta['totals']['articles']}, actions=[job_action('collect')] if not active else []),
-            stage('member', '会员资料入口', 'waiting' if member['missing_direct_url'] else 'complete',
-                  '在已登录的原站浏览器核对资料入口。', None,
-                  {'已收录百度入口': member['known_direct_url'], '待补百度入口': member['missing_direct_url']},
-                  links={'/member-import': '继续补录'}),
-            stage('transfer', '选择与转存', transfer_state,
-                  transfer_note,
-                  (dedicated and dedicated['verified_at'])
-                  or (last_dsh_check['finished_at'] if last_dsh_check else None),
-                  {'清单项目': len(preflight['ordered_items']), '可确认': preflight['eligible_for_confirmation']},
-                  links={'/?panel=transfer': '打开转存清单', '/?panel=confirmation': '转存复核'},
+            stage('transfer', '选择与转存', 'idle', '', None, {},
+                  links={'/?panel=transfer': '打开转存清单'},
                   actions=[job_action('check_dsh')] if not active and BRIDGE.is_file() else []),
-            stage('download', '本地下载', 'waiting',
-                  '等待专用 DSH 核对可下载的资料与收件位置。', progress.get('observed_at'),
-                  {'本地登记项目': local_counts.get('registered_projects')} if ready else {},
-                  links={'/?panel=progress': '查看处理进度'}),
-            stage('analysis', '分析与独立验收', 'running' if ready and current else 'waiting',
-                  '按已提交顺序交给正式分析，教材由独立测试验收。', current.get('updated_at'),
-                  {'已提交顺位': len(submitted.get('entries', [])), '独立教材入口': local_counts.get('own_textbook_entries') if ready else None},
+            stage('analysis', '分析与验收', 'running' if ready and (current or in_progress) else 'idle' if ready else 'unknown',
+                  current.get('title', '') if ready else '本地进度待同步。', current.get('updated_at') if ready else None,
+                  {'处理中': in_progress if ready else None,
+                   '已提交顺位': len(submitted['entries']) if submitted.get('entries') else None},
                   links={'/?panel=analysis': '安排分析顺序', '/?panel=progress': '查看分析与验收'}),
-            stage('cleanup', '保全与清理', 'waiting', '核对教材可独立阅读，按已核实范围确认清理。',
-                  cleanup.get('observed_at'), {'教材独立保全': preservation.get('installed_verified') if ready else None,
-                  '新增网盘清理候选': cleanup.get('new_delete_candidates') if ready else None},
+            stage('cleanup', '保全与清理', 'idle' if cleanup.get('sync_state') == 'live' else 'unknown', '',
+                  None, {'网盘清理候选': cleanup.get('new_delete_candidates') or None},
                   links={'/?panel=cleanup': '核对清理条件'}),
         ]
-        return {'observed_at': now(), 'stages': stages, 'runs': runs, 'actions': [] if active else [job_action('verify')]}
+        if member['missing_direct_url']:
+            stages.insert(1, stage('member', '会员资料入口', 'waiting', '', None,
+                                   {'待补入口': member['missing_direct_url']}, links={'/member-import': '继续补录'}))
+        return {'observed_at': now(), 'legacy_queue': legacy_queue, 'latest_batch': latest_batch,
+                'stages': stages, 'runs': runs, 'actions': [] if active else [job_action('verify')]}
 
 
 def job_action(key):
@@ -349,7 +333,7 @@ def job_action(key):
 
 def stage(key, label, state, summary, at, metrics, *, links=None, actions=None):
     entries = [{'id': target, 'href': target, 'label': name} for target, name in (links or {}).items()]
-    return {'id': key, 'label': label, 'state': state, 'summary': summary, 'observed_at': at,
+    return {'id': key, 'label': label, 'state': state, 'summary': summary, 'status_note': summary, 'observed_at': at,
             'metrics': [{'label': name, 'value': count} for name, count in metrics.items() if type(count) is int],
             'actions': entries + (actions or [])}
 

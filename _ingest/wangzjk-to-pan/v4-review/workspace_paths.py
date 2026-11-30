@@ -13,6 +13,9 @@ import stat
 import sys
 from tempfile import NamedTemporaryFile
 
+from cloud_destination_readback import (dispatch_cloud_check, inspect_cloud_destinations, normalize_cloud_destination,
+                                         prepare_cloud_check, public_view)
+
 
 BASE = Path(__file__).absolute().parents[3]
 INGEST = Path("_ingest/wangzjk-to-pan")
@@ -28,6 +31,8 @@ PATH_CONFIG = INGEST / "state/workspace-path-versions.json"
 LEGACY_VERSION = "legacy"
 UNIFIED_INTAKE_LAYOUT = "unified_version_container"
 CLOUD_DESTINATION = "/apps/教育分析学习/wangzjk.com"
+CLOUD_ROLE = "cloud_destination"
+CLOUD_LABEL = "未来百度网盘收件目录"
 READ_LIMIT = 32 * 1024 * 1024
 PROPOSAL_ROLES = {
     "catalog_data": "未来采集数据目录",
@@ -147,18 +152,18 @@ def overlaps(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def configured_cloud_root(config):
-    value = config.get("cloud_destination", CLOUD_DESTINATION)
-    if (not isinstance(value, str) or not value.startswith("/") or len(value) > 768
-            or any(ord(char) < 32 or char in "%\\:" for char in value)
-            or any(not part or part in (".", "..") or part != part.strip() or part.endswith(".")
-                   for part in value[1:].split("/"))):
-        raise ValueError("网盘收件目录需填写完整且唯一的实际路径")
-    return value
+def validate_cloud_destination(value):
+    return normalize_cloud_destination(value)
+
+
+def configured_cloud_root(config, version_id=None):
+    selected = config["versions"].get(version_id, {}) if version_id is not None else {}
+    return validate_cloud_destination(selected.get(CLOUD_ROLE, config.get(CLOUD_ROLE, CLOUD_DESTINATION)))
 
 
 def cloud_destination(workspace=BASE):
-    return configured_cloud_root(read_path_config(Path(workspace).absolute()))
+    config = read_path_config(Path(workspace).absolute())
+    return configured_cloud_root(config, active_versions(config)[0])
 
 
 def read_path_config(workspace):
@@ -175,10 +180,13 @@ def read_path_config(workspace):
     for version_id, version in versions.items():
         if (not isinstance(version, dict) or version_id != digest(version)
                 or version.get("base_version_id") not in known or not isinstance(version.get("created_at"), str)
-                or not isinstance(version.get("overrides"), dict) or not version["overrides"]
+                or not isinstance(version.get("overrides"), dict)
+                or not (version["overrides"] or CLOUD_ROLE in version)
                 or set(version["overrides"]) - PROPOSAL_ROLES.keys()
                 or "minimum_free_bytes" not in version or not valid_capacity(version["minimum_free_bytes"])):
             raise ValueError("保存位置版本记录无法核实")
+        if CLOUD_ROLE in version:
+            normalize_cloud_destination(version[CLOUD_ROLE], private=True)
         for value in version["overrides"].values():
             if not isinstance(value, str) or normalize_path(workspace, value).as_posix() != value:
                 raise ValueError("保存位置版本记录含有无效路径")
@@ -372,7 +380,8 @@ def path_bindings(*, workspace=BASE, version_id=None, category=None):
             unavailable.append(role)
             paths[role] = None
     layout = {"intake_layout": UNIFIED_INTAKE_LAYOUT} if "intake" in config["versions"].get(chosen, {}).get("overrides", {}) else {}
-    return {"version_id": chosen, "paths": paths, "unavailable_roles": unavailable, **layout}
+    return {"version_id": chosen, "paths": paths, "unavailable_roles": unavailable,
+            CLOUD_ROLE: configured_cloud_root(config, chosen), **layout}
 
 
 def job_target(role, *, workspace=BASE, version_id=None, category=None, name=None):
@@ -456,16 +465,35 @@ def formal_path_blocks(workspace, version):
 def with_path_config(workspace, snapshot, config):
     defaults = legacy_paths(workspace, snapshot["categories"])
     active, previous = active_versions(config)
+    active_cloud = configured_cloud_root(config, active)
+    version_clouds = {version_id: configured_cloud_root(config, version_id) for version_id in config["versions"]}
+    cloud_checks = inspect_cloud_destinations(workspace, {active_cloud, *version_clouds.values()})
+
+    def version_blocks(version_id, version):
+        blocked = formal_path_blocks(workspace, version)
+        target = version_clouds[version_id]
+        if target != active_cloud and cloud_checks[target]["state"] != "verified":
+            blocked[CLOUD_ROLE] = "请先由专用 DSH 只读核实拟用网盘目录。"
+        return blocked
+
     versions = [{"version_id": version_id, "created_at": version["created_at"],
                  "base_version_id": version["base_version_id"], "paths": version_paths(config, version_id, defaults),
-                 "blocked_roles": formal_path_blocks(workspace, version)}
+                 CLOUD_ROLE: public_view(cloud_checks[version_clouds[version_id]]),
+                 "blocked_roles": version_blocks(version_id, version)}
                 for version_id, version in reversed(config["versions"].items())]
-    details = {**snapshot, "path_config": {
+    details = {**snapshot, CLOUD_ROLE: public_view(cloud_checks[active_cloud]), "path_config": {
         "active_version_id": active, "previous_version_id": previous, "versions": versions,
         "paths": version_paths(config, active, defaults), "switches": config["switches"],
     }}
     details.pop("revision", None)
-    return {**details, "revision": digest(details)}
+    # A remote observation may arrive while the settings form is open. Its path stays
+    # bound to the version, and activation checks the current proof while holding the lock.
+    revision_versions = [{**row, CLOUD_ROLE: row[CLOUD_ROLE]["path"],
+                          "blocked_roles": {role: message for role, message in row["blocked_roles"].items()
+                                            if role != CLOUD_ROLE}} for row in versions]
+    revision_view = {**details, CLOUD_ROLE: active_cloud,
+                     "path_config": {**details["path_config"], "versions": revision_versions}}
+    return {**details, "revision": digest(revision_view)}
 
 
 def _snapshot(workspace, config):
@@ -482,8 +510,9 @@ def _snapshot(workspace, config):
     details = {
         "schema_version": 1, "workspace": workspace.as_posix(), "paths": rows,
         "categories": categories, "registry_state": registry_state,
-        "cloud_destination": {"path": configured_cloud_root(config), "state": "configured"}, "activation": "versioned",
-        "proposal_roles": [{"key": key, "label": label} for key, label in PROPOSAL_ROLES.items()],
+        "activation": "versioned",
+        "proposal_roles": [*({"key": key, "label": label} for key, label in PROPOSAL_ROLES.items()),
+                           {"key": CLOUD_ROLE, "label": CLOUD_LABEL, "kind": "cloud"}],
     }
     return with_path_config(workspace, details, config)
 
@@ -512,6 +541,7 @@ def validated_paths(proposal, workspace, current, config, minimum_free_bytes):
     protected = {workspace / relative for relative in PROTECTED}
     protected.update(Path(row["path"]) for row in current["paths"]
                      if row["path"] and row["key"] not in ("registered_input", "results", "course_runtime"))
+    registered_sources = {Path(category["source"]) for category in current["categories"]}
     for category in current["categories"]:
         protected.update(Path(category[key]) for key in ("source", "vault", "manifest", "test_vault", "analysis_work"))
     used_versions = {change["version_id"] for change in config["switches"]} - {LEGACY_VERSION}
@@ -523,7 +553,9 @@ def validated_paths(proposal, workspace, current, config, minimum_free_bytes):
         label = PROPOSAL_ROLES[key]
         try:
             path = normalize_path(workspace, value)
-            if (any(overlaps(path, other) for other in protected | seen) or any(
+            existing_intake = key == "intake" and path in registered_sources and (key, path) in used_paths
+            guarded = protected - {path} if existing_intake else protected
+            if (any(overlaps(path, other) for other in guarded | seen) or any(
                     overlaps(path, other) for other_role, other in used_paths if (key, path) != (other_role, other))):
                 raise ValueError("与现有正式资料或其他拟用目录重叠")
             state, parent = inspect_path(path, "directory")
@@ -548,16 +580,23 @@ def validated_paths(proposal, workspace, current, config, minimum_free_bytes):
 def _preflight(proposal, workspace, current, config, minimum_free_bytes):
     active = active_versions(config)[0]
     active_overrides = config["versions"].get(active, {}).get("overrides", {})
-    if not isinstance(proposal, dict) or not proposal:
+    if not isinstance(proposal, dict) or not proposal or set(proposal) - {*PROPOSAL_ROLES, CLOUD_ROLE}:
         raise ValueError("请选择受支持的未来业务目录")
-    combined = {**active_overrides, **proposal}
+    if not valid_capacity(minimum_free_bytes):
+        raise ValueError("所需空间须填写有效字节数")
+    combined = {**active_overrides, **{key: value for key, value in proposal.items() if key != CLOUD_ROLE}}
     rows = [row for row in validated_paths(combined, workspace, current, config, minimum_free_bytes)
-            if row["key"] in proposal]
+            if row["key"] in proposal] if combined else []
+    if CLOUD_ROLE in proposal:
+        target = normalize_cloud_destination(proposal[CLOUD_ROLE], private=True)
+        cloud = public_view(inspect_cloud_destinations(workspace, {target})[target])
+        rows.append({"key": CLOUD_ROLE, "label": CLOUD_LABEL, "kind": "cloud", "free_bytes": None, **cloud})
     identity = {"revision": current["revision"], "paths": {row["key"]: row["path"] for row in rows},
                 "minimum_free_bytes": minimum_free_bytes}
     return {"schema_version": 1, "revision": current["revision"], "workspace": workspace.as_posix(),
             "proposal_id": digest(identity), "activation": "proposal_only", "applied": False,
-            "paths": rows, "message": "路径核对通过，可以保存为新版本。"}
+            "paths": rows, "message": ("可保存为新版本。拟用网盘目录须经专用 DSH 只读核对后启用。"
+                                        if CLOUD_ROLE in proposal else "路径核对通过，可以保存为新版本。")}
 
 
 def preflight(proposal, *, workspace=BASE, revision, minimum_free_bytes=None):
@@ -582,11 +621,15 @@ def save_version(proposal, *, revision, proposal_id, minimum_free_bytes=None, wo
             raise ValueError("拟用目录与预检结果不一致，请重新核对")
         active = active_versions(config)[0]
         inherited = config["versions"].get(active, {}).get("overrides", {})
-        overrides = {**inherited, **{row["key"]: row["path"] for row in preview["paths"]}}
-        if overrides == inherited:
+        overrides = {**inherited, **{row["key"]: row["path"] for row in preview["paths"] if row["key"] != CLOUD_ROLE}}
+        current_cloud = configured_cloud_root(config, active)
+        cloud = proposal.get(CLOUD_ROLE, current_cloud)
+        if overrides == inherited and cloud == current_cloud:
             raise ValueError("拟用目录与当前设置相同")
         version = {"base_version_id": active, "created_at": datetime.now(timezone.utc).isoformat(),
                    "overrides": overrides, "minimum_free_bytes": minimum_free_bytes}
+        if CLOUD_ROLE in proposal or CLOUD_ROLE in config["versions"].get(active, {}):
+            version[CLOUD_ROLE] = cloud
         version_id = digest(version)
         config["versions"][version_id] = version
         result = with_path_config(workspace, current, config)
@@ -611,10 +654,15 @@ def _switch_version(workspace, revision, action, version_id=None):
                 raise ValueError("没有可恢复的上一套保存位置")
             version_id = previous
             version = config["versions"].get(version_id)
+        target_cloud = configured_cloud_root(config, version_id)
+        if action == "activate" and target_cloud != configured_cloud_root(config, active):
+            if inspect_cloud_destinations(workspace, {target_cloud})[target_cloud]["state"] != "verified":
+                raise ValueError("请先由专用 DSH 只读核实拟用网盘目录。")
         if version is not None:
             if blocked := formal_path_blocks(workspace, version):
                 raise ValueError("".join(blocked.values()))
-            rows = validated_paths(version["overrides"], workspace, current, config, version["minimum_free_bytes"])
+            rows = (validated_paths(version["overrides"], workspace, current, config, version["minimum_free_bytes"])
+                    if version["overrides"] else [])
             if any(row["state"] != "observed" for row in rows):
                 raise ValueError("请先准备并核对全部拟用目录，再切换保存位置")
             if (catalog_data := version["overrides"].get("catalog_data")) and workspace == BASE:
@@ -636,6 +684,25 @@ def activate_version(version_id, *, revision, workspace=BASE):
 
 def rollback_version(*, revision, workspace=BASE):
     return _switch_version(workspace, revision, "rollback")
+
+
+def verify_cloud_destination(*, path, revision, workspace=BASE):
+    """Check or request a read-only check, leaving all configured destinations unchanged."""
+    workspace = Path(workspace).absolute()
+    target = normalize_cloud_destination(path, private=True)
+    with path_config_lock(workspace):
+        current = snapshot(workspace)
+        require_revision(current, revision)
+        status = (prepare_cloud_check(workspace, target) if workspace == BASE
+                  else inspect_cloud_destinations(workspace, {target})[target])
+    if status["state"] == "awaiting_notification" and workspace == BASE:
+        try:
+            dispatch_cloud_check(workspace, status)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    result = snapshot(workspace)
+    verified = public_view(inspect_cloud_destinations(workspace, {target})[target])
+    return {**result, "cloud_verification": verified}
 
 
 def main(argv=None):

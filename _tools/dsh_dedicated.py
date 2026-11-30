@@ -59,8 +59,9 @@ DEVICE_NAME = re.compile(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", re.IGNORECASE)
 DSH_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 DOWNLOAD_RUNNER_SAMPLE = b'Worldanalysis dedicated download runner\n'
 DOWNLOAD_FIXTURE_URL = 'http://127.0.0.1:8782/'
+CLOUD_DESTINATION_READBACK = 'dedicated_cloud_destination_readback'
 READBACK_KINDS = frozenset({'dedicated_local_readback', 'dedicated_transfer_readback',
-                            'dedicated_download_runner_readback'})
+                            'dedicated_download_runner_readback', CLOUD_DESTINATION_READBACK})
 
 
 def exact(path):
@@ -711,7 +712,7 @@ def receipt_path_matches(value, location):
 
 
 def new_readback_task(kind, transfer_request_id=None, *, windows_download_client=False):
-    if kind not in READBACK_KINDS:
+    if kind not in READBACK_KINDS or kind == CLOUD_DESTINATION_READBACK:
         raise ValueError('仅支持专用 DSH 只读交接任务')
     inputs = {'kind': kind}
     if windows_download_client:
@@ -2427,6 +2428,8 @@ def change_route(action, revision, task_id=None, readback_task_id=None):
                 if (readback_task.get('inputs') or {}).get('transfer_request_ref') != request_ref:
                     raise ValueError('任务与专用读回使用不同的转存申请')
                 if request_ref is not None:
+                    from workspace_paths import configured_cloud_root
+
                     rank_options = {}
                     if 'request_item_rank' in task_inputs:
                         rank = task_inputs['request_item_rank']
@@ -2437,8 +2440,9 @@ def change_route(action, revision, task_id=None, readback_task_id=None):
                         if task_inputs['acquisition_scope'] != 'project_folder' or not rank_options:
                             raise ValueError('正式母文件夹范围须明确绑定原申请的当前顺位')
                         rank_options['acquisition_scope'] = 'project_folder'
+                    target = configured_cloud_root({'cloud_destination': task_inputs.get('receive_target')})
                     receipt_ref, proof = verified_readback(readback_task_id, policy, binding,
-                                                           expected_target=policy.receive_target(PROJECT), **rank_options)
+                                                           expected_target=target, **rank_options)
                     if receipt_ref != task_inputs.get('scope_receipt_ref'):
                         raise ValueError('本次范围回执与正式任务锁定的回执不一致')
                 else:

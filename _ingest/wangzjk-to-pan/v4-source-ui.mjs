@@ -1,6 +1,7 @@
 /** Strict ordinary share-page inventory: no network calls, no download, no write. */
 import {createHash} from 'node:crypto';
-import {currentAccountMatches,currentShareHasLiveAccount} from './current-account-ui.mjs';
+const {currentAccountMatches,currentShareHasLiveAccount}=await import(
+  new URL('./current-account-ui.mjs'+new URL(import.meta.url).search,import.meta.url));
 import {readLegacyBrowserSettings} from './browser-runtime-config.mjs';
 const ordered=(a,b)=>{const A=[...a],B=[...b];for(let i=0;i<Math.min(A.length,B.length);i++){const d=A[i].codePointAt(0)-B[i].codePointAt(0);if(d)return d;}return A.length-B.length;};
 export const compact=v=>typeof v==='object'&&v!==null?Array.isArray(v)?'['+v.map(compact).join(',')+']':'{'+Object.keys(v).sort(ordered).map(k=>JSON.stringify(k)+':'+compact(v[k])).join(',')+'}':JSON.stringify(v);

@@ -57,6 +57,7 @@ async function api(path, body, {signal} = {}) {
   const error = new Error('请求未完成');
   error.status = response.status;
   error.current = data.draft;
+  error.userMessage = typeof data.error === 'string' ? data.error : '';
   throw error;
 }
 function shortDate(value) {

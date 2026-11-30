@@ -11,10 +11,11 @@ import subprocess
 import sys
 from threading import Lock
 from time import monotonic
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 from course_completion import checked_file, completion_fields, current_received_issue, verified_companion_install
 from course_followups import CourseFollowups
 from catalog_model import ROOT, SITE, digest, exact_root_fact, now, read_bound, safe_text, source_key
+from native_reader import OBSIDIAN_OPEN, obsidian_href
 from workspace_paths import INPUT, RESULTS, inspect_path, normalize_path, path_bindings, read_bindings, read_object, reader_roots
 
 BASE=ROOT.parents[2]
@@ -28,6 +29,7 @@ HEX=re.compile(r'[a-f0-9]{64}\Z')
 PROJECTION_CACHE_SECONDS = 25
 MAX_DOWNLOAD_METADATA_BYTES = 8_388_608
 OVERVIEW_LINK = re.compile(r'^- \[.*\]\(\.\./([^()]+)\) · 分析 ')
+READER_UNAVAILABLE = '教材尚未核实或已经变化，请刷新后重试。'
 
 
 def stamp(value):
@@ -61,6 +63,30 @@ def file_inside(value, roots):
             if p.is_relative_to(root):return p
     except (OSError,ValueError):pass
     return None
+
+
+def reader_href_path(workspace, href):
+    if not isinstance(href, str) or not href.startswith(OBSIDIAN_OPEN):
+        raise ValueError(READER_UNAVAILABLE)
+    try:
+        decoded = Path(unquote(href.removeprefix(OBSIDIAN_OPEN), errors='strict'))
+        if not decoded.is_absolute() or decoded.suffix.lower() != '.md':
+            raise ValueError()
+        path = normalize_path(workspace, decoded)
+        if obsidian_href(path) != href:
+            raise ValueError()
+    except (ValueError, UnicodeError) as error:
+        raise ValueError(READER_UNAVAILABLE) from error
+    return path
+
+
+def check_reader_path(path, roots):
+    try:
+        if file_inside(str(path), roots) != path or inspect_path(path, 'file')[0] != 'observed':
+            raise ValueError()
+    except (OSError, ValueError) as error:
+        raise ValueError(READER_UNAVAILABLE) from error
+    return path
 
 
 def overview_textbook_order(overview, root):
@@ -125,7 +151,7 @@ def legacy_reuse_textbooks(projects, roots, overview_paths):
         items[path] = {'title': safe_text(path.stem, 500), 'category': overview_paths[path],
                        'textbook_state': 'legacy_reuse_entry', 'course_completion': {'textbook': 'legacy_entry_pending'},
                        'analysis_date': None, 'production_date': None,
-                       'obsidian_href': 'obsidian://open?path=' + quote(path.as_posix(), safe='')}
+                       'obsidian_href': obsidian_href(path)}
     return items
 
 
@@ -481,7 +507,7 @@ class LocalProjection:
         preservation=preservation_view(bk,cl,same_bytes)
         integrity=('same_registered_bytes' if same_bytes and verified_hash==expected_hash else
                    'same_verified_independent_derivative' if preservation['preservation_state']=='installed_verified' else 'unverified_or_changed')
-        href='obsidian://open?path='+quote(f.as_posix(),safe='') if f else None
+        href=obsidian_href(f) if f else None
         completion = completion_fields(p, BASE) if same_bytes or an.get('state') == 'in_progress' else completion_fields({'analysis': an})
         if not companions_readable:
             completion['textbook'] = 'companions_unavailable'
@@ -644,6 +670,14 @@ class LocalProjection:
         if inspect_path(path, 'directory')[0] != 'observed' or path.resolve(strict=True) != path:
             raise ValueError('此位置已经变化，请刷新')
         return path
+
+    def batch_reader(self, workspace, request, rank):
+        item = next((row for row in self.batch_items(workspace, request, {}) if row['item_rank'] == rank), None)
+        if not item or item.get('phase') != 'delivered':
+            raise ValueError(READER_UNAVAILABLE)
+        path = reader_href_path(workspace, item.get('reader_href'))
+        return check_reader_path(path, reader_roots(workspace, self.roots(self.reader_data())))
+
     def exact_targets(self,row):
         found=set(); roots=set(); histories=set()
         for source in row.get('sources',[]):
@@ -727,14 +761,11 @@ class LocalProjection:
             items[path] = {'project_id': row['id'], 'title': safe_text(row['title'], 500),
                           'category': row['category'], 'textbook_state': 'registered_edition_matches',
                           'course_completion': {'textbook': 'historical_readable'},
-                          'obsidian_href': 'obsidian://open?path=' + quote(path.as_posix(), safe=''),
+                          'obsidian_href': obsidian_href(path),
                           'historical_readback_date': row.get('historical_readback_date') if day else None}
         return dict(sorted(items.items(), key=lambda pair: (pair[1]['title'], pair[1]['project_id'])))
 
-    def textbooks(self, page):
-        observation = self.get()
-        fresh = observation['sync_state'] in ('live', 'partial')
-        data = (observation['data'] or {}) if fresh else {}
+    def textbook_index(self, data):
         projects = data.get('projects', [])
         rows = [project for project in projects if completion_fields(project).get('textbook')]
 
@@ -743,7 +774,6 @@ class LocalProjection:
             return -int(analysis.replace('-', '')) if isinstance(analysis, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', analysis) else 0
 
         rows.sort(key=lambda project: (date_order(project), project.get('title') or '', project['local_project_id']))
-        start = (page - 1) * 16
         roots = self.roots(data)
         formal_entries = {Path(entry) for project in projects
                           if isinstance(entry := (project.get('textbook') or {}).get('entry'), str)}
@@ -753,7 +783,7 @@ class LocalProjection:
         for root in sorted(roots):
             overview = file_inside(str(root / '00 入口/00 项目总览.md'), (root,))
             if overview:
-                overviews.append({'title': root.parent.name, 'obsidian_href': 'obsidian://open?path='+quote(overview.as_posix(), safe='')})
+                overviews.append({'title': root.parent.name, 'obsidian_href': obsidian_href(overview)})
                 overview_paths.update((path, root.parent.name) for path in overview_textbook_order(overview, root))
         formal = {Path(project['textbook']['entry']): project for project in rows if project['textbook'].get('entry')}
         reused = legacy_reuse_textbooks(projects, roots, overview_paths)
@@ -761,10 +791,39 @@ class LocalProjection:
         entries = dict.fromkeys([*formal, *history, *reused])
         ordered = [path for path in overview_paths if path in entries]
         ordered.extend(path for path in entries if path not in overview_paths)
+        return formal, readers, ordered, overviews, roots
+
+    def textbooks(self, page):
+        observation = self.get()
+        fresh = observation['sync_state'] in ('live', 'partial')
+        data = (observation['data'] or {}) if fresh else {}
+        formal, readers, ordered, overviews, _ = self.textbook_index(data)
+        start = (page - 1) * 16
         items = [self.project_view(formal[path], data, 'independently_registered') if path in formal else readers[path]
                  for path in ordered[start:start+16]]
         return {'sync_state': observation['sync_state'], 'page': page, 'count': len(ordered),
                 'items': [item for item in items if item['course_completion'].get('textbook')], 'overviews': overviews}
+
+    def textbook_reader(self, workspace, href):
+        path = reader_href_path(workspace, href)
+        data = self.reader_data()
+        formal, readers, _, overviews, roots = self.textbook_index(data)
+        if path in formal:
+            view = self.project_view(formal[path], data, 'independently_registered')
+            available = (view.get('obsidian_href') == href
+                         and view['course_completion'].get('textbook') not in (None, 'companions_unavailable'))
+        else:
+            available = (readers.get(path, {}).get('obsidian_href') == href
+                         or any(overview['obsidian_href'] == href for overview in overviews))
+        if not available:
+            raise ValueError(READER_UNAVAILABLE)
+        return check_reader_path(path, reader_roots(workspace, roots))
+
+    def reader_data(self):
+        observation = self.get()
+        if observation['sync_state'] not in ('live', 'partial'):
+            raise ValueError(READER_UNAVAILABLE)
+        return observation['data'] or {}
     def cleanup_preparation(self):
         s=self.get();d=s['data'] or {};l=exact_map(d.get('legacy_links') or []);ids={p['local_project_id'] for p in d.get('projects',[])}
         prior={k for k,v in self.markers.items() if v.get('cloud_cleanup_state')=='recycled_verified_exact_id'}

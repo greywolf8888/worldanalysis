@@ -21,6 +21,7 @@ from catalog_model import CATEGORIES, FILES, STATUS, ROOT, catalog_input_stamp, 
 from production_bridge import LocalProjection
 from catalog_decisions import analysis_decision, cross_author_playbooks
 from catalog_progress import CatalogProgress
+from operator_status import latest_batch
 from confirm_gate import readiness
 from course_followups import related_followups
 from analysis_priority import AnalysisPriority, AnalysisPriorityError
@@ -58,7 +59,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261130-019'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261201-021'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -248,14 +249,12 @@ class Draft:
         finally:c.close()
 
     def saved_review(self, request, workspace, *, include_received=False):
-        from workspace_paths import cloud_destination
-
         event_id = request.get('review_id', '')
         if not re.fullmatch(r'draft_[a-f0-9]{64}', event_id) or not self.path.is_file():
             return None
         with closing(self.connect()) as connection:
             found = connection.execute('SELECT body FROM review WHERE identity=?', (event_id[6:],)).fetchone()
-        if not found or request['receive_target'] != cloud_destination(workspace):
+        if not found:
             return None
         review = json.loads(found[0])
         items = request['items']
@@ -486,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
         except RunBusy as error:
             return self.send(409, {'error': str(error)})
     def change_workspace_paths(self):
-        from workspace_paths import activate_version, preflight, rollback_version, save_version
+        from workspace_paths import activate_version, preflight, rollback_version, save_version, verify_cloud_destination
 
         if (self.headers.get_all('Origin', []) != ['http://' + self.server.authority]
                 or self.headers.get_all('Sec-Fetch-Site', []) != ['same-origin']
@@ -508,6 +507,7 @@ class Handler(BaseHTTPRequestHandler):
                 'save': (save_version, {'proposal', 'revision', 'proposal_id'}),
                 'activate': (activate_version, {'version_id', 'revision'}),
                 'rollback': (rollback_version, {'revision'}),
+                'verify_cloud': (verify_cloud_destination, {'path', 'revision'}),
             }
             choice = operations.get(action) if isinstance(action, str) else None
             if not choice or set(body) != choice[1]:
@@ -518,24 +518,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, result)
         except (OSError, ValueError, TypeError, RecursionError) as error:
             raise RequestError(422, str(error) if isinstance(error, ValueError) else '无法核对该路径') from None
-    def transfer_body(self):
+    def transfer_body(self, *, maximum=2048, action='转存'):
         if not self.server.confirmation_enabled:
-            raise RequestError(403, '当前服务未连接本机转存交接。')
+            raise RequestError(403, f'当前服务未连接本机{action}入口。')
         if (self.headers.get_all('Origin') != ['http://' + self.server.authority]
                 or self.headers.get_content_type() != 'application/json'
                 or self.headers.get('Sec-Fetch-Site') != 'same-origin'
                 or self.headers.get('Transfer-Encoding')):
-            raise RequestError(403, '请从本机转存页面提交。')
+            raise RequestError(403, f'请从本机页面操作{action}。')
         sizes = self.headers.get_all('Content-Length', [])
-        if len(sizes) != 1 or not re.fullmatch(r'[1-9][0-9]{0,3}', sizes[0]) or int(sizes[0]) > 2048:
-            raise RequestError(413, '转存请求长度无效。')
+        if len(sizes) != 1 or not re.fullmatch(r'[1-9][0-9]{0,4}', sizes[0]) or int(sizes[0]) > maximum:
+            raise RequestError(413, '请求长度无效。')
         raw = self.rfile.read(int(sizes[0]))
         try:
             body = json.loads(raw.decode('utf-8'))
         except (ValueError, UnicodeError):
-            raise RequestError(400, '转存请求数据不可解析。') from None
+            raise RequestError(400, '请求数据不可解析。') from None
         if len(raw) != int(sizes[0]) or type(body) is not dict:
-            raise RequestError(400, '转存请求数据不可解析。')
+            raise RequestError(400, '请求数据不可解析。')
         return body
     def request_transfer_confirmation(self):
         body = self.transfer_body()
@@ -653,6 +653,31 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, KeyError, TypeError):
             raise RequestError(422, '文件位置尚未核实或已经变化，请刷新。') from None
         return self.send(200, {'opened': True})
+    def open_textbook(self):
+        body = self.transfer_body(maximum=16_384, action='教材打开')
+        workspace = self.server.path_workspace
+        if os.name != 'nt' or workspace != BASE:
+            raise RequestError(403, '请在运行资源库的电脑上打开 Obsidian。')
+        _, _, local, _ = self.server.snapshot.get()
+        try:
+            if set(body) == {'href'} and isinstance(body['href'], str):
+                reader = local.textbook_reader(workspace, body['href'])
+            elif (set(body) == {'request_id', 'item_rank'} and isinstance(body['request_id'], str)
+                  and REQUEST_ID.fullmatch(body['request_id']) is not None and type(body['item_rank']) is int
+                  and 1 <= body['item_rank'] <= MAX_BATCH):
+                request, _ = read_record(workspace, REQUESTS, body['request_id'])
+                reader = local.batch_reader(workspace, request, body['item_rank'])
+            else:
+                raise RequestError(400, '请选择已经交付的正式教材。')
+        except (OSError, ValueError, KeyError, TypeError):
+            raise RequestError(422, '教材位置尚未核实或已变化。请刷新页面，也可以从文件位置核对。') from None
+        from native_reader import ReaderLaunchError, open_obsidian
+
+        try:
+            state = open_obsidian(reader)
+        except ReaderLaunchError as error:
+            raise RequestError(422, str(error)) from None
+        return self.send(202, {'state': state})
     def route(self,method):
         if self.headers.get_all('Host')!=[self.server.authority]:raise RequestError(403,'仅支持本机绑定地址')
         if len(self.path)>4096 or not self.path.startswith('/') or self.path.startswith('//'):raise RequestError(400,'请求路径无效')
@@ -704,7 +729,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.send(400, {'error': '课程筛选或日期无效。'})
             if p == '/api/control' and not u.query and self.server.control is not None:
-                return self.send(200, self.server.control.overview(lib, draft.read(), local, pending, analysis.read(lib, local)))
+                recent_batch = latest_batch(self.server.path_workspace, local)
+                return self.send(200, self.server.control.overview(
+                    lib, local, pending, analysis.read(lib, local), latest_batch=recent_batch))
             if p=='/api/meta':return self.send(200,{**lib.meta,'catalog_page_limits':CATALOG_PAGE_LIMITS,'catalog_version_filter':True,'playbooks':True,'production_integration':PRODUCTION_INTEGRATION,'public_checkpoint_pending_sync':pending})
             if p=='/api/draft':
                 selection = draft.read()
@@ -832,6 +859,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.control_batch_continuation()
         elif method=='POST' and p=='/api/confirm/open-folder' and not u.query:
             return self.open_batch_folder()
+        elif method=='POST' and p=='/api/textbook/open' and not u.query:
+            return self.open_textbook()
         elif method=='POST' and p=='/api/member-share-import' and not u.query:
             if (self.headers.get_all('Origin')!=['http://'+self.server.authority] or self.headers.get_content_type()!='application/json'
                     or self.headers.get('Sec-Fetch-Site')!='same-origin' or self.headers.get('Transfer-Encoding')):

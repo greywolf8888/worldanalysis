@@ -12,11 +12,14 @@ const execute=promisify(execFile);
 const ROOT=fileURLToPath(new URL('.',import.meta.url)).replaceAll('\\','/').replace(/\/$/,'');
 const WORKSPACE=fileURLToPath(new URL('../../',import.meta.url)).replaceAll('\\','/').replace(/\/$/,'');
 const nativeRevision=new URL(import.meta.url).searchParams.get('waNativeEngine');
-const sourceUiUrl=new URL('./v4-source-ui.mjs',import.meta.url);
-if(nativeRevision!==null)sourceUiUrl.searchParams.set('waNativeEngine',nativeRevision);
+function projectUi(relativePath) {
+  const url=new URL(relativePath,import.meta.url);
+  if(nativeRevision!==null)url.searchParams.set('waNativeEngine',nativeRevision);
+  return import(url.href);
+}
 // A native load snapshots both modules up front. Ordinary PTC and fixture imports remain lazy.
-const pinnedSourceUi=nativeRevision===null?null:await import(sourceUiUrl.href);
-export async function loadV4SourceUi(){return pinnedSourceUi??import(sourceUiUrl.href);}
+const pinnedSourceUi=nativeRevision===null?null:await projectUi('./v4-source-ui.mjs');
+export async function loadV4SourceUi(){return pinnedSourceUi??projectUi('./v4-source-ui.mjs');}
 const PYTHON=WORKSPACE+'/.runtime/dsh-worldanalysis/runtime/resources/runtime/primary-runtime/dependencies/python/python.exe';
 const OPTIONS={cwd:WORKSPACE,encoding:'utf8',timeout:45000,maxBuffer:2*1024*1024,env:{PYTHONUTF8:'1',PYTHONDONTWRITEBYTECODE:'1'}};
 // Forward only the explicitly authorized provider settings, never the entire host
@@ -174,7 +177,7 @@ export function finalTransferGuard(expected, floor){
   if(c.chooser.loading===true||!window.wzTargetOccupancy?.check(expected.target_inventory,expected.destination,expected.roots)?.allow)return false;
   const nameKey=window.wzTargetOccupancy.key;
   try{if(expected.roots.some(x=>c.chooser.child_paths.some(path=>nameKey(path)===nameKey(expected.destination+'/'+x.name))))return false;}catch{return false;}
-  if(expected.current_account)return window.wzQuickPage?.account?.(expected.current_account)===true;
+  if(expected.current_account)return expected.current_account.target===expected.destination&&window.wzQuickPage?.account?.(expected.current_account)===true;
   return typeof expected.legacy_account_label==='string'&&expected.legacy_account_label.length>0&&document.body.textContent.includes(expected.legacy_account_label);
 }
 // Read the durable policy on every batch; bad/missing policy cannot start a claim.
@@ -228,7 +231,7 @@ export async function publishConfirmedSelection(tools,taskRef){
       ||(val.browser_binding&&!browser.tabs.some(x=>x.id===tabs.accountTab&&x.url.startsWith('https://pan.baidu.com/disk/main')))
       ||(await tools.dsh_browser_challenge({})).blocked)return {published:false,reason:'FRESH_BOUND_ACCOUNT_PAGE_REQUIRED'};
   const floor=await configuredCapacityMinimum();
-  const cap=await observeTransferCapacity((await import('./capacity-ui.mjs')).createCapacityInspector(tools,{browserBinding:val.browser_binding,keepShareOpen,currentAccount:val.current_account}),
+  const cap=await observeTransferCapacity((await projectUi('./capacity-ui.mjs')).createCapacityInspector(tools,{browserBinding:val.browser_binding,keepShareOpen,currentAccount:val.current_account}),
     {stage:'before_prepare',article_id:val.plan.items[0].article_id,destination:val.plan.items[0].receive_target,minimumFreeBytes:floor,preserve_current:true},policyRef);
   if(!v4Capacity(cap,val.package_bytes,floor,policyRef)||(await panGate(val.current_project_historical_hold)).blocked)return {published:false,reason:'LIVE_EXACT_CONFIRMED_PACKAGE_CAPACITY_REQUIRED'};
   for(const [ref,content] of [[val.authorization_ref,val.authorization_bytes],[val.plan_ref,val.plan_bytes]]){
@@ -260,7 +263,7 @@ export async function runConfirmedPlan(tools,{taskRef,planRef}={}){
   try{
     const historicalHold=lock.state.current_project_historical_hold,currentAccount=lock.state.current_account;
     const g=await panGate(historicalHold);if(g.blocked||g.phase!=='paused')return {blocked:'EXISTING_PLATFORM_HOLD_OR_LEGACY_QUEUE_NOT_PAUSED',verified:[],cloud_submissions:0};
-    const {readFile}=await import('node:fs/promises'),{createTargetOccupancyInspector}=await import('./target-occupancy-ui.mjs');
+    const {readFile}=await import('node:fs/promises'),{createTargetOccupancyInspector}=await projectUi('./target-occupancy-ui.mjs');
     const {bindOpenedShareDocument,checkBoundShareTab,observeOpenedProjectFolder,observeOpenedRecursiveShare,
       observeRecursiveShare,matchProjectFolder,matchRecursive,v4Capacity,elasticCapacityPolicyRef}=await loadV4SourceUi();
     const policyRef=lock.state.capacity_policy_ref??null;
@@ -307,7 +310,7 @@ export async function runConfirmedPlan(tools,{taskRef,planRef}={}){
       capacityCheck:(value,budget,floor)=>v4Capacity(value,budget,floor,policyRef),
       beforeTap:async(payload,op)=>{const t=JSON.parse(await python([ROOT+'/v4-confirmed.py','tap',JSON.stringify({task_ref:taskRef,plan_ref:planRef,lease_sha256:lock.state.lease_sha256,operation_id:op.operation_id,rank:payload.v4.rank})]));if(t.ready!==true)throw Error('FROZEN_BINDING_CHANGED_AFTER_CLAIM');}
     };
-    const capacityInspector=(await import('./capacity-ui.mjs')).createCapacityInspector(tools,{browserBinding:lock.state.browser_binding,keepShareOpen,currentAccount});
+    const capacityInspector=(await projectUi('./capacity-ui.mjs')).createCapacityInspector(tools,{browserBinding:lock.state.browser_binding,keepShareOpen,currentAccount});
     ran=true;try{final=await transferBatch(tools,ctx.entries.length,{targetOccupancyInspector:inspect,capacityInspector},ctx);}catch(e){final={blocked:/^[A-Z0-9_]+$/.test(e.message??'')?e.message:'PLAN_STOPPED_READ_JOURNAL_NO_REPLAY',run_interrupted:true};}
     if(!final?.platform_blocked&&!final?.human_verification&&!(await tools.dsh_browser_challenge({})).blocked){
       for(const op of submitted){try{
@@ -349,7 +352,7 @@ async function transferBatch(tools,limit=4,{reuseCurrentFirst=false,capacityInsp
   if((cadence.last_batch_completed_at&&!Number.isFinite(stamp))||stamp>Date.now()+5000)throw Error('RATE_CHECKPOINT_CLOCK_INVALID');
   const remaining=stamp?Math.max(0,30000-(Date.now()-stamp)):0;
   if(remaining>0&&remaining<=30000)await new Promise(resolve=>setTimeout(resolve,remaining));
-  const capacity=capacityInspector||(await import('./capacity-ui.mjs')).createCapacityInspector(tools,{legacySettings:legacy});
+  const capacity=capacityInspector||(await projectUi('./capacity-ui.mjs')).createCapacityInspector(tools,{legacySettings:legacy});
   const policyRef=confirmed?.policyRef??null;
   const readCapacity=context=>observeTransferCapacity(capacity,context,policyRef);
   const currentAccount=()=>confirmed?.currentAccount

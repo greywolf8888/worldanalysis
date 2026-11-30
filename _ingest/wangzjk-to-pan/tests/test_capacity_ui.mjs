@@ -40,8 +40,8 @@ for(const [label,offset,allowed]of [['bounded renderer skew',1,true],['unbounded
  const f=await createCapacityInspector(tools,{now:()=>NOW,legacySettings})({stage:'before_prepare',article_id:'a'});assert.equal(!!f,allowed);if(allowed){assert.equal(f.observed_at,new Date(NOW).toISOString());assert.equal(f.browser_observed_at,new Date(NOW+offset).toISOString());assert.equal(evaluateCapacity(f,{now:NOW}).allow,true)}
 });
 
-test('selected current account requires the active official account tab and yields a conservative quota bound',async()=>{
- const request='transfer-'+'c'.repeat(40),target='/apps/教育分析学习/wangzjk.com';
+test('selected current account on a configured parent requires its active official tab and yields a conservative quota bound',async()=>{
+ const request='transfer-'+'c'.repeat(40),target='/apps/SYNTHETIC/收件';
  const binding={browserSession:'browser:10000000-1000-4000-8000-100000000000',accountTab:'tab:10000000-2000-4000-8000-100000000000',panTab:'pan'};
  const selection={browserSession:binding.browserSession,accountTab:binding.accountTab,target,
   selectionRef:{path:`_exchange/control/decisions/${request}-current-account.json`,sha256:'1'.repeat(64)},

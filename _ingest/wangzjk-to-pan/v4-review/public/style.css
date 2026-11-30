@@ -258,17 +258,27 @@ button.quiet-button { color: var(--accent-dark); font-size: .83rem; }
 .progress-section { padding: .65rem 0 .35rem; border-bottom: 1px solid var(--line); }
 .progress-section:first-child { padding-top: .2rem; }
 .progress-section h3, #overview-body h3 { margin: 0 0 .33rem; font-size: 1rem; }
+.panel-notice { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .6rem; }
+.panel-notice > p { margin: .3rem 0; }
 .cleanup-group h4, .project-title { margin: .45rem 0 .28rem; font-weight: 700; font-size: .91rem; overflow-wrap: anywhere; }
 .local-projects { padding: .3rem 0; }
 .local-projects summary { padding: .32rem .2rem; }
 .local-project { border-bottom: 1px solid var(--soft-line); }
 .local-project > summary { font-size: .88rem; }
+.local-project-title { overflow-wrap: anywhere; }
 .local-project-state { display: inline-block; margin-left: .35rem; color: var(--secondary); font-size: .8rem; }
 .local-project-controls { display: flex; gap: .4rem; justify-content: center; align-items: center; padding: .4rem 0; }
 .detail-link { display: inline-block; margin-block: .24rem; }
+.reader-launch { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem; max-width: 100%; }
+.reader-launch .status-note:empty { display: none; }
 .project-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .35rem; }
 .source-list, .queued-review { margin: .4rem 0; padding-left: 1.25rem; }
 .queued-review li { padding: .4rem .1rem; border-bottom: 1px solid var(--soft-line); overflow-wrap: anywhere; }
+.queued-review li > .status-note { margin: .25rem 0 .4rem; }
+.batch-folders { margin-block: .4rem .1rem; }
+.batch-folder { padding-block: .3rem; border-top: 1px solid var(--soft-line); }
+.batch-folder > .status-note { margin: .15rem 0; overflow-wrap: anywhere; }
+.project-actions > .status-note:empty, .batch-stale .batch-mutation { display: none; }
 .queued-review-note, .status-note { color: var(--secondary); font-size: .86rem; line-height: 1.5; }
 @media (min-width: 1140px) {
   .catalog-page { min-block-size: 100dvh; display: flex; flex-direction: column; }
