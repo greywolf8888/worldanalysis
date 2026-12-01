@@ -48,7 +48,7 @@ function collectionStatus(discovery){
  return section;
 }
 function textbook(p,label='在 Obsidian 打开教材'){
- if(typeof p?.obsidian_href!=='string'||!p.obsidian_href.startsWith('obsidian://open?path=')
+ if(p?.display_only||typeof p?.obsidian_href!=='string'||!p.obsidian_href.startsWith('obsidian://open?path=')
    ||p.course_completion?.textbook==='companions_unavailable')return null;
  return textbookLaunch(label,{href:p.obsidian_href});
 }
@@ -120,7 +120,7 @@ function projectState(p,showTitle=true,displayedState){
  if(facts.children.length)section.append(facts);
  const actions=el('div',null,'project-actions');
  const link=textbook(p);if(link)actions.append(link);
- const priority=typeof analysisLocalAction==='function'?analysisLocalAction(p):null;
+ const priority=!p.display_only&&typeof analysisLocalAction==='function'?analysisLocalAction(p):null;
  if(priority)actions.append(priority);
  if(actions.children.length)section.append(actions);
  return section;
@@ -191,6 +191,21 @@ function projectPageAvailable(page){
  return Array.isArray(page?.items)&&Number.isSafeInteger(page.count)&&page.count>=0
   &&['live','partial'].includes(page.sync_state);
 }
+function datedTextbookPage(page){
+ return typeof page?.observed_at==='string'&&Number.isFinite(Date.parse(page.observed_at));
+}
+function textbookPageAvailable(page){
+ return projectPageAvailable(page)||(page?.sync_state==='pending_sync'&&page.display_only===true
+  &&datedTextbookPage(page)&&Array.isArray(page.items)&&Number.isSafeInteger(page.count)&&page.count>=0);
+}
+function readonlyTextbookPage(page){
+ return textbookPageAvailable(page)&&datedTextbookPage(page)
+  ?{...page,sync_state:'pending_sync',display_only:true}:null;
+}
+function textbookReadNotice(page,retry){
+ const time=collectionClock.format(Date.parse(page.observed_at));
+ return retryNotice('当前读取失败，显示上次核对的教材记录（'+time+'）。恢复读取后可打开教材。',retry);
+}
 async function localPanel(){
  const reader=readProductionPanel('处理进度'),box=$('local-body');
  const reads=await Promise.allSettled(['/api/local-status','/api/local-projects?page=1','/api/discovery-readiness','/api/cleanup-readiness']
@@ -209,37 +224,49 @@ async function localPanel(){
  if(partial)sections.unshift(retryNotice(sections.length?'部分记录暂不可核实。':'处理记录暂不可读。',()=>void localPanel()));
  box.replaceChildren(...sections);
 }
+let lastTextbookPage;
+function renderTextbookPage(box,data){
+ box.replaceChildren();
+ if(!textbookPageAvailable(data)){
+  box.append(retryNotice('教材记录暂不可读。',()=>void textbookPanel()));
+  return;
+ }
+ lastTextbookPage=data;
+ if(data.sync_state==='partial')box.append(retryNotice('部分教材记录待核实。',()=>void textbookPanel()));
+ const overviews=el('div',null,'project-actions');
+ const sources=Array.isArray(data.overviews)?data.overviews:[];
+ for(const overview of sources){
+  if(!overview||typeof overview.title!=='string')continue;
+  const label=sources.length===1?'在 Obsidian 打开总览':overview.title.replace(/^\d+_/,'')+'总览';
+  const link=textbook({...overview,display_only:data.display_only===true},label);
+  if(link)overviews.append(link);
+ }
+ if(overviews.children.length)box.append(overviews);
+ if(data.count){
+  const list=el('div',null,'local-project-list');box.append(list);
+  localPage(list,data,'/api/textbooks',result=>renderTextbookPage(box,result));
+ }
+ else if(data.display_only)box.append(textbookReadNotice(data,()=>void textbookPanel()));
+ else if(data.sync_state==='live')box.append(el('p','暂无可打开的教材。','status-note'));
+}
 async function textbookPanel(){
  const reader=readProductionPanel('我的教材'),box=$('local-body');
  try{
   const data=await api('/api/textbooks?page=1',undefined,{signal:reader.signal});
   if(!canRenderProduction(reader))return;
-  box.replaceChildren();
-  if(!projectPageAvailable(data)){
-   box.append(retryNotice('教材记录暂不可读。',()=>void textbookPanel()));
-   return;
-  }
-  if(data.sync_state==='partial')box.append(retryNotice('部分教材记录待核实。',()=>void textbookPanel()));
-  const overviews=el('div',null,'project-actions');
-  const sources=Array.isArray(data.overviews)?data.overviews:[];
-  for(const overview of sources){
-   if(!overview||typeof overview.title!=='string')continue;
-   const label=sources.length===1?'在 Obsidian 打开总览':overview.title.replace(/^\d+_/,'')+'总览';
-   const link=textbook(overview,label);
-   if(link)overviews.append(link);
-  }
-  if(overviews.children.length)box.append(overviews);
-  if(data.count){const list=el('div',null,'local-project-list');box.append(list);localPage(list,data,'/api/textbooks');}
-  else if(data.sync_state==='live')box.append(el('p','暂无可打开的教材。','status-note'));
- }catch{if(canRenderProduction(reader))box.replaceChildren(retryNotice('教材记录暂不可读。',()=>void textbookPanel()));}
+  renderTextbookPage(box,textbookPageAvailable(data)?data:readonlyTextbookPage(lastTextbookPage));
+ }catch{
+  if(canRenderProduction(reader))renderTextbookPage(box,readonlyTextbookPage(lastTextbookPage));
+ }
 }
-function localPage(area,page,endpoint='/api/local-projects'){
+function localPage(area,page,endpoint='/api/local-projects',onPage){
  const body=el('div',null),controls=el('div',null,'actions local-project-controls');
  const signal=productionReader?.signal;
  let request=0;
  function draw(p,i){
   const notices=el('div');
-  body.replaceChildren(notices,...p.items.filter(Boolean).map(x=>{
+  body.replaceChildren(notices,...p.items.filter(Boolean).map(item=>{
+   const x=p.display_only?{...item,display_only:true}:item;
    const detail=el('details',null,'local-project'),state=projectStatus(x);
    const heading=el('summary',null);
    heading.append(el('span',x.title||'本地项目','local-project-title'));
@@ -253,19 +280,27 @@ function localPage(area,page,endpoint='/api/local-projects'){
    notices.replaceChildren();prev.disabled=next.disabled=true;
    try{
     const result=await api(endpoint+'?page='+j,undefined,{signal});
-    if(!projectPageAvailable(result))throw new Error();
-    if(k===request&&area.isConnected&&!signal?.aborted&&$('local-status').open)draw(result,j);
+    if(!(endpoint==='/api/textbooks'?textbookPageAvailable(result):projectPageAvailable(result)))throw new Error();
+    if(k===request&&area.isConnected&&!signal?.aborted&&$('local-status').open){
+     if(onPage)onPage({...result,page:j});else draw(result,j);
+    }
    }catch{
     if(k!==request||!area.isConnected||signal?.aborted||!$('local-status').open)return;
+    if(endpoint==='/api/textbooks'&&readonlyTextbookPage(p)){
+     const previous={...readonlyTextbookPage(p),page:i};
+     if(onPage)onPage(previous);else draw(previous,i);
+     return;
+    }
     prev.disabled=i<=1;next.disabled=i*16>=p.count;
     notices.replaceChildren(retryNotice('这一页暂不可读。',()=>void load(j)));
    }
   }
+  if(p.display_only)notices.append(textbookReadNotice(p,()=>void load(i)));
   prev.addEventListener('click',()=>void load(i-1));next.addEventListener('click',()=>void load(i+1));
   if(p.count>16||i>1)controls.replaceChildren(prev,el('span','第 '+i+' 页','muted'),next);
   else controls.replaceChildren();
  }
- area.append(body,controls);draw(page,1);
+ area.append(body,controls);draw(page,Number.isSafeInteger(page.page)&&page.page>0?page.page:1);
 }
 let reviewSeq=0;
 let locallyChosenTransferOrder=false;

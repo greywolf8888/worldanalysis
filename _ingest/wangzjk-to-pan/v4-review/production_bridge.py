@@ -1,6 +1,7 @@
 """Static Codex projection binding; separate identity, presence, coverage and authority."""
 from __future__ import annotations
 from collections import Counter, defaultdict
+from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -21,7 +22,7 @@ from workspace_paths import INPUT, RESULTS, inspect_path, normalize_path, path_b
 BASE=ROOT.parents[2]
 CONTRACT=BASE/'_exchange/control/decisions/v4-local-integration-classified-r4.json'
 SCRIPT=BASE/'_tools/v4-local-status-preservation.py'
-SCRIPT_SHA='30b8458147708e429d3a7d6ef3f2a553576bd3c9f6f97f9af5b86a10f5f8a680'
+SCRIPT_SHA='74233b266ef0bcd3d5d53566786e0169b33cceab3d015e2306582a4290c05485'
 PREVIOUS_SCRIPT=BASE/'.runtime/formal-projection-v2/v4-local-status-preservation.py'
 PREVIOUS_SCRIPT_SHA='7d158324f54a9401fc20aab241a5f8f50c1a9dac1b5ce95bf3737ae5892c0f96'
 HISTORICAL_SCRIPT = BASE / '.runtime/course-production-worktree/_tools/course_production/history_inventory.py'
@@ -30,6 +31,11 @@ PROJECTION_CACHE_SECONDS = 25
 MAX_DOWNLOAD_METADATA_BYTES = 8_388_608
 OVERVIEW_LINK = re.compile(r'^- \[.*\]\(\.\./([^()]+)\) · 分析 ')
 READER_UNAVAILABLE = '教材尚未核实或已经变化，请刷新后重试。'
+TEXTBOOK_DISPLAY_FIELDS = {
+    'title', 'category', 'category_label', 'course_completion', 'receipt_status', 'analysis_state',
+    'analysis_scope', 'acceptance_state', 'scope_gaps', 'download_complete', 'analysis_date',
+    'production_date', 'historical_readback_date', 'local_cleanup_state', 'local_cleanup_reader_state',
+}
 
 
 def stamp(value):
@@ -446,6 +452,7 @@ class LocalProjection:
         self.followups=CourseFollowups(BASE)
         self.last_result=None
         self.history_guard=Lock(); self.history_at=-float('inf'); self.history=[]
+        self.textbook_guard=Lock(); self.textbook_snapshot=None; self.textbook_pages={}
         self.ops={};self.catalog={};self.markers={};self.exact_recycle={}
         if getattr(lib,'provenance',None):
             state=ROOT.parent/'state'; expected=lib.provenance
@@ -794,15 +801,32 @@ class LocalProjection:
         return formal, readers, ordered, overviews, roots
 
     def textbooks(self, page):
-        observation = self.get()
-        fresh = observation['sync_state'] in ('live', 'partial')
-        data = (observation['data'] or {}) if fresh else {}
-        formal, readers, ordered, overviews, _ = self.textbook_index(data)
-        start = (page - 1) * 16
-        items = [self.project_view(formal[path], data, 'independently_registered') if path in formal else readers[path]
-                 for path in ordered[start:start+16]]
-        return {'sync_state': observation['sync_state'], 'page': page, 'count': len(ordered),
-                'items': [item for item in items if item['course_completion'].get('textbook')], 'overviews': overviews}
+        with self.textbook_guard:
+            observation = self.get()
+            if observation['sync_state'] not in ('live', 'partial'):
+                cached = self.textbook_pages.get(page)
+                # A past display is neither a current file check nor authority for any action.
+                readonly = lambda item: {**{key: deepcopy(value) for key, value in item.items()
+                                            if key in TEXTBOOK_DISPLAY_FIELDS}, 'display_only': True}
+                return {'sync_state': 'pending_sync', 'page': page,
+                        'observed_at': cached['observed_at'] if cached else observation['observed_at'],
+                        'display_only': cached is not None, 'count': cached['count'] if cached else None,
+                        'items': [readonly(item) for item in cached['items']] if cached else [],
+                        'overviews': [readonly(item) for item in cached['overviews']] if cached else []}
+            data = observation['data'] or {}
+            formal, readers, ordered, overviews, _ = self.textbook_index(data)
+            start = (page - 1) * 16
+            items = [self.project_view(formal[path], data, 'independently_registered') if path in formal else readers[path]
+                     for path in ordered[start:start+16]]
+            result = {'sync_state': observation['sync_state'], 'observed_at': observation['observed_at'],
+                      'display_only': False, 'page': page, 'count': len(ordered),
+                      'items': [item for item in items if item['course_completion'].get('textbook')], 'overviews': overviews}
+            if self.textbook_snapshot is not data:
+                self.textbook_pages = {}
+                self.textbook_snapshot = data
+            if page == 1 or 0 <= start < len(ordered):
+                self.textbook_pages[page] = deepcopy(result)
+            return result
 
     def textbook_reader(self, workspace, href):
         path = reader_href_path(workspace, href)

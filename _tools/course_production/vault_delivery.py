@@ -146,6 +146,10 @@ def install_new_folder(project, vault, target, entry, body, assets, digest):
         copy_file(project.entry, local_child(staged, relative_entry), digest)
         verify_links(staged, {relative_entry.as_posix(): body}, art_root=staged)
         with file_lock(local_child(vault, ".obsidian/worldanalysis-install.lock"), blocking=True):
+            relative_target = target.relative_to(vault)
+            target = local_child(vault, relative_target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target = local_child(vault, relative_target)
             if target.exists():
                 raise ValueError(f"交付期间出现同名项目目录，请重新核对后续作 {target}")
             staged.rename(target)

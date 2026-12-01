@@ -1,4 +1,5 @@
 """Check course installation and the reader catalog in temporary Obsidian vaults."""
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -109,6 +110,57 @@ class CourseVaultSyncTest(unittest.TestCase):
         state = vault_delivery.install(project, publication, self.vault)
         self.assertEqual(vault_delivery.verify_installed(project, publication, state), named_entry(self.vault / name))
         self.assert_present_in_catalog(name)
+
+    def test_first_install_creates_missing_business_category_and_version_parents(self):
+        category = "技术工具与自动化"
+        version = "rv_" + "1" * 64
+        for parent, name in ((category, "首次归档项目"), (f"{category}/{version}", "同名版本项目")):
+            with self.subTest(parent=parent):
+                project, publication = self.course(name)
+                folder = f"{parent}/{name}"
+                target = self.vault / folder
+                self.assertFalse(target.parent.exists())
+                copy = vault_delivery.copy_file
+
+                def observe_copy(source, destination, digest):
+                    self.assertFalse(target.exists(), "a partial course became visible before installation")
+                    copy(source, destination, digest)
+                    self.assertFalse(target.exists(), "a partial course became visible during copying")
+
+                with patch.object(vault_delivery, "copy_file", side_effect=observe_copy):
+                    state = vault_delivery.install(project, publication, self.vault, folder)
+
+                self.assertEqual(state["folder"], folder)
+                self.assertEqual(vault_delivery.verify_installed(project, publication, state), named_entry(target))
+                self.assert_present_in_catalog(folder)
+
+    def test_category_redirected_under_install_lock_cannot_publish_outside_the_vault(self):
+        refresh_catalog(self.vault)
+        before = self.catalog.read_bytes()
+        project, publication = self.course("被重定向的项目")
+        category = self.vault / "技术工具与自动化"
+        outside = self.root / "库外目录"
+        outside.mkdir()
+        lock = vault_delivery.file_lock
+
+        @contextmanager
+        def redirect_after_lock(*args, **kwargs):
+            with lock(*args, **kwargs):
+                try:
+                    category.symlink_to(outside, target_is_directory=True)
+                except PermissionError:
+                    if sys.platform != "win32":
+                        raise
+                    self.skipTest("Windows directory symlink creation requires enabled privileges")
+                yield
+
+        with patch.object(vault_delivery, "file_lock", side_effect=redirect_after_lock):
+            with self.assertRaisesRegex(ValueError, "链接|越界"):
+                vault_delivery.install(project, publication, self.vault, f"{category.name}/{project.folder.name}")
+
+        self.assertFalse((outside / project.folder.name).exists())
+        self.assertIsNone(vault_delivery.delivery(project))
+        self.assertEqual(self.catalog.read_bytes(), before)
 
     def test_changed_source_hash_does_not_publish_the_course(self):
         refresh_catalog(self.vault)

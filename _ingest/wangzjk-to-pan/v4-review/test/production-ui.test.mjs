@@ -6,7 +6,7 @@ import {runInNewContext} from 'node:vm';
 const script = readFileSync(new URL('../public/production.js', import.meta.url), 'utf8');
 const flatten = node => [node, ...node.children.flatMap(flatten)];
 
-function harness(api) {
+function harness(api, extra = {}) {
   class Element {
     constructor(tag, text = '', className = '') {
       this.tag = tag;
@@ -15,6 +15,7 @@ function harness(api) {
       this.children = [];
       this.dataset = {};
       this.handlers = {};
+      this.isConnected = true;
       const classes = new Set();
       this.classList = {add: key => classes.add(key), remove: key => classes.delete(key), contains: key => classes.has(key)};
     }
@@ -32,10 +33,11 @@ function harness(api) {
   };
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
-  const view = runInNewContext(`${script}\n({renderTransferRequest,localPanel,preconfirmPanel,projectState,textbook})`, {
+  const view = runInNewContext(`${script}\n({renderTransferRequest,localPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
     location: {search: ''}, URLSearchParams, AbortController, setTimeout, clearTimeout,
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
+    ...extra,
   });
   return {get, el, view};
 }
@@ -123,4 +125,95 @@ test('one unavailable progress projection leaves current and local results visib
   assert.ok(labels.includes('项目乙'));
   assert.ok(labels.includes('网盘历史回收'));
   assert.equal(labels.filter(label => label === '配套待补').length, 1);
+});
+
+const books = (overrides = {}) => ({
+  sync_state: 'live', observed_at: '2026-12-01T11:00:00+08:00', display_only: false,
+  count: 1, page: 1,
+  items: [{title: '课程甲', project_id: 'local-course', analysis_state: 'queued',
+    course_completion: {textbook: 'historical_readable'}, obsidian_href: 'obsidian://open?path=G%3A%2Fcourse'}],
+  overviews: [{title: '课程总览', obsidian_href: 'obsidian://open?path=G%3A%2Foverview'}],
+  ...overrides,
+});
+
+test('a dated cached textbook page remains visible without reader or priority actions', async () => {
+  let priorityCalls = 0;
+  const cached = books({sync_state: 'pending_sync', display_only: true});
+  const {get, view} = harness(async () => cached, {analysisLocalAction: () => { priorityCalls++; return null; }});
+  await view.textbookPanel();
+  const labels = texts(get('local-body'));
+  assert.ok(labels.includes('课程甲'));
+  assert.match(labels.join(' '), /上次核对/);
+  assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开/);
+  assert.equal(priorityCalls, 0);
+  assert.equal(view.projectPageAvailable(cached), false, 'operational pages must still reject cached observations');
+});
+
+test('a first unavailable textbook read does not claim an empty library', async () => {
+  const {get, view} = harness(async () => books({sync_state: 'pending_sync', display_only: false,
+    observed_at: null, count: null, items: [], overviews: []}));
+  await view.textbookPanel();
+  const labels = texts(get('local-body'));
+  assert.ok(labels.includes('教材记录暂不可读。'));
+  assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开/);
+});
+
+test('network refresh failure preserves last textbooks as read-only until recovery', async () => {
+  let phase = 'live';
+  const {get, view} = harness(async () => {
+    if(phase === 'failed') throw new Error('offline');
+    return books({items: [{...books().items[0], title: phase === 'recovered' ? '课程乙' : '课程甲'}]});
+  });
+  await view.textbookPanel();
+  assert.ok(texts(get('local-body')).includes('在 Obsidian 打开教材'));
+  phase = 'failed';
+  await view.textbookPanel();
+  let labels = texts(get('local-body'));
+  assert.ok(labels.includes('课程甲'));
+  assert.match(labels.join(' '), /上次核对/);
+  assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开/);
+  phase = 'recovered';
+  await view.textbookPanel();
+  labels = texts(get('local-body'));
+  assert.ok(labels.includes('课程乙'));
+  assert.ok(labels.includes('在 Obsidian 打开教材'));
+  assert.doesNotMatch(labels.join(' '), /上次核对|课程甲/);
+});
+
+test('an explicitly verified empty library replaces an older cached page', async () => {
+  let result = books();
+  const {get, view} = harness(async () => result);
+  await view.textbookPanel();
+  result = books({count: 0, items: [], overviews: []});
+  await view.textbookPanel();
+  assert.ok(texts(get('local-body')).includes('暂无可打开的教材。'));
+  result = books({sync_state: 'pending_sync', display_only: false, count: null, items: [], overviews: []});
+  await view.textbookPanel();
+  const labels = texts(get('local-body'));
+  assert.doesNotMatch(labels.join(' '), /课程甲|暂无可打开/);
+  assert.match(labels.join(' '), /上次核对/);
+});
+
+test('pagination failure and recovery update the overview and every action with the visible page', async () => {
+  let failNext = true;
+  const {get, view} = harness(async path => {
+    if(path.endsWith('page=2')&&failNext)throw new Error('offline');
+    return books({count: 17, page: path.endsWith('page=2') ? 2 : 1,
+      overviews: [{title: '课程总览', obsidian_href: 'obsidian://open?path=G%3A%2F'+(failNext?'old':'current')}]});
+  });
+  await view.textbookPanel();
+  const body = get('local-body');
+  await flatten(body).find(node => node.textContent === '下一页').handlers.click();
+  await new Promise(resolve => setImmediate(resolve));
+  let labels = texts(body);
+  assert.ok(labels.includes('课程甲'));
+  assert.match(labels.join(' '), /上次核对/);
+  assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开/);
+  failNext = false;
+  await flatten(body).find(node => node.textContent === '重试').handlers.click();
+  await new Promise(resolve => setImmediate(resolve));
+  labels = texts(body);
+  assert.ok(labels.includes('在 Obsidian 打开总览'));
+  assert.ok(labels.includes('在 Obsidian 打开教材'));
+  assert.doesNotMatch(labels.join(' '), /上次核对/);
 });

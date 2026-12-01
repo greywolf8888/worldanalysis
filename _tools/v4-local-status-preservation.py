@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
@@ -189,6 +190,19 @@ def note_state(row, vault, folder, *, version=None):
             "current_sha256": observed, "registered_sha256": expected}
 
 
+@contextmanager
+def formal_import_context(folder):
+    saved_path = list(sys.path)
+    saved_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(folder))
+    try:
+        yield
+    finally:
+        sys.path[:] = saved_path
+        sys.dont_write_bytecode = saved_bytecode
+
+
 @lru_cache(maxsize=1)
 def formal_edition_reader():
     folder = safe_path(FORMAL_CODE, ROOT)
@@ -196,22 +210,24 @@ def formal_edition_reader():
         "project.py", "preservation.py", "preservation_delivery.py", "vault_dates.py",
     )):
         return None
-    saved_bytecode = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(folder))
     try:
-        import preservation_delivery
-        import vault_dates
+        with formal_import_context(folder):
+            import preservation_delivery
+            import vault_dates
 
-        if (Path(preservation_delivery.__file__) != folder / "preservation_delivery.py"
-                or Path(vault_dates.__file__) != folder / "vault_dates.py"):
-            return None
-        return vault_dates.same_edition
+            if (Path(preservation_delivery.__file__) != folder / "preservation_delivery.py"
+                    or Path(vault_dates.__file__) != folder / "vault_dates.py"):
+                return None
+            same_edition = vault_dates.same_edition
+
+        def read_edition(*args, **kwargs):
+            # The formal reader also imports dependencies lazily while checking an edition.
+            with formal_import_context(folder):
+                return same_edition(*args, **kwargs)
+
+        return read_edition
     except (ImportError, OSError, SyntaxError):
         return None
-    finally:
-        sys.path.pop(0)
-        sys.dont_write_bytecode = saved_bytecode
 
 
 def preservation_state(row, textbook, vault, package, *, version=None):
