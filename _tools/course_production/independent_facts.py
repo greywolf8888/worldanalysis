@@ -21,13 +21,27 @@ READER_METHODS = {
 
 
 def required_facts(review):
-    """Every explicit fact check needs an independent decision for the same row."""
+    """Check written facts and each source-derived teaching point on the same edition."""
     rows = []
-    for claim in review["source_coverage"]["claims"]:
+    coverage = review["source_coverage"]
+    for claim in coverage["claims"]:
         for check in claim["fact_checks"]:
             rows.append({"claim_id": claim["id"], "paragraph_sha256": claim["paragraph_sha256"],
                          "anchor": check["anchor"], "origin": check["origin"], "source": check["source"],
                          "candidate_fact_sha256": fingerprint(check)})
+    scope = review["source_scope"]
+    if "teaching_points" in scope:
+        from teaching_points import point_location
+
+        claims = {claim["id"]: claim for claim in coverage["claims"]}
+        links = {link["id"]: link for link in coverage["teaching_mappings"]}
+        for point in scope["teaching_points"]:
+            link = links[point["id"]]
+            label, _ = point_location(scope, point["location"])
+            rows.append({"claim_id": link["claim_id"], "paragraph_sha256": claims[link["claim_id"]]["paragraph_sha256"],
+                         "anchor": link["anchor"], "origin": "原件", "source": label,
+                         "source_point_id": point["id"], "source_point": point["summary"],
+                         "candidate_fact_sha256": fingerprint([point, link])})
     return rows
 
 
@@ -88,6 +102,8 @@ def review_request(body, review):
                          for row in required_facts(review)]}
     if reviewer := configured_reviewer():
         request["expected_reviewer_thread_id"] = reviewer
+    if "teaching_points" in review["source_scope"]:
+        request["source_points_observation"] = ""
     if review.get("scope_review_schema") in SCOPE_SCHEMAS:
         request["scope_acceptance"] = {"scope_status": review["scope_status"], "prior_scope": review["scope_prior"], "decision": "",
             "coverage_observation": "", "gaps": [{**row, "decision": "", "review_observation": ""}
@@ -160,6 +176,9 @@ def validate_independent_receipt(body, review, receipt, *, expected_reviewer=Non
         files = actual.get("evidence_files", [])
         if not valid_evidence_files(files):
             raise ValueError(f"独立事实附带证据需登记本地相对路径和 SHA-256 {requested['claim_id']}")
+    if ("teaching_points" in review["source_scope"]
+            and not substantive_note(receipt.get("source_points_observation"))):
+        raise ValueError("需记录独立从原件查漏的范围、核对方式和实际差额处置")
     if review.get("scope_review_schema") in SCOPE_SCHEMAS:
         scope_acceptance = receipt.get("scope_acceptance")
         if (not isinstance(scope_acceptance, dict) or scope_acceptance.get("scope_status") != review["scope_status"]

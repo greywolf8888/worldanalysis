@@ -124,6 +124,18 @@ class CatalogProgressTest(TestCase):
             project = {'local_project_id': 'current', 'evidence': {'manifest': str(manifest)},
                        'analysis': {'state': 'in_progress'}}
             self.assertEqual(completion_fields(project, workspace), {'received_analysis': 'received_coverage_missing'})
+            points_path = work / COVERAGE_WORK_FILES['teaching_points_sha256']
+            del record['teaching_points_sha256']
+            (work / 'work/实收核对.json').write_text(json.dumps(record), encoding='utf-8')
+            self.assertEqual(completion_fields(project, workspace), {'received_analysis': 'in_progress'})
+            old_points = points_path.read_bytes()
+            points_path.unlink()
+            self.assertEqual(completion_fields(project, workspace), {'received_analysis': 'received_coverage_missing'})
+            record['teaching_points_sha256'] = sha256(old_points).hexdigest()
+            (work / 'work/实收核对.json').write_text(json.dumps(record), encoding='utf-8')
+            points_path.write_text('新教学要点', encoding='utf-8')
+            self.assertEqual(completion_fields(project, workspace), {'received_analysis': 'in_progress'})
+            points_path.write_bytes(old_points)
             (work / 'work/验收填写模板.json').write_text('新预览', encoding='utf-8')
             self.assertEqual(completion_fields(project, workspace), {'received_analysis': 'in_progress'})
 

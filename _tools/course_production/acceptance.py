@@ -531,10 +531,13 @@ def verify_publication(project, *, raw_verified=False):
 
 
 def commit(project, body, figures, review, render):
+    from teaching_points import verify_baseline_snapshot
+
     coverage = review.get("source_coverage")
     if (review.get("schema") != 2 or not review.get("source_scope") or not isinstance(coverage, dict)
             or coverage.get("claims_version") != CLAIMS_VERSION):
         raise ValueError("新发布版本需要当前来源覆盖复核")
+    verify_baseline_snapshot(project, review["source_scope"], review["snapshot"])
     validate_source_coverage(body, review["source_scope"], review)
     validate_scope_review(body, review)
     if load_independent_receipt(body, review) != review.get("independent_fact_review"):

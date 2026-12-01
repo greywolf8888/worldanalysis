@@ -104,11 +104,13 @@ def preview(project):
     from media_inventory import verify_course_media
     from publish import compile_textbook, render_preview
     from scope_review import add_scope_summary, declaration_from_project
+    from teaching_points import require_baseline
 
     sources = project.validate_raw()
     media = read(project.ledger / "media-summary.json")
     require_readable_videos(media)
     verify_course_media(project, sources, media["videos"])
+    require_baseline(project)
     order = read(project.work / ORDER)
     deliver, receipt, figures = compile_textbook(
         project.folder, project.work, project.ledger, art_root=project.art, order=order)
@@ -147,6 +149,7 @@ def check_review_status(project):
     from acceptance import REVIEW, TEMPLATE
     from media_inventory import MEDIA_INVENTORY
     from scope_review import DECLARATION
+    from teaching_points import baseline_path
 
     def optional_digest(path):
         return sha(path) if path.is_file() else None
@@ -156,7 +159,8 @@ def check_review_status(project):
                 "review_sha256": optional_digest(project.work / REVIEW),
                 "scope_declaration_sha256": optional_digest(project.work / DECLARATION),
                 "media_inventory_sha256": optional_digest(project.ledger / MEDIA_INVENTORY),
-                "documents_summary_sha256": optional_digest(project.ledger / "documents-summary.json")}
+                "documents_summary_sha256": optional_digest(project.ledger / "documents-summary.json"),
+                "teaching_points_sha256": optional_digest(baseline_path(project))}
 
     before = inputs()
     try:
@@ -181,13 +185,15 @@ def check_review_status(project):
 
 
 def prepare_fact_request(project):
-    from acceptance import REVIEW, TEMPLATE, edition_snapshot, validate_scope_against_template
+    from acceptance import REVIEW, TEMPLATE, edition_snapshot, validate_review_proofs, validate_scope_against_template
     from independent_facts import review_request
     from source_coverage import validate_source_coverage
+    from teaching_points import verify_baseline_snapshot
 
     preview_path = project.preview / ENTRY
     review = read(project.work / REVIEW)
     template = read(project.work / TEMPLATE)
+    verify_baseline_snapshot(project, template["source_scope"], template["snapshot"])
     if (review.get("snapshot") != template["snapshot"] or review.get("source_scope") != template["source_scope"]
             or sha(preview_path) != template["snapshot"]["text_sha256"]):
         raise ValueError("请从当前已生成的同版预览填写验收记录，再生成独立事实待查清单")
@@ -197,6 +203,8 @@ def prepare_fact_request(project):
         raise ValueError("预览的配套资料已变化，请重新核对这一版")
     validate_source_coverage(body, template["source_scope"], review)
     validate_scope_against_template(body, review, template)
+    if "teaching_points" in template["source_scope"]:
+        validate_review_proofs(project, review)
     request = review_request(body, review)
     path = project.work / "独立事实核验待查.json"
     put(path, request)
@@ -334,7 +342,9 @@ def main(argv=None):
         if name in ("accept", "verify-reader"):
             command.add_argument("--obsidian-exe", type=Path)
         if name == "coverage":
-            command.add_argument("--write", action="store_true", help="保存核查范围和未填写的模板到课程工作区")
+            action = command.add_mutually_exclusive_group()
+            action.add_argument("--write", action="store_true", help="保存核查范围，创建未填写的原件教学要点")
+            action.add_argument("--freeze-points", action="store_true", help="锁定从实收原件提取的独立教学要点")
         if name == "check-review":
             command.add_argument("--status-json", action="store_true", help="输出本次实际发现的已收内容核对结果")
             command.add_argument("--record", action="store_true", help="把本次核对结果保存在课程工作区，供接力读取")
@@ -418,7 +428,8 @@ def main(argv=None):
 
             print(refresh_catalog(args.vault, manifests=args.batch, production_evidence=args.production_evidence))
             return 0
-        project = (CourseProject.initialize(args.source, args.output, path_version=args.path_version)
+        project = (CourseProject.initialize(args.source, args.output, path_version=args.path_version,
+                                            source_points_required=True)
                    if args.action == "start"
                    else CourseProject.open(args.project))
         if args.action == "status":
@@ -438,14 +449,18 @@ def main(argv=None):
                 prepare(project, args)
             elif args.action == "coverage":
                 from source_coverage import build_source_manifest, coverage_review_template
+                from teaching_points import freeze_baseline, source_fingerprint, write_draft_template
 
                 project.validate_raw()
-                scope, _ = build_source_manifest(project)
-                record = {"source_scope": scope, "source_coverage": coverage_review_template(scope)}
-                if args.write:
+                scope, _ = build_source_manifest(project, inventory_only=True)
+                record = {"source_scope": scope, "source_scope_sha256": source_fingerprint(scope),
+                          "source_coverage": coverage_review_template(scope)}
+                if args.freeze_points:
+                    print(freeze_baseline(project, scope))
+                elif args.write:
                     path = project.work / "原件核查范围.json"
                     put(path, record)
-                    print(path)
+                    print(f"{path}\n{write_draft_template(project, scope)}")
                 else:
                     print(json.dumps(record, ensure_ascii=False, indent=2))
             elif args.action == "check-review":

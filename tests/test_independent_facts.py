@@ -164,7 +164,8 @@ class IndependentFactTest(unittest.TestCase):
               patch.dict("os.environ", {"WORLDANALYSIS_COURSE_RUNTIME": str(Path(scratch) / "runtime")}),
               patch.object(sys, "path", [str(TOOLS), *sys.path])):
             work, preview = Path(scratch) / "work", Path(scratch) / "preview"
-            project = SimpleNamespace(work=work, preview=preview)
+            project = SimpleNamespace(work=work, preview=preview, state=Path(scratch),
+                                      ledger=Path(scratch) / "ledger")
             note = preview / ENTRY
             note.parent.mkdir(parents=True)
             note.write_bytes(statement.encode("utf-8"))

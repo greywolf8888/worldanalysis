@@ -8,6 +8,7 @@ import re
 
 from project import ReceivedCoverageError, VIDEO_EXTENSIONS, local_child, read, sha
 from reader_review import IMAGE, markdown_segments
+import teaching_points
 
 
 WINDOW_SECONDS = 120
@@ -310,7 +311,7 @@ def video_candidates(lesson, duration, sources):
     return list(candidates.values())
 
 
-def build_source_manifest(project):
+def build_source_manifest(project, *, inventory_only=False):
     """Derive review scope from the intake, timed media and attachment extraction records."""
     evidence = {}
 
@@ -340,6 +341,8 @@ def build_source_manifest(project):
     videos = []
     order = evidence_from(project.work / "讲次顺序.json")
     positions = {number: index for index, number in enumerate(order, 1)}
+    baseline = None if inventory_only else teaching_points.require_baseline(project)
+    has_baseline = baseline is not None and baseline.is_file()
     for row in media["videos"]:
         lesson, duration = row["lesson"], row["duration_s"]
         if lesson not in positions or not duration > 0:
@@ -357,6 +360,10 @@ def build_source_manifest(project):
                        "sha256": row["sha256"], "kind": row.get("kind", "video"),
                        "duration_s": duration, "windows": expected_windows(duration), "zones": zones,
                        "candidates": video_candidates(lesson, duration, cues)})
+        if inventory_only or has_baseline:
+            videos[-1]["media_basis"] = {key: meta[key] for key in (
+                "recovery", "audio_source_sha256", "audio_track", "audio_alignment", "subtitle")
+                if key in meta and meta[key] is not None}
 
     documents = []
     for row in files:
@@ -371,9 +378,14 @@ def build_source_manifest(project):
             units["file"] = {"key": "file", "kind": "file", "value": "整份原件"}
         documents.append({"id": row["id"], "source": row["file"], "sha256": row["sha256"],
                           "status": row["status"], "units": list(units.values()), "candidates": candidates})
+        if ((inventory_only or has_baseline) and Path(row["file"]).suffix.lower() in {".docx", ".docm"}
+                and (tables := teaching_points.word_table_rows(result))):
+            documents[-1]["word_table_rows"] = tables
     scope = {"schema": 1, "intake_sha256": evidence["ledger/intake.json"],
              "videos": sorted(videos, key=lambda row: row["display_number"]), "documents": documents,
              "unreadable": [row["source"] for row in media.get("unreadable", [])]}
+    if has_baseline:
+        scope["teaching_points"] = teaching_points.read_baseline(scope, evidence_from(baseline))
     return scope, evidence
 
 
@@ -453,6 +465,8 @@ def coverage_review_template(scope, body=""):
                                  for unit in row["units"]],
                        "candidates": findings(row)} for row in scope["documents"]],
         "claims": claim_review_rows(body),
+        **({"teaching_mappings": [{"id": point["id"], "claim_id": "", "anchor": ""}
+                                  for point in scope["teaching_points"]]} if "teaching_points" in scope else {}),
     }
 
 
@@ -791,3 +805,6 @@ def validate_source_coverage(body, scope, review, *, allow_legacy=False):
                     raise ValueError(f"正文原片时间定位超出核实范围 {expected['id']}")
             elif kind == "unknown" or identity not in documents or not document_locator_valid(documents[identity], location):
                 raise ValueError(f"正文附件定位无法在原页、工作表或档内成员反查 {identity} · {location}")
+    if "teaching_points" in scope:
+        teaching_points.validate_mappings(body, scope, coverage.get("teaching_mappings"))
+        teaching_points.validate_reviewed_units(scope, coverage)

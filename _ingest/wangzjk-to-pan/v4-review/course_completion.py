@@ -15,6 +15,7 @@ COVERAGE_WORK_FILES = {
     'review_template_sha256': 'work/验收填写模板.json',
     'media_inventory_sha256': 'ledger/media-inventory.json',
     'documents_summary_sha256': 'ledger/documents-summary.json',
+    'teaching_points_sha256': 'ledger/teaching-points.json',
 }
 RECEIVED_ISSUES = {
     'received_coverage_missing', 'received_unreadable', 'received_unresolved', 'received_reported_missing',
@@ -102,6 +103,8 @@ def current_received_issue(project, workspace):
             return None
         for field, filename in COVERAGE_WORK_FILES.items():
             path = course / filename
+            if field == 'teaching_points_sha256' and field not in result and not path.exists():
+                continue
             expected = result[field]
             if expected is None and field != 'intake_sha256' and not path.exists():
                 continue

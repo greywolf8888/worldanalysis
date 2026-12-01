@@ -216,14 +216,18 @@ PDF 的 URI 链接注释离线保存到提取结果的 `metadata.pdf_hyperlinks`
 
 ~~~powershell
 & $courseTool coverage $course --write
+# 从原件填写 .course/work/原件教学要点.json
+& $courseTool coverage $course --freeze-points
 & $courseTool preview $course
 # 读预览，逐集对照原片，核查附件；按模板填写 .course/work/验收记录.json
+& $courseTool fact-review-template $course
+# 具名测试核原件与同版候选，提交独立事实核验回执
 & $courseTool check-review $course
 & $courseTool accept $course
 & $courseTool verify $course
 ~~~
 
-写稿前用 `coverage` 根据入库指纹、原始时长、附件结构和可定位作者线索核对范围。`preview` 编译图文稿，生成对应的 `验收填写模板.json`。另存为 `验收记录.json` 并填实查结果。`source_scope` 是当前原件范围，`source_coverage` 是检查结果。先在来源侧覆盖各段时间、页、表或档内成员，并记录作者渠道的核验地点和归属。教学要点和确认应保留的渠道需要可见正文及同段隐藏出处。完整核过的静默、过场、重复材料记录具体依据。仍有待核来源时，用 `check-review` 定位后继续补查。
+写稿前用 `coverage` 根据入库指纹、原始时长、附件结构和可定位作者线索核对范围。独立从实收内容填写要点草稿，字段及位置见[本地教材工作流](../.agents/skills/course-material-archive/workflow.md#本地教材工作流)。新课程锁定原件教学要点后再用 `preview` 编译图文稿，生成对应的 `验收填写模板.json`。另存为 `验收记录.json` 并填实查结果。`source_scope` 是当前原件范围，`source_coverage` 是检查结果。教学要点和确认应保留的渠道需要可见正文及同段隐藏出处。固定模板后，由具名测试从原件查漏、复核对应正文、实际走查关键步骤和配套。原件或要点发生变更时，处理变化的材料并重新锁定、预览和生成同版待查清单。仍有待核来源时，用 `check-review` 定位后继续补查。
 
 编译时用原片时戳和裁切框重新取图，逐张核对真实像素。视频原图最多并行检查 6 张，PDF、PowerPoint 和整理示意图逐张检查。配图、裁切或源帧不一致时修复后再生成预览。
 

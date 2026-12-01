@@ -274,7 +274,7 @@ class CourseProject:
         return project
 
     @classmethod
-    def initialize(cls, source, output=None, *, path_version=None):
+    def initialize(cls, source, output=None, *, path_version=None, source_points_required=False):
         source = source.resolve(strict=True)
         if not source.is_dir() or (source / STATE / "project.json").exists() or not source.name:
             raise ValueError("请提供未封装的课程原件文件夹")
@@ -299,7 +299,10 @@ class CourseProject:
                     item.name != "lock" for item in project.state.iterdir()
                 ):
                     raise ValueError("输出目录中已有未登记的资料，请换一个空目录")
-                put(marker, {"schema": 1, "origin": str(source), "name": source.name})
+                marker_data = {"schema": 1, "origin": str(source), "name": source.name}
+                if source_points_required:
+                    marker_data["source_points_required"] = True
+                put(marker, marker_data)
 
             inputs = inventory_files(source)
             if not inputs:

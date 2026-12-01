@@ -195,6 +195,15 @@ class CourseProductionTest(unittest.TestCase):
     def start_course(self):
         self.command("start", self.source, "--output", self.package, "--workers", 2)
 
+    def freeze_teaching_points(self, rows):
+        self.command("coverage", self.package, "--write")
+        path = self.work / "原件教学要点.json"
+        draft = self.data(path)
+        draft["points"] = [point for point, _ in rows]
+        self.point_anchors = {point["summary"]: anchor for point, anchor in rows}
+        self.save(path, draft)
+        self.command("coverage", self.package, "--freeze-points")
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要本地 FFmpeg")
     def test_presentation_embedded_video_is_an_original_media_source(self):
         standalone = self.source / "01 无声录屏.mp4"
@@ -237,6 +246,10 @@ class CourseProductionTest(unittest.TestCase):
         self.command("prepare", self.package)
         self.assertEqual(self.data(self.work / "讲次顺序.json"), [1, 2])
         self.pick([{"name": "内嵌动作", "lesson": 2, "time": .4}])
+        self.freeze_teaching_points([
+            ({"kind": "步骤", "summary": "内嵌视频把滤镜配到画面", "values": [],
+              "location": {"lesson": 2, "range_s": [0, .4]}}, "把滤镜配到画面"),
+        ])
         (self.work / "教材.md").write_text(
             "# 滤镜合成\n\n## 第 1 讲 准备\n\n打开画板。{{01|00:00–00:01}}\n\n"
             "## 第 2 讲 试看\n\n把滤镜配到画面。{{02|00:00–00:01}} {{D001|第 1 页}}\n\n"
@@ -300,6 +313,10 @@ class CourseProductionTest(unittest.TestCase):
         self.assertEqual(self.data(self.work / "采用转写/01.json")["recovery"]["scope"], scope)
         self.command("window", self.package, 1, 0, .7, "--label", "恢复画面")
         self.pick([{"name": "恢复帧", "lesson": 1, "time": .2}])
+        self.freeze_teaching_points([
+            ({"kind": "条件", "summary": scope, "values": [],
+              "location": {"lesson": 1, "range_s": [0, .2]}}, "原时间轴不可核实"),
+        ])
         (self.work / "教材.md").write_text(
             f"# 恢复画面\n\n## 第 1 讲 恢复内容\n\n{scope} {{{{01|00:00–00:01}}}}\n\n"
             "{{img:恢复帧|360}}\n\n## 第 2 讲 正常内容\n\n查看原图。 {{02|00:00–00:01}}\n", encoding="utf-8")
@@ -370,12 +387,18 @@ class CourseProductionTest(unittest.TestCase):
         }
 
     def complete_claims(self, review):
-        for claim in review["source_coverage"]["claims"]:
+        coverage = review["source_coverage"]
+        for claim in coverage["claims"]:
             if claim["sources"]:
                 claim.update(outcome="原件已核", note="已按相邻出处对照本样本的原始操作或讲义说明")
             else:
                 self.assertIn("练习", claim["text"])
                 claim.update(outcome="整理示例", note="这一段是作者明确标记的练习步骤")
+        points = {point["id"]: point for point in review["source_scope"].get("teaching_points", [])}
+        for mapping in coverage.get("teaching_mappings", []):
+            anchor = self.point_anchors[points[mapping["id"]]["summary"]]
+            claim = next(claim for claim in coverage["claims"] if anchor in claim["text"])
+            mapping.update(claim_id=claim["id"], anchor=anchor)
 
     def test_archive_member_retains_unicode_path_and_content(self):
         tool = shutil.which("bsdtar") or shutil.which("tar")
@@ -453,6 +476,8 @@ class CourseProductionTest(unittest.TestCase):
             for fact in receipt["facts"]:
                 fact.update(decision="通过", observation="隔离合成原件已对照正文中的动作或参数",
                             evidence="本测试夹具的原始教学画板和讲义")
+            if "source_points_observation" in receipt:
+                receipt["source_points_observation"] = "对照隔离夹具的原始录屏或讲义与正文映射，未发现范围差额"
             scope = receipt["scope_acceptance"]
             scope.update(decision="通过", coverage_observation="隔离夹具已核对收到的原始教学录屏和配套内容")
             for row in scope["teaching"] + scope["gaps"] + scope["resolutions"]:
@@ -496,6 +521,15 @@ class CourseProductionTest(unittest.TestCase):
         resource.write_text(f"[InternetShortcut]\nURL={url}\n", encoding="utf-16")
         self.start_course()
         self.assertEqual(guide.read_bytes(), (self.package / "原始资料" / guide.name).read_bytes())
+        self.assertIn("原件教学要点尚未锁定", self.command("preview", self.package, okay=False))
+        self.freeze_teaching_points([
+            ({"kind": "参数", "summary": "讲义第一页展示 3:4 比例", "values": ["3:4"],
+              "location": {"document_id": "D001", "unit": "page:1", "locator": "第 1 页，比例和预览设置"}},
+             "选 3:4"),
+            ({"kind": "配套", "summary": "使用随课原始课堂练习入口", "values": [],
+              "location": {"document_id": "D002", "unit": "file", "locator": "InternetShortcut 中的 URL"}},
+             "课堂练习可用随课的原始入口"),
+        ])
         figure = "比例图,预览@原图"
         self.pick([{"name": figure, "document": "D001", "page": 1, "scale": 1.2}])
         draft = self.work / "教材.md"
@@ -732,6 +766,14 @@ class CourseProductionTest(unittest.TestCase):
         self.assertTrue(any(1 <= row["pts"] < 1.6 and not row["encoded_key_frame"] for row in window["frames"]))
         self.pick([{"name": "菜单初选", "lesson": 1, "time": 1.2},
                    {"name": "静默片段里的菜单", "lesson": 2, "time": 1.2}])
+        self.freeze_teaching_points([
+            ({"kind": "步骤", "summary": "打开比例菜单并选择 3:4", "values": ["3:4"],
+              "location": {"lesson": 1, "range_s": [1, 1.6]}}, "打开比例菜单"),
+            ({"kind": "状态", "summary": "无口播的片段可见比例列表展开", "values": [],
+              "location": {"lesson": 2, "range_s": [1, 1.6]}}, "展开比例列表"),
+            ({"kind": "参数", "summary": "PDF 第一页示例的比例为 3:4", "values": ["3:4"],
+              "location": {"document_id": "D003", "unit": "page:1", "locator": "第 1 页"}}, "选 3:4"),
+        ])
         note = self.work / "教材.md"
         body = ("# 画板操作\n\n## 设好画板比例\n\n### 打开比例菜单\n\n"
                 "我先准备空白画板，打开比例菜单，选 3:4。{{01|00:00–00:03}} {{D003|第 1 页}}\n\n"
