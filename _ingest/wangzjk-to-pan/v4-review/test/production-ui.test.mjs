@@ -245,6 +245,49 @@ test('one grouped confirmation uses the existing draft and follows the group by 
     ['/api/preconfirmation',null],['/api/confirm',input],['/api/confirm?group_id=' + groupId,null]]);
 });
 
+test('next group confirms only the original tail and recovers its own saved group', async () => {
+  const priorId='acquisition-group-'+'a'.repeat(40), tailId='acquisition-group-'+'b'.repeat(40);
+  const firstProof='c'.repeat(64), tailProof='d'.repeat(64), snapshot='e'.repeat(64);
+  const status={draft_revision:36,snapshot_id:snapshot,request_available:true,recovery_available:true,
+    maximum_request_items:4,maximum_group_items:2,destination:transferDestination,
+    ordered_items:[{resource_version_id:'first',title:'首项'},{resource_version_id:'second',title:'第二项'},
+      {resource_version_id:'tail',title:'尾项'}]};
+  const tailWindow={offset:2,proof:tailProof,resource_version_ids:['tail'],saved:[{proof:firstProof,group_id:priorId}]};
+  const report={group_id:tailId,state:'transfers_pending',items:[{title:'尾项',state:'await_dsh_scope'}]};
+  let refreshes=0;
+  const calls=[];
+  const timers={setTimeout(){return 1;},clearTimeout(){}};
+  const {get,view}=harness(async (path,body)=>{
+    calls.push([path,body]);
+    if(path==='/api/preconfirmation'){
+      const saved=refreshes++>0;
+      return {...status,group_window:saved?{...tailWindow,saved:[...tailWindow.saved,{proof:tailProof,group_id:tailId}]}:tailWindow,
+        ...(saved?{saved_group_id:priorId}:{})};
+    }
+    if(path==='/api/confirm?order_mode=recover')return {request_id:null};
+    if(path==='/api/confirm?group_id='+tailId)return report;
+    if(path==='/api/confirm')throw new Error('response lost');
+    throw new Error('unexpected request');
+  },timers);
+  await view.preconfirmPanel();
+  const area=get('preconfirm-body');
+  assert.ok(texts(area).includes('本组继续办理 1 项。'));
+  for(const [title,hidden] of [['首项',true],['第二项',true],['尾项',false]]){
+    const row=flatten(area).find(node=>node.tag==='li'&&node.children.some(child=>child.textContent===title));
+    assert.equal(row.hidden,hidden);
+  }
+  const submit=flatten(area).find(node=>node.textContent==='保存并制作教材');
+  await submit.handlers.click();
+  assert.equal(submit.disabled,true);
+  await flatten(area).find(node=>node.textContent==='刷新核对状态').handlers.click();
+  assert.equal(get('preconfirmation-title').textContent,'本组进度');
+  assert.ok(texts(area).includes('尾项'));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.filter(([,body])=>body))),[['/api/confirm',{
+    revision:36,snapshot_id:snapshot,order_mode:'strict',transport_first:true,expected_destination:transferDestination.proof,
+    grouped:true,expected_group:tailProof}]]);
+  assert.ok(!calls.some(([path])=>path==='/api/confirm?group_id='+priorId));
+});
+
 test('the selected full scope matches the saved POST and the original request is recovered', async () => {
   const snapshot = 'e'.repeat(64);
   const requestId = 'transfer-'+'b'.repeat(40);

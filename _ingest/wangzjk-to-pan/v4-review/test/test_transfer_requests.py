@@ -448,6 +448,81 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(report['item_count'], 1)
         self.assertEqual([row['resource_version_id'] for row in report['items']], choice['ids'])
 
+    def test_finished_group_exposes_the_original_drafts_tail_with_fresh_confirmation(self):
+        from course_auto_queue import configured_group_ids
+        from grouped_acquisition import bound_group, group_status
+        from workspace_paths import CLOUD_DESTINATION, UNIFIED_INTAKE_LAYOUT
+
+        old, first, choice = self.submit_grouped_selection(3, verified_destination=True)
+        binding = {'version_id': 'a' * 64, 'paths': {'intake': str(self.root / 'unified')},
+                   'intake_layout': UNIFIED_INTAKE_LAYOUT, 'cloud_destination': CLOUD_DESTINATION}
+        draft = self.http.snapshot.get()[1]
+        first_id = first['group_id']
+        _, first_ref = bound_group(self.root, first_id)
+        decisions = {'processing_round_status': 'finished', 'next_group_eligible': True}
+
+        def live_status(workspace, group_id, **kwargs):
+            result = group_status(workspace, group_id, **kwargs)
+            return {**result, **decisions} if group_id == first_id else result
+
+        with (patch('workspace_paths.path_bindings', return_value=binding),
+              patch('grouped_acquisition.group_status', side_effect=live_status)):
+            status, preview = self.request('/api/preconfirmation')
+            self.assertEqual(status, 200)
+            self.assertEqual(preview['draft_revision'], choice['revision'])
+            self.assertTrue(preview['platform_hold_present'])
+            self.assertFalse(preview['execution_allowed'])
+            self.assertEqual(preview['group_window']['resource_version_ids'], choice['ids'][2:])
+            self.assertNotIn('saved_group_id', preview)
+            self.assertEqual(preview['group_window']['saved'][0]['group_id'], first_id)
+            with patch.object(draft, 'freeze', wraps=draft.freeze) as freeze:
+                code, rejected = self.request('/api/confirm', old)
+                self.assertEqual((code, rejected['reason']), (409, 'group_window_changed'))
+                freeze.assert_not_called()
+            fields = {**old, 'expected_group': preview['group_window']['proof'],
+                      'expected_destination': preview['destination']['proof']}
+            stale = {**fields, 'expected_group': preview['group_window']['saved'][0]['proof']}
+            self.assertEqual(self.request('/api/confirm', stale)[1]['reason'], 'group_window_changed')
+            self.assertEqual(self.request('/api/confirm', {**fields, 'grouped': False, 'expected_group': None})[0], 400)
+            self.assertEqual(self.request('/api/confirm', {key: value for key, value in fields.items()
+                                                            if key != 'expected_group'} | {'grouped': False})[0], 409)
+            status, tail = self.request('/api/confirm', fields)
+            self.assertEqual(status, 202)
+            self.assertEqual([row['resource_version_id'] for row in tail['items']], choice['ids'][2:])
+            request, _ = read_record(self.root, REQUESTS, tail['items'][0]['request_id'])
+            self.assertEqual(request['draft_revision'], choice['revision'])
+            self.assertFalse(request['execution_allowed'])
+            record, _ = bound_group(self.root, tail['group_id'])
+            self.assertEqual(record['prior_group_ref'], first_ref)
+            self.assertEqual(record['draft_offset'], 2)
+            self.assertEqual(record['draft_adjacent_version_ids'], choice['ids'])
+            self.assertEqual(configured_group_ids(self.root, {'group_id': first_id}), (first_id, tail['group_id']))
+            self.assertEqual(self.request('/api/confirm?group_id=' + first_id)[0], 200)
+            self.assertEqual(self.request('/api/confirm', fields), (202, tail))
+            self.assertEqual(self.request('/api/draft?view=selection')[1], choice)
+            self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 3)
+            self.assertEqual(bound_group(self.root, first_id)[1], first_ref)
+
+    def test_pending_paused_or_changed_prefix_only_returns_the_original_group(self):
+        from grouped_acquisition import group_status
+
+        _, first, choice = self.submit_grouped_selection(3)
+        proof = {'processing_round_status': 'finished', 'next_group_eligible': False}
+
+        def live_status(workspace, group_id, **kwargs):
+            return {**group_status(workspace, group_id, **kwargs), **proof}
+
+        with patch('grouped_acquisition.group_status', side_effect=live_status):
+            code, unavailable = self.request('/api/preconfirmation')
+            self.assertEqual(code, 200)
+            self.assertEqual(unavailable['saved_group_id'], first['group_id'])
+            self.assertEqual(unavailable['group_window']['resource_version_ids'], choice['ids'][:2])
+            proof['next_group_eligible'] = True
+            self.lib.by_id[choice['ids'][0]]['article_id'] = 'changed-identity'
+            _, changed = self.request('/api/preconfirmation')
+            self.assertEqual(changed['saved_group_id'], first['group_id'])
+            self.assertIsNone(changed['destination'])
+
     def test_grouped_confirmation_freezes_one_destination_in_each_exact_child(self):
         _, report, _ = self.submit_grouped_selection(2, verified_destination=True)
         children = [read_record(self.root, REQUESTS, child["request_id"])[0] for child in report["items"]]

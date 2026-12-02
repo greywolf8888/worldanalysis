@@ -1162,23 +1162,30 @@ async function preconfirmPanel(savedRequest){
   const state=el('div');
   const readNotice=el('p',null,'status-note notice');readNotice.setAttribute('role','status');readNotice.hidden=true;
   const selectable=p=>!p.reasons?.includes('STALE_VERSION')&&!p.reasons?.includes('NOT_ELIGIBLE_OR_PRIOR_RESERVATION');
-  const available=destinationReady&&status.request_available&&status.ordered_items.length<=status.maximum_request_items
-    &&status.ordered_items.every(selectable);
+  const groupWindow=status.group_window;
+  const groupOffset=Number.isSafeInteger(groupWindow?.offset)&&groupWindow.offset>0?groupWindow.offset:0;
+  const groupProof=/^[a-f0-9]{64}$/.test(groupWindow?.proof||'')?groupWindow.proof:null;
   let savedGroup=acquisitionGroupId.test(status.saved_group_id||'')?status.saved_group_id:null;
-  const groupItems=Number.isSafeInteger(status.maximum_group_items)&&status.maximum_group_items>0
-   ?status.ordered_items.slice(0,status.maximum_group_items):[];
-  const groupAvailable=destinationReady&&status.request_available&&groupItems.length>0&&groupItems.every(selectable);
+  const groupItems=Array.isArray(groupWindow?.resource_version_ids)
+   ?status.ordered_items.slice(groupOffset,groupOffset+groupWindow.resource_version_ids.length)
+   :Number.isSafeInteger(status.maximum_group_items)&&status.maximum_group_items>0
+    ?status.ordered_items.slice(0,status.maximum_group_items):[];
+  const available=!groupOffset&&destinationReady&&status.request_available&&status.ordered_items.length<=status.maximum_request_items
+    &&status.ordered_items.every(selectable);
+  const groupMatches=!groupWindow||(groupProof&&groupItems.length===groupWindow.resource_version_ids?.length
+   &&groupItems.every((item,index)=>item.resource_version_id===groupWindow.resource_version_ids[index]));
+  const groupAvailable=destinationReady&&status.request_available&&groupItems.length>0&&groupMatches&&groupItems.every(selectable);
   const strategyRow=el('div',null,'queue-actions');
   const strategy=el('select');
   strategy.id='acquisition-strategy';
   const strategyLabel=el('label','办理范围');
   strategyLabel.htmlFor=strategy.id;
-  const groupedOption=el('option','先办理清单前 '+groupItems.length+' 项');
+  const groupedOption=el('option','先办理本组 '+groupItems.length+' 项');
   groupedOption.value='grouped';groupedOption.disabled=!groupAvailable;
   const allOption=el('option','办理清单全部 '+status.ordered_items.length+' 项');
   allOption.value='all';allOption.disabled=!available;
   strategy.append(groupedOption,allOption);
-  strategy.value=groupAvailable?'grouped':'all';
+  strategy.value=groupAvailable||groupOffset?'grouped':'all';
   strategyRow.append(strategyLabel,strategy);
   strategyRow.hidden=Boolean(savedRequest||savedGroup)||!groupAvailable||!available||groupItems.length===status.ordered_items.length;
   const plan=el('p',null,'status-note');
@@ -1187,19 +1194,19 @@ async function preconfirmPanel(savedRequest){
   const refresh=el('button','刷新核对状态','quiet-button');
   refresh.type='button';refresh.hidden=!savedRequest;
   let statusTimer,statusRead=0,requestId=savedRequest,shownStatus,deliveryRank,deliveryDeadline;
-  let submitting=false,outcomeUnknown=false,resumable=false,destinationChanged=false;
+  let submitting=false,outcomeUnknown=false,resumable=false,previewChanged=false,submittedGroupProof=null;
   let recoveryChecked=!status.recovery_available||Boolean(savedGroup||savedRequest);
   function updatePlan(){
    const grouped=Boolean(savedGroup)||strategy.value==='grouped';
-   const leave=grouped?status.ordered_items.length-groupItems.length:0;
-   for(const [index,item] of orderedRows.entries())item.hidden=grouped&&index>=groupItems.length;
-   plan.textContent=grouped?'本组办理清单前 '+groupItems.length+' 项。'+(leave?'其他资料留在清单。':''):
+   const leave=grouped?status.ordered_items.length-groupOffset-groupItems.length:0;
+   for(const [index,item] of orderedRows.entries())item.hidden=grouped&&(index<groupOffset||index>=groupOffset+groupItems.length);
+   plan.textContent=grouped?(groupOffset?'本组继续办理 ':'本组办理清单前 ')+groupItems.length+' 项。'+(leave?'其他资料留在清单。':''):
     '本次办理清单全部 '+status.ordered_items.length+' 项。';
    plan.hidden=Boolean(savedRequest||requestId);
    locations.hidden=Boolean(savedRequest||requestId||savedGroup);
-   strategy.disabled=submitting||outcomeUnknown||destinationChanged||Boolean(savedGroup||requestId)||!recoveryChecked;
+   strategy.disabled=submitting||outcomeUnknown||previewChanged||Boolean(savedGroup||requestId)||!recoveryChecked;
    confirm.textContent=resumable?'恢复原申请':savedGroup?'查看本组进度':'保存并制作教材';
-   confirm.disabled=submitting||outcomeUnknown||destinationChanged||!recoveryChecked
+   confirm.disabled=submitting||outcomeUnknown||previewChanged||!recoveryChecked
     ||(!resumable&&!savedGroup&&(grouped?!groupAvailable:!available));
   }
   strategy.addEventListener('change',updatePlan);
@@ -1222,10 +1229,18 @@ async function preconfirmPanel(savedRequest){
     const fresh=await api('/api/preconfirmation',undefined,{signal:controller.signal});
     if(read!==statusRead||k!==reviewSeq||!$('preconfirmation').open)return;
     if(fresh.draft_revision!==status.draft_revision||fresh.snapshot_id!==status.snapshot_id)throw new Error('Draft changed');
-    if(acquisitionGroupId.test(fresh.saved_group_id||'')){
-     savedGroup=fresh.saved_group_id;
+    const matching=Array.isArray(fresh.group_window?.saved)
+     ?fresh.group_window.saved.find(group=>group.proof===submittedGroupProof):null;
+    const recoveredGroup=submittedGroupProof?matching?.group_id:fresh.saved_group_id;
+    if(acquisitionGroupId.test(recoveredGroup||'')){
+     savedGroup=recoveredGroup;
      rememberAcquisition('group',savedGroup);
      return acquisitionGroupPanel(savedGroup);
+    }
+    if(submittedGroupProof){
+     readNotice.textContent='尚未查到此次提交结果。请继续检查原申请。';
+     readNotice.hidden=false;
+     return;
     }
    }
    const query=requestId?'request_id='+encodeURIComponent(requestId):'order_mode=recover';
@@ -1280,7 +1295,7 @@ async function preconfirmPanel(savedRequest){
    return reply;
   }
   refresh.addEventListener('click',async()=>{
-   if(destinationChanged){
+   if(previewChanged){
     clearTimeout(statusTimer);controller.abort();
     await preconfirmPanel();
     return;
@@ -1297,13 +1312,14 @@ async function preconfirmPanel(savedRequest){
    if(confirm.disabled)return;
    if(savedGroup){rememberAcquisition('group',savedGroup);await acquisitionGroupPanel(savedGroup);return;}
    const grouped=!resumable&&strategy.value==='grouped';
+   submittedGroupProof=grouped?groupProof:null;
    submitting=true;
    updatePlan();
    try{
     const saved=await api('/api/confirm',{
      revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true,
      ...(resumable?{}:{expected_destination:destination.proof}),
-     ...(grouped?{grouped:true}:{})
+     ...(grouped?{grouped:true,...(groupProof?{expected_group:groupProof}:{})}:{})
     });
     if(grouped){
      if(!acquisitionGroupId.test(saved?.group_id||'')||!Array.isArray(saved.items))throw new Error('Missing group');
@@ -1324,13 +1340,17 @@ async function preconfirmPanel(savedRequest){
     }
    }catch(error){
     if(k===reviewSeq&&$('preconfirmation').open){
-     destinationChanged=error.reason==='destination_changed';
+     const destinationChanged=error.reason==='destination_changed';
+     const groupChanged=error.reason==='group_window_changed';
+     previewChanged=destinationChanged||groupChanged;
      outcomeUnknown=!Number.isInteger(error.status)||error.status>=500;
      readNotice.textContent=destinationChanged?'保存位置已变化或暂不可用，请重新核对。':
+      groupChanged?'本组办理范围已变化，请重新核对。':
       outcomeUnknown?'上次提交结果还未确认，请检查原申请。':selectionFailure(error);
      readNotice.hidden=false;
-     refresh.hidden=!(outcomeUnknown||destinationChanged);
+     refresh.hidden=!(outcomeUnknown||previewChanged);
      if(destinationChanged)refresh.textContent='重新核对保存位置';
+     if(groupChanged)refresh.textContent='重新核对本组';
     }
    }finally{
     submitting=false;

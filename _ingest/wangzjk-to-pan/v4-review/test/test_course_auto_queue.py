@@ -15,7 +15,7 @@ import course_auto_queue as queue
 
 class CourseAutoQueue(unittest.TestCase):
     def setUp(self):
-        folder = TemporaryDirectory()
+        folder = TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
         self.addCleanup(folder.cleanup)
         self.workspace = Path(folder.name).resolve()
         self.manifest = self.workspace / "batch.json"
@@ -40,7 +40,7 @@ class CourseAutoQueue(unittest.TestCase):
                          "local_project_id": "project", "manifest": str(self.manifest), "sequence": 4,
                          "intake_ref": {"sha256": "intake"}}
 
-    def candidates(self, *, paused=False):
+    def candidates(self, *, paused=False, group_id=None):
         original = queue.read_record
 
         def read(workspace, prefix, record_id, **kwargs):
@@ -54,9 +54,12 @@ class CourseAutoQueue(unittest.TestCase):
 
         group = {"requests": [self.request, self.second_request],
                  "request_refs": [{"sha256": "request"}, {"sha256": "second"}]}
+        group_id = group_id or self.config["group_id"]
+        groups = {self.config["group_id"]: {"requests": [], "request_refs": []}, group_id: group}
         binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest}
         with (patch.object(queue, "read_record", side_effect=read),
-              patch.object(queue, "bound_group", return_value=(group, {})),
+              patch.object(queue, "bound_group", side_effect=lambda _, name: (groups[name], {})),
+              patch.object(queue, "configured_group_ids", return_value=tuple(groups)),
               patch.object(queue, "batch_control_status", return_value={"paused": paused}),
               patch.object(queue, "read_bindings", return_value=("observed", [binding])),
               patch.object(queue, "read_object", return_value={"projects": [self.row]})):
@@ -83,6 +86,50 @@ class CourseAutoQueue(unittest.TestCase):
                               {**self.selection, "id": "another-project"}):
                 self.assertEqual("not_selected", queue.enqueue(self.workspace, self.config, pending, selection))
             codex.assert_not_called()
+
+    def test_only_follow_verified_groups_from_the_original_authorized_group(self):
+        root = self.config["group_id"]
+        chain = {"tail-2": "tail-1", "foreign-tail": "foreign", "tail-1": root, "bad-tail": root}
+
+        def read_group(_, prefix, group_id):
+            self.assertEqual(queue.GROUPS, prefix)
+            return {"prior_group_ref": {"path": prefix + chain[group_id] + ".json"}}, {}
+
+        def verify(_, group_id):
+            if group_id == "bad-tail":
+                raise ValueError("old reference does not match")
+            return {}, {}
+
+        with (patch.object(queue, "group_paths", return_value=list(chain)),
+              patch.object(queue, "read_record", side_effect=read_group),
+              patch.object(queue, "bound_group", side_effect=verify) as validate):
+            self.assertEqual((root, "tail-1", "tail-2"), queue.configured_group_ids(self.workspace, self.config))
+            self.assertNotIn("foreign-tail", [call.args[1] for call in validate.call_args_list])
+            validate.side_effect = None
+            with self.assertRaisesRegex(ValueError, "后续取得组待核对"):
+                queue.configured_group_ids(self.workspace, self.config)
+
+    def test_complete_tail_keeps_its_original_group_and_uses_the_same_consumer(self):
+        tail = "continuation"
+        self.assertFalse(self.candidates(group_id=tail, paused=True))
+        pending = self.candidates(group_id=tail)
+        self.assertEqual(tail, pending["item"][2])
+        offer_id = pending["item"][0]
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
+              patch.object(queue, "send_queue", return_value=("queued", self.queue_id)) as send):
+            self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
+            self.assertEqual("already_reserved", queue.enqueue(self.workspace, self.config, pending, self.selection))
+            send.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "正式角色或项目版本不符"):
+            queue.acquire_offer(self.workspace, self.config, offer_id)
+        with patch.object(queue, "configured_group_ids", return_value=(self.config["group_id"], tail)):
+            offer, _ = queue.acquire_offer(self.workspace, self.config, offer_id)
+            self.assertEqual(tail, offer["group_id"])
+            self.assertEqual(self.thread, offer["consumer"]["thread_id"])
+            self.assertEqual("ultra", offer["consumer"]["reasoning_effort"])
+            self.assertEqual([tail], [found["group_id"] for found, _ in queue.configured_offers(self.workspace, self.config)])
 
     def test_actual_queue_result_and_restart_do_not_resend(self):
         pending = self.candidates()

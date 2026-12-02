@@ -7,7 +7,7 @@ import sys
 from catalog_model import digest
 from processing_round import project_round, round_state
 from transfer_requests import (
-    ACQUISITION_GROUP_ID, REQUESTS, REQUEST_ID, TASKS, base_record, batch_control_status,
+    ACQUISITION_GROUP_ID, REQUESTS, REQUEST_ID, SOURCE_FIELDS, TASKS, base_record, batch_control_status,
     delivery_helper, payload, prepare_request, protocol_path, publish_record,
     publish_submitted_request, ranked_task_id, read_record, reference, release_project_folder_route,
     request_status, require,
@@ -18,6 +18,7 @@ GROUP_ID = ACQUISITION_GROUP_ID
 GROUP_SIZE = 2
 GROUPS = "_exchange/control/acquisition-groups/"
 INTAKES = "_exchange/codex/intake/"
+DRAFT_TAIL_FIELDS = ("prior_group_ref", "draft_order_sha256", "draft_adjacent_version_ids", "draft_offset")
 PROOF_ERRORS = (OSError, ValueError, KeyError, TypeError, ImportError)
 TRANSFER_STOPS = {
     "reconcile_required", "execution_reconcile_required", "execution_scope_blocked",
@@ -25,13 +26,42 @@ TRANSFER_STOPS = {
 }
 
 
-def group_identity(snapshot, revision, review_ids, versions):
-    return "acquisition-group-" + digest([snapshot, revision, review_ids, versions])[:40]
+def group_identity(snapshot, revision, review_ids, versions, draft_tail=None):
+    identity = [snapshot, revision, review_ids, versions]
+    if draft_tail:
+        identity.append(draft_tail)
+    return "acquisition-group-" + digest(identity)[:40]
 
 
 def group_paths(workspace):
     directory = protocol_path(workspace, GROUPS, "unused").parent
     return sorted(path.stem for path in directory.glob("acquisition-group-*.json") if GROUP_ID.fullmatch(path.stem))
+
+
+def draft_tail_binding(workspace, group):
+    if not any(field in group for field in DRAFT_TAIL_FIELDS):
+        return None
+    tail = {field: group[field] for field in DRAFT_TAIL_FIELDS}
+    ref, order_sha, adjacent, offset = (tail[field] for field in DRAFT_TAIL_FIELDS)
+    require(isinstance(ref, dict) and isinstance(ref.get("path"), str)
+            and isinstance(order_sha, str) and re.fullmatch(r"[a-f0-9]{64}", order_sha)
+            and isinstance(adjacent, list) and all(isinstance(key, str) for key in adjacent)
+            and len(adjacent) == len(set(adjacent)) and type(offset) is int and offset >= GROUP_SIZE
+            and offset % GROUP_SIZE == 0 and adjacent[GROUP_SIZE:] == group["resource_version_ids"],
+            "后组与原清单范围不符。")
+    prior_id = Path(ref["path"]).stem
+    require(GROUP_ID.fullmatch(prior_id) and ref["path"] == GROUPS + prior_id + ".json"
+            and prior_id != group["record_id"], "后组缺少原前组身份。")
+    prior, actual = read_record(workspace, GROUPS, prior_id)
+    require(ref == actual and prior.get("record_id") == prior_id
+            and prior.get("record_type") == "grouped_acquisition" and prior.get("producer") == "codex-control"
+            and prior.get("state") == "prepared" and prior.get("execution_allowed") is False
+            and prior["draft_revision"] == group["draft_revision"]
+            and prior["resource_version_ids"] == adjacent[:GROUP_SIZE]
+            and prior.get("draft_offset", 0) == offset - GROUP_SIZE
+            and (offset == GROUP_SIZE or prior.get("draft_order_sha256") == order_sha),
+            "后组前序与原清单顺位不符。")
+    return tail
 
 
 def bound_group(workspace, group_id):
@@ -62,8 +92,9 @@ def bound_group(workspace, group_id):
                 "取得组与原单项申请不符。")
         request_ids.add(request_id)
         source_items.add((items[0]["site_id"], items[0]["article_id"]))
+    tail = draft_tail_binding(workspace, group)
     require(len(source_items) == len(requests)
-            and group_id == group_identity(snapshot, revision, [r["review_id"] for r in requests], versions),
+            and group_id == group_identity(snapshot, revision, [r["review_id"] for r in requests], versions, tail),
             "取得组的顺序或来源已变化。")
     return group, group_ref
 
@@ -77,6 +108,53 @@ def saved_group(workspace, draft_revision, resource_version_ids):
             matches.append(group_id)
     require(len(matches) <= 1, "同一清单已有多份取得组，请核对原记录。")
     return matches[0] if matches else None
+
+
+def draft_group_window(workspace, draft, rows, snapshot):
+    """Read the next exact group in one unchanged draft, keeping saved groups recoverable."""
+    ids, revision = draft["ids"], draft["revision"]
+    windows = [tuple(ids[offset:offset + GROUP_SIZE]) for offset in range(0, len(ids), GROUP_SIZE)]
+    available_windows = set(windows)
+    order_sha = digest([revision, ids, draft["bindings"]])
+    saved = {}
+    for group_id in group_paths(workspace):
+        group, ref = bound_group(workspace, group_id)
+        if group["draft_revision"] != revision:
+            continue
+        versions = tuple(group["resource_version_ids"])
+        require(versions in available_windows and versions not in saved, "已保存的组与原清单顺位不符，请查看原组进度。")
+        saved[versions] = group, ref
+
+    history, prior_ref = [], None
+    for index, versions in enumerate(windows):
+        identity = [draft["bindings"].get(key) for key in versions]
+        proof = digest([snapshot, order_sha, index, prior_ref])
+        tail = ({"prior_group_ref": prior_ref, "draft_order_sha256": order_sha,
+                 "draft_adjacent_version_ids": list(windows[index - 1] + versions), "draft_offset": index * GROUP_SIZE}
+                if index else None)
+        window = {"offset": index * GROUP_SIZE, "resource_version_ids": list(versions), "proof": proof,
+                  "saved": history, "saved_group_id": None, "draft_tail": tail}
+        if versions not in saved:
+            require(not any(later in saved for later in windows[index + 1:]), "后组已保存，请核对原组顺位。")
+            return window
+        group, prior_ref = saved[versions]
+        if index:
+            require(all(group.get(key) == value for key, value in tail.items()), "已保存的后组与原清单不符。")
+        group_id = group["record_id"]
+        window["saved_group_id"] = group_id
+        history.append({"proof": proof, "group_id": group_id})
+        if index == len(windows) - 1 or not all(
+                isinstance(binding, dict) and all(field in binding and field in rows.get(key, {})
+                and request["items"][0][field] == binding[field] == rows[key][field] for field in SOURCE_FIELDS)
+                for key, binding, request in zip(versions, identity, group["requests"], strict=True)):
+            return window
+        try:
+            status = group_status(workspace, group_id, verify_bytes=True)
+        except PROOF_ERRORS:
+            return window
+        if status["processing_round_status"] != "finished" or status["next_group_eligible"] is not True:
+            return window
+    return {"offset": 0, "resource_version_ids": [], "proof": None, "saved": [], "saved_group_id": None}
 
 
 def active_group_for(workspace, resource_version_ids):
@@ -117,12 +195,14 @@ def ensure_members(workspace, group):
         publish_submitted_request(workspace, request)
 
 
-def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None):
+def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None, draft_tail=None):
     """Persist ownership and exact child requests before either child becomes visible."""
     require(isinstance(reviews, (tuple, list)) and 1 <= len(reviews) <= GROUP_SIZE and isinstance(snapshot_id, str)
             and re.fullmatch(r"[a-f0-9]{64}", snapshot_id)
             and all(review.get("order_mode") == "strict" and len(review.get("items", ())) == 1 for review in reviews),
             "请选择一至两项按顺序整项取得的资料。")
+    require(draft_tail is None or (isinstance(draft_tail, dict) and draft_tail.keys() == set(DRAFT_TAIL_FIELDS)),
+            "后组缺少原清单接续记录。")
     revision = reviews[0]["revision"]
     require(type(revision) is int and all(review["revision"] == revision for review in reviews),
             "各项资料应来自同一已保存清单。")
@@ -132,7 +212,7 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None)
     require(len(set(versions)) == len(set(review_ids)) == len(items)
             and len({(item["site_id"], item["article_id"]) for item in items}) == len(items),
             "取得组内的资料须来自不同项目。")
-    group_id = group_identity(snapshot_id, revision, review_ids, versions)
+    group_id = group_identity(snapshot_id, revision, review_ids, versions, draft_tail)
     if previous := saved_group(workspace, revision, versions):
         require(previous == group_id, "取得组已存在，请从原申请继续。")
     else:
@@ -148,7 +228,9 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None)
         refs = [reference(REQUESTS + req["record_id"] + ".json", payload(req)) for req in requests]
         record = {**base_record("grouped_acquisition", group_id, "prepared", reviews[0]["created_at"]),
                   "snapshot_id": snapshot_id, "draft_revision": revision, "resource_version_ids": versions,
-                  "request_refs": refs, "requests": requests}
+                  "request_refs": refs, "requests": requests, **(draft_tail or {})}
+        if draft_tail:
+            draft_tail_binding(workspace, record)
         publish_record(workspace, GROUPS, group_id, record)
     group, _ = bound_group(workspace, group_id)
     ensure_members(workspace, group)

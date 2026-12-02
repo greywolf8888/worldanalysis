@@ -59,7 +59,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-030'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-031'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -543,8 +543,8 @@ class Handler(BaseHTTPRequestHandler):
         return body
     def request_transfer_confirmation(self):
         body = self.transfer_body()
-        expected_destination = body.get('expected_destination')
-        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped', 'expected_destination'}
+        expected_destination, expected_group = body.get('expected_destination'), body.get('expected_group')
+        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped', 'expected_destination', 'expected_group'}
                 or type(body.get('transport_first', False)) is not bool
                 or type(body.get('grouped', False)) is not bool
                 or type(body.get('revision')) is not int
@@ -558,7 +558,10 @@ class Handler(BaseHTTPRequestHandler):
         grouped = body.get('grouped', False)
         if grouped and (body['order_mode'] != 'strict' or body.get('transport_first') is not True):
             raise RequestError(400, '本组资料需要按转存清单的顺位办理。')
-        from grouped_acquisition import GROUP_SIZE, active_group_for, group_status, saved_group, submit_group
+        if 'expected_group' in body and (not grouped or not isinstance(expected_group, str)
+                                         or not re.fullmatch(r'[a-f0-9]{64}', expected_group)):
+            raise RequestError(400, '请重新核对本组办理范围。')
+        from grouped_acquisition import active_group_for, draft_group_window, group_status, submit_group
 
         def current_destination(workspace):
             if expected_destination is None:
@@ -578,23 +581,34 @@ class Handler(BaseHTTPRequestHandler):
             choice = draft.read()
             if choice['revision'] != body['revision']:
                 raise RequestError(409, '清单已变化，请重新核对。')
-            ids = choice['ids'][:GROUP_SIZE] if grouped else choice['ids']
+            ids = choice['ids']
+            workspace = self.server.path_workspace
+            if grouped:
+                try:
+                    window = draft_group_window(workspace, choice, lib.by_id, lib.snapshot_id)
+                except (OSError, ValueError, KeyError, TypeError):
+                    raise RequestError(409, '本组范围暂不可核，请保留原申请。', reason='group_window_changed') from None
+                ids = window['resource_version_ids']
+                if ((expected_group is not None or window['offset']) and expected_group != window['proof']):
+                    raise RequestError(409, '本组办理范围已变化，请重新核对。', reason='group_window_changed')
             if not 1 <= len(ids) <= MAX_BATCH:
                 raise RequestError(422, '请选择 1 至 4 项资料。')
             if any(lib.by_id.get(key, {}).get('demo') is True for key in ids):
                 raise RequestError(422, '请使用实际来源的资料。')
             try:
-                workspace = self.server.path_workspace
                 transport_first = body.get('transport_first', False)
                 selection = {'revision': body['revision'], 'order_mode': body['order_mode']}
                 if grouped:
-                    group_id = saved_group(workspace, choice['revision'], ids)
+                    group_id = window['saved_group_id']
                     if group_id is not None:
                         result = group_status(workspace, group_id)
                     else:
+                        if window['offset'] and expected_destination is None:
+                            raise RequestError(409, '请重新核对本组保存位置。', reason='destination_changed')
                         destination = current_destination(workspace)
                         reviews = [draft.freeze(selection, single_resource=key) for key in ids]
-                        result = submit_group(workspace, reviews, lib.snapshot_id, confirmed_destination=destination)
+                        result = submit_group(workspace, reviews, lib.snapshot_id, confirmed_destination=destination,
+                                              draft_tail=window['draft_tail'])
                     return self.send(202, self.group_view(lib, result))
                 existing = saved_request(workspace, choice['revision'], body['order_mode'], ids,
                                          transport_first=transport_first)
@@ -607,7 +621,8 @@ class Handler(BaseHTTPRequestHandler):
                             raise RequestError(409, '资料或草稿已变更，请重新核对。')
                         result = submit_transfer(workspace, frozen, request['snapshot_id'], transport_first=transport_first)
                 else:
-                    if active_group_for(workspace, ids) is not None:
+                    window = draft_group_window(workspace, choice, lib.by_id, lib.snapshot_id)
+                    if window['saved'] or active_group_for(workspace, ids) is not None:
                         raise RequestError(409, '清单中有资料正在按组办理，请先查看原组进度。')
                     destination = current_destination(workspace)
                     frozen = draft.freeze(selection)
@@ -828,14 +843,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError(400, '教材筛选条件无效')
                 return self.send(200, local.textbooks(page, q=q, scope=scope, topic=topic))
             if p=='/api/preconfirmation' and not u.query:
-                from grouped_acquisition import GROUP_SIZE, saved_group
+                from grouped_acquisition import GROUP_SIZE, draft_group_window
 
                 choice = draft.read()
-                grouped_ids = choice['ids'][:GROUP_SIZE]
-                group_id = (saved_group(self.server.path_workspace, choice['revision'], grouped_ids)
-                            if self.server.confirmation_enabled and grouped_ids else None)
+                window = None
+                if self.server.confirmation_enabled:
+                    try:
+                        window = draft_group_window(self.server.path_workspace, choice, lib.by_id, lib.snapshot_id)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        raise RequestError(409, '本组范围暂不可核，请从原组进度查看。', reason='group_window_changed') from None
+                group_id = window['saved_group_id'] if window else None
                 destination = None
-                if self.server.confirmation_enabled and grouped_ids and group_id is None:
+                if window and window['resource_version_ids'] and group_id is None:
                     try:
                         destination, _ = transfer_destination_snapshot(self.server.path_workspace)
                     except (OSError, ValueError, KeyError, TypeError):
@@ -844,6 +863,8 @@ class Handler(BaseHTTPRequestHandler):
                                        'request_available': self.server.confirmation_enabled and not pending,
                                        'recovery_available': self.server.confirmation_enabled,
                                        'maximum_group_items': GROUP_SIZE,
+                                       **({'group_window': {key: value for key, value in window.items()
+                                                            if key != 'draft_tail'}} if window else {}),
                                        'destination': destination,
                                        **({'saved_group_id': group_id} if group_id else {}),
                                        'maximum_request_items': MAX_BATCH})

@@ -15,7 +15,7 @@ from time import monotonic
 from uuid import uuid4
 
 from course_queue_evidence import codex_rollout, observed_moment, queued_turn, verified_product
-from grouped_acquisition import bound_group
+from grouped_acquisition import GROUPS, PROOF_ERRORS, bound_group, group_paths
 from transfer_requests import (REQUESTS, batch_control_status, base_record, download_status, publish_record,
                                protocol_path, ranked_task_id, read_record)
 from workspace_paths import BASE, REGISTRY, digest, dispatch_paths, read_bindings, read_object
@@ -50,18 +50,49 @@ def configuration(workspace):
     return config
 
 
-def active_group_requests(workspace, config):
-    group, _ = bound_group(workspace, config["group_id"])
-    for request, expected in zip(group["requests"], group["request_refs"], strict=True):
-        request_id = request["record_id"]
-        current, ref = read_record(workspace, REQUESTS, request_id, missing=True)
-        if current == request and ref == expected and not batch_control_status(workspace, request_id)["paused"]:
-            yield request_id, request["items"][0]
+def configured_group_ids(workspace, config):
+    """Follow only verified continuation records from the authorized group."""
+    groups = [config["group_id"]]
+    successors = {}
+    for group_id in group_paths(workspace):
+        try:
+            record, _ = read_record(workspace, GROUPS, group_id)
+            prior = record.get("prior_group_ref")
+            if isinstance(prior, dict) and isinstance(prior.get("path"), str):
+                successors.setdefault(prior["path"], []).append(group_id)
+        except PROOF_ERRORS:
+            continue
+    while following := successors.get(GROUPS + groups[-1] + ".json"):
+        verified = []
+        for group_id in following:
+            try:
+                bound_group(workspace, group_id)
+            except PROOF_ERRORS:
+                continue
+            verified.append(group_id)
+        if not verified:
+            break
+        if len(verified) != 1 or verified[0] in groups:
+            raise ValueError("原申请的后续取得组待核对")
+        groups.append(verified[0])
+    return tuple(groups)
+
+
+def active_group_requests(workspace, config, *, group_id=None):
+    for current_group in configured_group_ids(workspace, config):
+        if group_id is not None and current_group != group_id:
+            continue
+        group, _ = bound_group(workspace, current_group)
+        for request, expected in zip(group["requests"], group["request_refs"], strict=True):
+            request_id = request["record_id"]
+            current, ref = read_record(workspace, REQUESTS, request_id, missing=True)
+            if current == request and ref == expected and not batch_control_status(workspace, request_id)["paused"]:
+                yield current_group, request_id, request["items"][0]
 
 
 def candidates(workspace, config):
     group_items = {}
-    for request_id, item in active_group_requests(workspace, config):
+    for group_id, request_id, item in active_group_requests(workspace, config):
         item_id = item["queue_item_id"]
         intake, intake_ref = read_record(workspace, INTAKE, item_id, missing=True, max_bytes=4_000_000)
         if (intake and intake.get("record_type") == "local_intake" and intake.get("state") == "matched"
@@ -69,7 +100,9 @@ def candidates(workspace, config):
                 and intake.get("resource_version_id") == item["resource_version_id"]
                 and intake.get("analysis_ready") is True and intake.get("download_complete") is True
                 and intake.get("download_receipt_ref")):
-            group_items[item_id] = (request_id, intake, intake_ref)
+            if item_id in group_items:
+                raise ValueError("同一原件绑定了多个取得申请")
+            group_items[item_id] = (group_id, request_id, intake, intake_ref)
     if not group_items:
         return {}, ()
 
@@ -91,7 +124,7 @@ def candidates(workspace, config):
             item_id = order.get("queue_item_id")
             if item_id not in group_items:
                 continue
-            request_id, intake, intake_ref = group_items[item_id]
+            group_id, request_id, intake, intake_ref = group_items[item_id]
             if (row.get("id") != intake.get("local_project_id")
                     or order.get("resource_version_id") != intake["resource_version_id"]
                     or order.get("batch_id") != intake.get("batch_id")
@@ -112,12 +145,12 @@ def candidates(workspace, config):
                 raise ValueError("同一正式来件有多个待领取位置")
             seen.add(item_id)
             if available_attempt(workspace, offer_id, identity):
-                pending[item_id] = (offer_id, identity)
+                pending[item_id] = (offer_id, identity, group_id)
     return pending, tuple(revisions)
 
 
 def missing_complete_intake(workspace, config):
-    for request_id, item in active_group_requests(workspace, config):
+    for _, request_id, item in active_group_requests(workspace, config):
         intake, _ = read_record(workspace, INTAKE, item["queue_item_id"], missing=True, max_bytes=4_000_000)
         if not intake or intake.get("download_complete") is not True:
             try:
@@ -245,7 +278,7 @@ def enqueue(workspace, config, pending, selection):
     match = pending.get(order.get("queue_item_id"))
     if not match or not matches_selection(selection, match[1]):
         return "not_selected"
-    offer_id, identity = match
+    offer_id, identity, group_id = match
     executable = bound_codex(workspace, config)
     # Re-read the original scope after selection and model resolution.
     if configuration(workspace) != config or candidates(workspace, config)[0].get(identity["queue_item_id"]) != match:
@@ -256,7 +289,7 @@ def enqueue(workspace, config, pending, selection):
     moment = datetime.now(timezone.utc).isoformat()
     consumer = {key: config[key] for key in CONSUMER_KEYS}
     offer = {**base_record("course_analysis_offer", offer_id, "reserved", moment),
-             "attempt_id": str(uuid4()), "group_id": config["group_id"], "course": identity, "consumer": consumer,
+             "attempt_id": str(uuid4()), "group_id": group_id, "course": identity, "consumer": consumer,
              "consumer_contract": 2}
     reservation = offer_id if attempt == 1 else offer_id + "-attempt-2"
     if attempt == 2:
@@ -271,15 +304,16 @@ def enqueue(workspace, config, pending, selection):
     return state
 
 
-def acquire_offer(workspace, config, offer_id):
+def acquire_offer(workspace, config, offer_id, *, group_ids=None):
     if not re.fullmatch(OFFER_ID, offer_id):
         raise ValueError("分析交接编号无效")
     original, original_ref = read_record(workspace, OFFERS, offer_id)
     retry, retry_ref = read_record(workspace, OFFERS, offer_id + "-attempt-2", missing=True)
     offer, ref = (retry, retry_ref) if retry else (original, original_ref)
+    allowed_groups = configured_group_ids(workspace, config) if group_ids is None else group_ids
     if (offer.get("consumer_contract") != 2 or offer.get("record_type") != "course_analysis_offer"
             or offer.get("record_id") != offer_id or offer.get("state") != "reserved"
-            or offer.get("group_id") != config["group_id"]
+            or offer.get("group_id") not in allowed_groups or original.get("group_id") != offer.get("group_id")
             or offer.get("consumer") != {key: config[key] for key in CONSUMER_KEYS}
             or (retry and (retry.get("prior_offer_ref") != original_ref or retry["course"] != original["course"]))):
         raise ValueError("原交接与正式角色或项目版本不符")
@@ -321,7 +355,7 @@ def consumer_ack(workspace, config, offer, offer_ref, *, require_active=False):
 
 def course_row(workspace, config, offer):
     identity = offer["course"]
-    item = next((item for request_id, item in active_group_requests(workspace, config)
+    item = next((item for _, request_id, item in active_group_requests(workspace, config, group_id=offer["group_id"])
                  if request_id == identity["request_id"] and item["queue_item_id"] == identity["queue_item_id"]), None)
     intake, ref = read_record(workspace, INTAKE, identity["queue_item_id"], max_bytes=4_000_000)
     if (not item or item["resource_version_id"] != identity["resource_version_id"] or ref != identity["intake_ref"]
@@ -434,16 +468,17 @@ def earliest_product(workspace, offer, offer_ref, claimed):
     return None
 
 
-def configured_offers(workspace, config):
+def configured_offers(workspace, config, *, group_ids=None):
     directory = protocol_path(workspace, OFFERS, "offer-index").parent
+    group_ids = configured_group_ids(workspace, config) if group_ids is None else group_ids
     for path in directory.glob("offer-*.json"):
         if not re.fullmatch(OFFER_ID, path.stem):
             continue
         original, _ = read_record(workspace, OFFERS, path.stem)
-        if (original.get("group_id") != config["group_id"] or original.get("consumer_contract") != 2
+        if (original.get("group_id") not in group_ids or original.get("consumer_contract") != 2
                 or original.get("consumer") != {key: config[key] for key in CONSUMER_KEYS}):
             continue
-        yield acquire_offer(workspace, config, path.stem)
+        yield acquire_offer(workspace, config, path.stem, group_ids=group_ids)
 
 
 def outstanding_ack(workspace, config):
@@ -473,14 +508,15 @@ def request_offer_status(workspace, request_id, *, group_id=None):
     if not config:
         return None
     item = None
+    group_ids = None
     if group_id is not None:
         group, _ = bound_group(workspace, group_id)
         item = next((request["items"][0] for request in group["requests"] if request["record_id"] == request_id), None)
         if item is None:
             return None
         # Use the page's frozen request group for history, with the same verified analysis role.
-        config = {**config, "group_id": group_id}
-    offers = [(offer, ref) for offer, ref in configured_offers(workspace, config)
+        group_ids = (group_id,)
+    offers = [(offer, ref) for offer, ref in configured_offers(workspace, config, group_ids=group_ids)
               if offer["course"]["request_id"] == request_id and (item is None or all(
                   offer["course"][key] == item[key] for key in ("queue_item_id", "resource_version_id")))]
     if not offers:
