@@ -112,6 +112,37 @@ class CourseAutoQueue(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "后续取得组待核对"):
                 queue.configured_group_ids(self.workspace, self.config)
 
+    def test_explicit_new_batch_admits_its_whole_item_without_an_unrelated_group_or_partner_intake(self):
+        original_id = self.config["group_id"]
+        exact = {key: self.config[key] for key in queue.CONSUMER_KEYS}
+        plan = dict(self.group, analysis_plan={"reviews": ["frozen by the group"]}, analysis_consumer=exact)
+        records = {original_id: {"requests": [], "request_refs": []}, "new-batch": plan,
+                   "old-unrelated": self.group}
+        real_reader = queue.read_record
+
+        def read(workspace, prefix, record_id, **kwargs):
+            if prefix == queue.GROUPS:
+                return records[record_id], {}
+            if prefix == queue.REQUESTS and record_id == "request":
+                return self.request, {"sha256": "request"}
+            if prefix == queue.INTAKE and record_id == "item":
+                return self.intake, {"sha256": "intake"}
+            return real_reader(workspace, prefix, record_id, **kwargs)
+
+        binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest}
+        with (patch.object(queue, "read_record", side_effect=read),
+              patch.object(queue, "group_paths", return_value=list(records)),
+              patch.object(queue, "bound_group", side_effect=lambda _, name: (records[name], {})),
+              patch.object(queue, "batch_control_status", return_value={"paused": False}),
+              patch.object(queue, "read_bindings", return_value=("observed", [binding])),
+              patch.object(queue, "read_object", return_value={"projects": [self.row]})):
+            self.assertEqual(queue.configured_group_ids(self.workspace, self.config), (original_id, "new-batch"))
+            pending, _ = queue.candidates(self.workspace, self.config)
+            self.assertEqual(set(pending), {"item"})
+            self.assertEqual(pending["item"][2], "new-batch")
+            self.intake["download_complete"] = False
+            self.assertEqual(queue.candidates(self.workspace, self.config)[0], {})
+
     def test_complete_tail_keeps_its_original_group_and_uses_the_same_consumer(self):
         tail = "continuation"
         self.assertFalse(self.candidates(group_id=tail, paused=True))

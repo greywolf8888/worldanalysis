@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import grouped_acquisition as grouped
-from transfer_requests import REQUESTS, TASKS, publish_record, read_record, saved_request, submit_request
+from transfer_requests import REQUESTS, TASKS, publish_record, read_record, saved_request, submit_request, transfer_destination_snapshot
 
 
 class GroupedAcquisitionTests(unittest.TestCase):
@@ -118,6 +118,125 @@ class GroupedAcquisitionTests(unittest.TestCase):
         path.write_bytes(grouped.payload({**group, "analysis_consumer": None}))
         with self.assertRaisesRegex(ValueError, "分析配置"):
             grouped.bound_group(self.root, group_id)
+
+    def test_one_confirmation_freezes_five_items_and_original_dispatch_creates_only_the_next_group(self):
+        from course_auto_queue import configured_group_ids
+
+        reviews = self.reviews + [self.review(key) for key in "cde"]
+        for rank, review in enumerate(reviews[2:], start=3):
+            review["items"][0]["article_id"] = str(600 + rank)
+        versions = [review["items"][0]["resource_version_id"] for review in reviews]
+        _, target = transfer_destination_snapshot(self.root)
+        consumer = {"thread_id": "11111111-1111-4111-8111-111111111111", "model": "gpt-6.2-sol",
+                    "reasoning_effort": "ultra"}
+        order = "d" * 64
+        options = {"confirmed_destination": target, "draft_tail": None, "draft_order_sha256": order,
+                   "analysis_consumer": consumer}
+        first = grouped.submit_analysis_batch(self.root, reviews, self.snapshot, **options)
+        root_id = first["group_id"]
+        root, ref = grouped.bound_group(self.root, root_id)
+        self.assertEqual(grouped.find_analysis_batch(self.root, 9, versions, draft_order_sha256=order), (root, ref))
+        self.assertIsNone(grouped.find_analysis_batch(self.root, 9, versions, draft_order_sha256="f" * 64))
+        self.assertIsNone(grouped.find_analysis_batch(self.root, 9, list(reversed(versions)), draft_order_sha256=order))
+        self.assertEqual(root["analysis_plan"]["reviews"], reviews)
+        self.assertEqual([root_id], grouped.group_paths(self.root))
+        self.assertEqual((5, 2, "in_progress"), (first["planned_count"], first["prepared_count"], first["analysis_batch_state"]))
+        self.assertEqual(first, grouped.submit_analysis_batch(self.root, reviews, self.snapshot, **options))
+        for group_request in root["requests"]:
+            self.assertIsNone(saved_request(self.root, 9, "strict", [group_request["items"][0]["resource_version_id"]]))
+
+        finished = set()
+        held = set()
+        library = SimpleNamespace(by_id={item["resource_version_id"]: {**item, "requestable": True}
+                                          for review in reviews for item in review["items"]})
+        snapshot = Mock(return_value=(library, None, None, False))
+        server = SimpleNamespace(snapshot=SimpleNamespace(get=snapshot))
+        policy = SimpleNamespace(execution_route=lambda _: {"mode": "paused"})
+
+        def progress(_, group):
+            return [{"article_id": req["items"][0]["article_id"], "resource_version_id": req["items"][0]["resource_version_id"],
+                     "request_id": req["record_id"], "state": "received", "transferred": True,
+                     "received": True, "delivered": False} for req in group["requests"]]
+
+        def outcome(_, request, ref, member, *, verify_bytes):
+            return grouped.round_state("finished" if request["acquisition_group_id"] in finished else "waiting_review")
+
+        with (patch.object(grouped, "recover_group", return_value=False),
+              patch.object(grouped, "group_progress", side_effect=progress),
+              patch.object(grouped, "project_round", side_effect=outcome) as evidence,
+              patch.object(grouped, "dsh_backend", return_value=SimpleNamespace(transfer_policy=lambda: policy)),
+              patch.object(grouped, "batch_control_status", side_effect=lambda _, request_id: {"paused": request_id in held})):
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            finished.add(root_id)
+            self.assertFalse(grouped.groups_allow_submission(self.root, verify_bytes=False))
+            held.add(root["requests"][0]["record_id"])
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            held.clear()
+            unrelated = self.review("f")
+            unrelated["revision"] = 10
+            with self.assertRaisesRegex(ValueError, "完成前一组"):
+                grouped.submit_group(self.root, [unrelated], self.snapshot)
+            changed = library.by_id[versions[2]]
+            changed["requestable"] = False
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            changed["requestable"] = True
+            original_article_revision = changed["article_revision"]
+            changed["article_revision"] = "arv_" + "f" * 64
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            changed["article_revision"] = original_article_revision
+            snapshot.return_value = (library, None, None, True)
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            snapshot.return_value = (library, None, None, False)
+            self.assertTrue(grouped.recover_groups(server, self.root, None, None))
+            second_id = grouped.saved_group(self.root, 9, versions[2:4])
+            second, second_ref = grouped.bound_group(self.root, second_id)
+            self.assertEqual(ref, second["analysis_plan_ref"])
+            self.assertEqual(ref, second["prior_group_ref"])
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            self.assertEqual(grouped.group_status(self.root, root_id)["prepared_count"], 4)
+            finished.add(second_id)
+            self.assertTrue(grouped.recover_groups(server, self.root, None, None))
+            third_id = grouped.saved_group(self.root, 9, versions[4:])
+            third, _ = grouped.bound_group(self.root, third_id)
+            self.assertEqual(ref, third["analysis_plan_ref"])
+            self.assertEqual(second_ref, third["prior_group_ref"])
+            self.assertEqual((5, 5, third_id, "in_progress"),
+                             tuple(grouped.group_status(self.root, root_id)[k] for k in
+                                   ("planned_count", "prepared_count", "analysis_batch_group_id", "analysis_batch_state")))
+            finished.add(third_id)
+            self.assertFalse(grouped.recover_groups(server, self.root, None, None))
+            self.assertEqual("finished", grouped.group_status(self.root, root_id)["analysis_batch_state"])
+            self.assertTrue(grouped.groups_allow_submission(self.root))
+            self.assertTrue(any(call.kwargs["verify_bytes"] for call in evidence.call_args_list))
+        config = {"group_id": "old-authorized-group", **consumer}
+        self.assertEqual(set(configured_group_ids(self.root, config)), {config["group_id"], root_id, second_id, third_id})
+        self.assertEqual(configured_group_ids(self.root, {**config, "reasoning_effort": "high"}), (config["group_id"],))
+
+    def test_batch_root_can_reuse_a_finished_legacy_prefix_without_including_it_in_the_plan(self):
+        _, original, original_ref = self.submit()
+        following = [self.review("c"), self.review("d"), self.review("e")]
+        for rank, review in enumerate(following, start=3):
+            review["revision"] = 10
+            review["items"][0]["article_id"] = str(600 + rank)
+        versions = [review["items"][0]["resource_version_id"] for review in following]
+        order = "d" * 64
+        tail = {"prior_group_ref": original_ref, "prior_draft_revision": 9, "draft_order_sha256": order,
+                "draft_offset": 2, "draft_adjacent_version_ids": original["resource_version_ids"] + versions[:2]}
+        _, target = transfer_destination_snapshot(self.root)
+        consumer = {"thread_id": "11111111-1111-4111-8111-111111111111", "model": "gpt-6.2-sol",
+                    "reasoning_effort": "ultra"}
+        ready = {"next_group_eligible": True}
+        with patch.object(grouped, "group_status", return_value=ready):
+            grouped.submit_analysis_batch(self.root, following, self.snapshot, confirmed_destination=target,
+                                          draft_tail=tail, draft_order_sha256=order, analysis_consumer=consumer)
+        root, root_ref = grouped.find_analysis_batch(self.root, 10, original["resource_version_ids"] + versions,
+                                                    draft_order_sha256=order)
+        self.assertEqual(2, root["draft_offset"])
+        self.assertEqual(original_ref, root["prior_group_ref"])
+        self.assertEqual(following, root["analysis_plan"]["reviews"])
+        self.assertIsNone(grouped.saved_group(self.root, 10, versions[2:]))
+        self.assertEqual(original_ref, grouped.bound_group(self.root, original["record_id"])[1])
+        self.assertNotEqual(root_ref, original_ref)
 
     def test_received_group_members_retain_verified_offer_after_round_finishes(self):
         _, group, _ = self.submit()

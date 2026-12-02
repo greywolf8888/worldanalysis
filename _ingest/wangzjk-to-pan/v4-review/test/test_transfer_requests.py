@@ -394,7 +394,7 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual((code, restored["request_id"]), (202, report["request_id"]))
         self.assertEqual(read_record(self.root, REQUESTS, restored["request_id"]), (request, ref))
 
-    def submit_grouped_selection(self, amount, *, verified_destination=False):
+    def prepare_grouped_selection(self, amount):
         from workspace_paths import CLOUD_DESTINATION, UNIFIED_INTAKE_LAYOUT
 
         if amount > 1:
@@ -415,6 +415,10 @@ class TransferRequestsTests(unittest.TestCase):
                    'intake_layout': UNIFIED_INTAKE_LAYOUT, 'cloud_destination': CLOUD_DESTINATION}
         choice = self.request('/api/draft?view=selection')[1]
         body = {**self.input, 'revision': choice['revision'], 'transport_first': True, 'grouped': True}
+        return body, choice, binding
+
+    def submit_grouped_selection(self, amount, *, verified_destination=False):
+        body, choice, binding = self.prepare_grouped_selection(amount)
         with patch('workspace_paths.path_bindings', return_value=binding):
             if verified_destination:
                 preview = self.request('/api/preconfirmation')[1]['destination']
@@ -422,6 +426,56 @@ class TransferRequestsTests(unittest.TestCase):
             status, report = self.request('/api/confirm', body)
         self.assertEqual(status, 202, report)
         return body, report, choice
+
+    def test_one_browser_confirmation_saves_full_order_and_recovers_without_repeating(self):
+        from grouped_acquisition import GROUPS, bound_group
+
+        body, choice, binding = self.prepare_grouped_selection(5)
+        consumer = {'thread_id':'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'model':'gpt-6.2-sol', 'reasoning_effort':'ultra'}
+        preview_path = '/api/preconfirmation?view=analysis'
+        with (patch('workspace_paths.path_bindings', return_value=binding),
+              patch('course_auto_queue.approved_consumer', return_value=consumer) as configured):
+            code, preview = self.request(preview_path)
+            self.assertEqual(code, 200)
+            batch = preview['analysis_batch']
+            self.assertTrue(batch['can_submit'])
+            self.assertEqual([item['resource_version_id'] for item in batch['ordered_items']], choice['ids'])
+            self.assertFalse((self.root / GROUPS).exists())
+            confirmed = {**body, 'analysis_batch':True, 'expected_batch':batch['proof'],
+                         'expected_group':preview['group_window']['proof'], 'expected_destination':preview['destination']['proof'],
+                         'expected_analysis':preview['analysis_setup']['proof']}
+            bad = {**confirmed, 'expected_batch':'b' * 64}
+            self.assertEqual(self.request('/api/confirm', bad)[1]['reason'], 'analysis_batch_changed')
+            configured.return_value = None
+            self.assertEqual(self.request('/api/confirm', confirmed)[1]['reason'], 'analysis_setup_changed')
+            self.assertFalse((self.root / GROUPS).exists())
+            configured.return_value = consumer
+            code, saved = self.request('/api/confirm', confirmed)
+            self.assertEqual(code, 202, saved)
+            self.assertEqual((saved['planned_count'], saved['item_count']), (5, 2))
+            group, ref = bound_group(self.root, saved['group_id'])
+            self.assertEqual([review['items'][0]['resource_version_id'] for review in group['analysis_plan']['reviews']], choice['ids'])
+            self.assertEqual(group['analysis_consumer'], consumer)
+            self.assertTrue(all(not request['execution_allowed'] for request in group['requests']))
+            self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 2)
+            configured.return_value = None
+            restored = self.request(preview_path)[1]['analysis_batch']
+            self.assertEqual((restored['proof'], restored['existing_group_id']), (batch['proof'], saved['group_id']))
+            self.assertFalse(restored['can_submit'])
+            self.assertEqual(self.request('/api/confirm', confirmed), (202, saved))
+            self.assertEqual(bound_group(self.root, saved['group_id']), (group, ref))
+
+    def test_analysis_batch_preview_holds_oversized_selection_without_creating_requests(self):
+        from grouped_acquisition import GROUPS, MAX_ANALYSIS_BATCH
+
+        _, _, binding = self.prepare_grouped_selection(MAX_ANALYSIS_BATCH + 1)
+        with patch('workspace_paths.path_bindings', return_value=binding):
+            code, preview = self.request('/api/preconfirmation?view=analysis')
+        self.assertEqual(code, 200)
+        plan = preview['analysis_batch']
+        self.assertEqual(plan['item_count'], MAX_ANALYSIS_BATCH + 1)
+        self.assertFalse(plan['can_submit'])
+        self.assertFalse((self.root / GROUPS).exists())
 
     def test_grouped_browser_freezes_only_first_two_and_keeps_the_existing_draft(self):
         body, report, choice = self.submit_grouped_selection(3)
@@ -447,6 +501,36 @@ class TransferRequestsTests(unittest.TestCase):
         _, report, choice = self.submit_grouped_selection(1)
         self.assertEqual(report['item_count'], 1)
         self.assertEqual([row['resource_version_id'] for row in report['items']], choice['ids'])
+
+    def test_analysis_batch_preview_reuses_only_its_checked_completed_prefix(self):
+        from workspace_paths import CLOUD_DESTINATION, UNIFIED_INTAKE_LAYOUT
+
+        body, first, choice = self.submit_grouped_selection(3, verified_destination=True)
+        binding = {'version_id': 'a' * 64, 'paths': {'intake': str(self.root / 'unified')},
+                   'intake_layout': UNIFIED_INTAKE_LAYOUT, 'cloud_destination': CLOUD_DESTINATION}
+        consumer = {'thread_id':'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'model':'gpt-6.2-sol', 'reasoning_effort':'ultra'}
+
+        def eligibility(workspace, group_id, *, verify_bytes, include_batch):
+            self.assertEqual((workspace, group_id, include_batch), (self.root, first['group_id'], False))
+            return {'processing_round_status': 'repair_required' if verify_bytes else 'finished',
+                    'next_group_eligible': not verify_bytes}
+
+        with (patch('workspace_paths.path_bindings', return_value=binding),
+              patch('course_auto_queue.approved_consumer', return_value=consumer),
+              patch('grouped_acquisition.group_status', side_effect=eligibility) as status):
+            code, preview = self.request('/api/preconfirmation?view=analysis')
+            self.assertEqual(code, 200)
+            batch = preview['analysis_batch']
+            self.assertTrue(batch['can_submit'])
+            self.assertEqual([item['resource_version_id'] for item in batch['ordered_items']], choice['ids'][2:])
+            status.assert_called_once_with(self.root, first['group_id'], verify_bytes=False, include_batch=False)
+            code, result = self.request('/api/confirm', {**body, 'analysis_batch':True, 'expected_batch':batch['proof'],
+                                        'expected_group':preview['group_window']['proof'],
+                                        'expected_destination':preview['destination']['proof'],
+                                        'expected_analysis':preview['analysis_setup']['proof']})
+            self.assertEqual((code, result['reason']), (409, 'group_window_changed'))
+            status.assert_called_with(self.root, first['group_id'], verify_bytes=True, include_batch=False)
+            self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 2)
 
     def test_finished_group_exposes_the_original_drafts_tail_with_fresh_confirmation(self):
         from course_auto_queue import configured_group_ids

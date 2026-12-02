@@ -1,6 +1,7 @@
 """Project verified DSH handoffs into the catalog without operating the queue."""
 
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import runpy
@@ -53,12 +54,13 @@ def registered_projects(workspace, registry, read_json, requested):
     return records
 
 
-def verified_bindings(workspace, registry, handoff):
+def verified_bindings(workspace, registry, handoff, *, verify_download=None):
     state = registry.get('v4_handoff', {})
     plans, intakes = state.get('plans', {}), state.get('intakes', {})
     if not plans or not intakes:
         return {}
     read_json, workspace_file = handoff['read_json'], handoff['workspace_file']
+    verify_download = verify_download or handoff['verify_intake_download']
     registered = registered_projects(workspace, registry, read_json,
                                      {entry['local_project_id'] for entry in intakes.values()})
     blocked = state.get('blocked', {})
@@ -99,7 +101,7 @@ def verified_bindings(workspace, registry, handoff):
                 if plan.get('acquisition_scope') == handoff.get('PROJECT_FOLDER', 'project_folder'):
                     if not intake['analysis_ready'] or not intake.get('download_receipt_ref'):
                         continue
-                    handoff['verify_intake_download'](workspace, plan, item, intake)
+                    verify_download(workspace, plan, item, intake)
                 else:
                     scope, shapes = handoff['load_range'](workspace, item, local_shapes=True, require_dsh=True)
                     received = handoff['files_by_path'](files, local=True)
@@ -109,7 +111,7 @@ def verified_bindings(workspace, registry, handoff):
                             or (received == matching[0]) != intake['download_complete']):
                         continue
                     if intake.get('download_receipt_ref'):
-                        handoff['verify_intake_download'](workspace, plan, item, intake)
+                        verify_download(workspace, plan, item, intake)
                 ref = item['range_manifest_ref']
                 manifest = read_json(workspace_file(workspace, ref['path']), ref)
                 keys = tuple(handoff['priority_article_keys'](item, manifest))
@@ -121,6 +123,11 @@ def verified_bindings(workspace, registry, handoff):
                 candidates[key].append(link)
     return {key: links[0] for key, links in candidates.items()
             if len(links) == 1 and by_project[links[0]['local_project_id']] == 1}
+
+
+def registry_stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 class CourseFollowups:
@@ -138,12 +145,11 @@ class CourseFollowups:
         with self.lock:
             try:
                 path = exact_file(self.workspace, REGISTRY)
-                stat = path.stat()
-                stamp = stat.st_mtime_ns, stat.st_size, stat.st_ino
+                stamp = registry_stamp(path)
                 now = monotonic()
                 if self.stamp == stamp and now - self.checked_at < CACHE_SECONDS:
                     return self.index
-                if stat.st_size > MAX_RECORD_BYTES:
+                if stamp[2] > MAX_RECORD_BYTES:
                     raise ValueError('正式记录过大')
                 with path.open('rb') as stream:
                     raw = stream.read(MAX_RECORD_BYTES + 1)
@@ -155,7 +161,14 @@ class CourseFollowups:
                     raise ValueError('正式记录属于不同的项目')
                 state = registry.get('v4_handoff', {})
                 handoff = active_handoff(self.workspace) if state.get('plans') and state.get('intakes') else {}
-                index = verified_bindings(self.workspace, registry, handoff) if handoff else {}
+                index = {}
+                if handoff:
+                    catalog_verifier = handoff.get('catalog_intake_verifier')
+                    scope = catalog_verifier(self.workspace) if catalog_verifier else nullcontext()
+                    with scope as verify_download:
+                        index = verified_bindings(self.workspace, registry, handoff, verify_download=verify_download)
+                if registry_stamp(exact_file(self.workspace, REGISTRY)) != stamp:
+                    raise ValueError('正式记录在核对期间变化')
                 readback = registry.get('analysis_readback')
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 stamp, now, index = None, monotonic(), {}

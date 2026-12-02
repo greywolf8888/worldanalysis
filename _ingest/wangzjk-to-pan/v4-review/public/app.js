@@ -35,6 +35,7 @@ let draft = {revision:0, ids:[]};
 let draftDetails = null;
 let querySequence = 0;
 let queryController = null;
+let supportsDeferredProgress = false;
 let draftPageRequest = 0;
 let paintedFacets = null;
 let readerSequence = 0;
@@ -284,11 +285,12 @@ function setInteractionState() {
   }
   $('clear-page-selection').disabled = blocked || !page?.items.some(isPicked);
   $('clear-catalog-selection').disabled = saving || !draft.ids.length;
+  $('batch-analysis-open').disabled = blocked || !draft.ids.length;
 }
 function paintPick(box) {
   const picked = selection.isPicked(box.dataset.selectionId);
   box.checked = picked;
-  const label = picked ? '取消选择' : '选择转存';
+  const label = picked ? '取消选择' : '选择资料';
   box.nextElementSibling.textContent = label;
   box.setAttribute('aria-label', label + '：' + box.dataset.title);
   box.closest('label').hidden = !picked && box.dataset.requestable === 'false';
@@ -408,6 +410,55 @@ function cardsFrom(result) {
   $('cards').replaceChildren(...cards);
   if (restore) cards.find(c => c.dataset.version === active.dataset.version)?.querySelector(cardType)?.focus({preventScroll:true});
 }
+function resourceIdentity(row) {
+  return JSON.stringify([row.id, catalogFacets.displayId(row), row.article_key || null]);
+}
+function paintCardProgress(article, row) {
+  const actions = article.querySelector('.card-tail') || el('div', null, 'card-tail');
+  const previousState = actions.querySelector('.card-state');
+  const state = resourceState(row);
+  if (state && previousState) previousState.textContent = state;
+  else if (previousState) previousState.remove();
+  else if (state) actions.insertBefore(el('span', state, 'card-state'), actions.querySelector('.pickline, .analysis-priority-trigger'));
+  const previousAction = actions.querySelector('.analysis-priority-trigger');
+  const analysis = priorityAction(row);
+  if (analysis && !previousAction) actions.append(analysis);
+  else if (!analysis && previousAction) {
+    const focused = document.activeElement === previousAction;
+    previousAction.remove();
+    if (focused) article.querySelector('.title')?.focus({preventScroll:true});
+  }
+  if (!actions.childElementCount) actions.remove();
+  else if (!actions.isConnected) article.querySelector('.card-foot')?.append(actions);
+}
+async function loadCatalogProgress(params, result, token, controller) {
+  if (token !== querySequence || controller.signal.aborted || page !== result) return;
+  try {
+    params.set('progress', 'only');
+    const progress = await api('/api/resources?' + params, undefined, {signal:controller.signal});
+    if (token !== querySequence || controller.signal.aborted || page !== result ||
+        progress.snapshot_id !== result.snapshot_id || !Array.isArray(progress.items) ||
+        (params.get('selected') === '1' && progress.draft_revision !== draft.revision)) return;
+    const data = new Map();
+    for (const item of progress.items) {
+      if (!item || typeof item.id !== 'string') continue;
+      const key = resourceIdentity(item);
+      data.set(key, data.has(key) ? null : item);
+    }
+    const cards = $('cards').children;
+    result.items.forEach((row, index) => {
+      const item = data.get(resourceIdentity(row));
+      const article = cards[index];
+      if (!item || article?.dataset.version !== catalogFacets.displayId(row)) return;
+      for (const key of ['transfer_state','analysis_state','analysis_scope','acceptance_state']) {
+        if (typeof item[key] === 'string') row[key] = item[key];
+      }
+      paintCardProgress(article, row);
+    });
+  } catch {
+    // The catalog and its selection controls remain usable without progress details.
+  }
+}
 function pagination() {
   const {page:current, pages, limit, total, items} = page;
   $('pagination').hidden = pages <= 1;
@@ -504,6 +555,7 @@ function scheduleCatalogFit() {
 }
 async function query({top = false, restore = null, focusResult = false, limit = page?.limit ?? fittedCatalogLimit(), anchor = null, locationMode = null} = {}) {
   const token = ++querySequence;
+  const deferProgress = supportsDeferredProgress;
   queryController?.abort();
   const controller = new AbortController();
   queryController = controller;
@@ -516,6 +568,7 @@ async function query({top = false, restore = null, focusResult = false, limit = 
   setInteractionState();
   try {
     const params = new URLSearchParams({...pageFilter, draft_revision:draft.revision});
+    if (deferProgress) params.set('progress', 'defer');
     const result = await api('/api/resources?' + params, undefined, {signal:controller.signal});
     if (token !== querySequence) return;
     if (meta.snapshot_id !== result.snapshot_id) {
@@ -541,6 +594,9 @@ async function query({top = false, restore = null, focusResult = false, limit = 
     if (locationMode) writeLocationFilters(locationMode);
     remember();
     scheduleCatalogFit();
+    if (deferProgress && result.progress_deferred === true) {
+      requestAnimationFrame(() => setTimeout(() => void loadCatalogProgress(params, result, token, controller), 0));
+    }
   } catch {
     if (token !== querySequence) return;
     if (renderedFilter) {
@@ -1153,6 +1209,11 @@ $('queue').addEventListener('click', event => {
   event.preventDefault();
   void showDraft();
 });
+$('batch-analysis-open').addEventListener('click', () => {
+  if ($('batch-analysis-open').disabled) return;
+  if (typeof preconfirmPanel === 'function') void preconfirmPanel(undefined, {analysisBatch:true});
+  else unavailableConfirmation('批量安排分析');
+});
 $('progress').addEventListener('click', () => void showOverview());
 $('filters').addEventListener('submit', event => {
   event.preventDefault();
@@ -1372,7 +1433,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     return;
   }
   try {
-    [meta] = await Promise.all([api('/api/meta'), selection.load()]);
+    meta = await api('/api/meta?view=selection');
+    const initialDraft = meta.initial_draft;
+    supportsDeferredProgress = Number.isSafeInteger(initialDraft?.revision) && Array.isArray(initialDraft.ids);
+    if (supportsDeferredProgress) selection.adopt(initialDraft);
+    else await selection.load();
     if ($('playbooks-open')) $('playbooks-open').hidden = meta.playbooks !== true;
     setChoices('status', meta.statuses.filter(row => resourceStates[row.id]), '全部状态', row => resourceStates[row.id]);
     setChoices('site', meta.sites, '全部来源');

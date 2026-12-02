@@ -88,8 +88,11 @@
     </div>
     <div id="selection-tools" class="selection-tools" hidden>
       <span id="selection" class="selection-note" role="status"></span>
-      <button id="clear-page-selection" type="button">取消本页选择</button>
-      <button id="clear-catalog-selection" type="button">清空选择</button>
+      <button id="batch-analysis-open" class="primary" type="button" aria-haspopup="dialog" aria-controls="preconfirmation" disabled>批量安排分析</button>
+      <div class="selection-actions">
+        <button id="clear-page-selection" type="button">取消本页选择</button>
+        <button id="clear-catalog-selection" type="button">清空选择</button>
+      </div>
     </div>
     <div class="notice error-line" role="alert" id="error" hidden></div>
     <div id="cards" class="cards grid" aria-busy="true"></div>

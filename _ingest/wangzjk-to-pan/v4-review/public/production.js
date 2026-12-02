@@ -370,6 +370,9 @@ function maintenancePanel(reader){
 }
 let lastProgressRead,lastGroupRead;
 function groupInProgress(report){
+ if(report?.group_id&&report.group_id===report.analysis_batch_id&&report.analysis_batch_state){
+  return report.analysis_batch_state!=='finished';
+ }
  return Boolean(report&&(report.processing_round_status?report.processing_round_status!=='finished':report.state!=='projects_delivered'));
 }
 function localPanel(){
@@ -1102,6 +1105,11 @@ function renderTransferRequest(container, result, reload){
  container.append(actionError);
 }
 const acquisitionGroupId=/^acquisition-group-[a-f0-9]{40}$/;
+const confirmationProof=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+function usableTransferDestination(destination){
+ return confirmationProof(destination?.proof)&&typeof destination.local_root==='string'&&destination.local_root.length>0
+  &&typeof destination.cloud_parent==='string'&&destination.cloud_parent.length>0;
+}
 const acquisitionGroupStates={
  prepare_pending:'本组申请待登记',transfers_pending:'本组待完成转存',downloads_pending:'本组待完成下载',
  projects_received:'本组资料已实收',projects_delivered:'本组已交付',needs_attention:'本组待核对'
@@ -1116,13 +1124,26 @@ function renderAcquisitionGroup(report){
  const downloadPaused=report.state==='downloads_pending'&&report.items.some(item=>item.state==='transferred'&&item.continuation_paused===true);
  const finished=report.processing_round_status==='finished';
  const finishedCount=report.items.filter(item=>item.processing_round_status==='finished').length;
- const title=finished?'本轮已处理 '+fmt(finishedCount)+' 项':report.processing_round_status==='repair_required'?
+ const planned=acquisitionGroupId.test(report.analysis_batch_id||'')&&counted(report.planned_count)?report.planned_count:null;
+ const title=finished?(planned===null?'本轮已处理 ':'本组已处理 ')+fmt(finishedCount)+' 项':report.processing_round_status==='repair_required'?
   '本组需要修复':downloadPaused?'本组下载已暂停':acquisitionGroupStates[report.state]||'本组待核实';
  const section=progressSection(title);
- const counts=factTable([['已转存',report.transferred_count],['已实收',report.received_count],
+ const prepared=planned!==null&&counted(report.prepared_count)&&report.prepared_count<=planned?report.prepared_count:null;
+ const counts=factTable([['本次计划',planned],['已登记',prepared],['本组项目',planned===null?null:report.items.length],
+  ['已转存',report.transferred_count],['已实收',report.received_count],
   ['正式交付',report.delivered_count]]);
  if(counts.children.length)section.append(counts);
- if(report.next_group_eligible===true){
+ if(planned!==null){
+  if(report.analysis_batch_state==='finished')section.append(el('p','本次安排已处理。','status-note'));
+  if(report.analysis_batch_state==='in_progress')section.append(el('p','本次安排仍在处理中。','status-note'));
+  const latest=report.analysis_batch_group_id;
+  if(latest!==report.group_id&&acquisitionGroupId.test(latest||'')){
+   const link=el('a','查看最新一组','detail-link');
+   link.href='/?group='+latest;
+   section.append(link);
+  }
+ }
+ if(report.next_group_eligible===true&&planned===null){
   const next=el('a','下一组可继续，从转存清单查看','detail-link');
   next.href='/?panel=transfer';
   section.append(next);
@@ -1192,7 +1213,114 @@ async function acquisitionGroupPanel(groupId, initial){
  refresh.addEventListener('click',read);
  await read();
 }
-async function preconfirmPanel(savedRequest){
+const analysisBatchPreviewPath='/api/preconfirmation?view=analysis';
+async function preconfirmAnalysisBatch(){
+ const k=++reviewSeq,box=$('preconfirm-body'),dialog=$('preconfirmation');
+ $('preconfirmation-title').textContent='批量安排分析';
+ box.replaceChildren(el('p','正在读取安排范围…','status-note'));
+ openDialog('preconfirmation');
+ const reader=new AbortController();
+ dialog.addEventListener('close',()=>reader.abort(),{once:true});
+ const current=()=>k===reviewSeq&&dialog.open&&!reader.signal.aborted;
+ const read=()=>api(analysisBatchPreviewPath,undefined,{signal:reader.signal});
+ const reopen=()=>{reader.abort();return preconfirmAnalysisBatch();};
+ async function openGroup(id,result){
+  if(!current())return;
+  reader.abort();
+  rememberAcquisition('group',id);
+  await acquisitionGroupPanel(id,result);
+ }
+ try{
+  const status=await read();
+  if(!current())return;
+  const batch=status.analysis_batch;
+  const proof=confirmationProof(batch?.proof)?batch.proof:null;
+  if(proof&&acquisitionGroupId.test(batch.existing_group_id||'')){
+   await openGroup(batch.existing_group_id);
+   return;
+  }
+  const rows=batch?.ordered_items,perGroup=status.maximum_group_items;
+  const planned=Array.isArray(rows)&&Number.isSafeInteger(batch?.maximum_items)&&batch.maximum_items>0
+   &&rows.length===batch.item_count&&rows.length<=batch.maximum_items&&Number.isSafeInteger(perGroup)&&perGroup>0;
+  const ordered=progressSection('本次安排');
+  if(planned&&rows.length){
+   ordered.append(el('p',fmt(rows.length)+' 项，分 '+fmt(Math.ceil(rows.length/perGroup))+' 组按顺序处理。','status-note'));
+   const groups=el('div',null,'analysis-batch-groups');
+   for(let start=0;start<rows.length;start+=perGroup){
+    const section=el('section');
+    const list=el('ol',null,'queued-review');
+    list.start=start+1;
+    for(const item of rows.slice(start,start+perGroup))list.append(el('li',item?.title||'待核对的资料'));
+    section.append(el('h4','第 '+fmt(start/perGroup+1)+' 组'),list);
+    groups.append(section);
+   }
+   ordered.append(groups);
+  }
+  const destination=status.destination,groupProof=status.group_window?.proof;
+  const setup=window.worldanalysisAnalysisPriority?.verifiedSetup?.(status.analysis_setup);
+  const destinationReady=usableTransferDestination(destination);
+  const settings=progressSection('保存位置与分析设置');
+  settings.append(factTable([
+   ['百度网盘文件夹',destinationReady?destination.cloud_parent:null],['本机收件目录',destinationReady?destination.local_root:null],
+   ['保存位置',destinationReady?null:'待核对'],['分析设置',setup?.label||'待核对']
+  ]));
+  const valid=planned&&rows.length>0&&proof&&confirmationProof(groupProof)&&destinationReady&&setup
+   &&Number.isSafeInteger(status.draft_revision)&&confirmationProof(status.snapshot_id);
+  const info=el('p',null,'status-note notice');
+  info.setAttribute('role','status');
+  const actions=el('div',null,'queue-actions');
+  const submit=button(planned&&rows.length?'确认安排 '+fmt(rows.length)+' 项':'确认安排分析','primary');
+  const retry=button('重新核对','quiet-button');
+  submit.disabled=!valid||batch?.can_submit!==true;
+  info.textContent=!submit.disabled&&status.platform_hold_present===true?'网盘已暂停。可以先保存安排，恢复后继续办理。':
+   typeof batch?.message==='string'&&batch.message.trim()?batch.message:submit.disabled?'本次安排暂不能提交，请重新核对。':'';
+  retry.hidden=!submit.disabled;
+  let uncertain=false;
+  retry.addEventListener('click',async()=>{
+   if(!current()||retry.disabled)return;
+   if(!uncertain){await reopen();return;}
+   retry.disabled=true;
+   try{
+    const result=await read();
+    const known=result.analysis_batch;
+    if(known?.proof===proof&&acquisitionGroupId.test(known.existing_group_id||'')){
+     await openGroup(known.existing_group_id);
+     return;
+    }
+    if(current())info.textContent='尚未查到本次安排，请继续核对原结果。';
+   }catch{
+    if(current())info.textContent='本次安排结果暂不可读，请继续核对。';
+   }finally{if(current())retry.disabled=false;}
+  });
+  submit.addEventListener('click',async()=>{
+   if(!current()||submit.disabled)return;
+   submit.disabled=true;
+   try{
+    const saved=await api('/api/confirm',{analysis_batch:true,expected_batch:proof,grouped:true,order_mode:'strict',
+     transport_first:true,revision:status.draft_revision,snapshot_id:status.snapshot_id,expected_destination:destination.proof,
+     expected_analysis:setup.proof,expected_group:groupProof});
+    if(!acquisitionGroupId.test(saved?.group_id||'')||!Array.isArray(saved.items))throw new Error('Missing group');
+    await openGroup(saved.group_id,saved);
+   }catch(error){
+    if(!current())return;
+    uncertain=!Number.isInteger(error.status)||error.status>=500;
+    retry.textContent=uncertain?'核对安排结果':'重新核对';
+    retry.hidden=false;
+    info.textContent=uncertain?'本次安排结果尚未确认。请核对原结果。':
+     typeof error.userMessage==='string'&&error.userMessage?error.userMessage:'安排条件已变化，请重新核对。';
+   }
+  });
+  actions.append(submit,retry);
+  box.replaceChildren(ordered,settings,info,actions);
+ }catch{
+  if(!current())return;
+  const retry=button('重新核对','quiet-button');
+  retry.addEventListener('click',()=>void reopen());
+  box.replaceChildren(el('p','暂时无法读取批量安排。','status-note notice'),retry);
+ }
+}
+async function preconfirmPanel(savedRequest,{analysisBatch=false}={}){
+ if(analysisBatch)return preconfirmAnalysisBatch();
  const k=++reviewSeq,box=$('preconfirm-body');
  $('preconfirmation-title').textContent=savedRequest?'批次进度':'核对转存';
  box.replaceChildren(el('p','加载中…','status-note'));openDialog('preconfirmation');
@@ -1217,9 +1345,7 @@ async function preconfirmPanel(savedRequest){
 
   const checks=el('section',null,'progress-section');
   const destination=status.destination;
-  const destinationReady=/^[a-f0-9]{64}$/.test(destination?.proof||'')
-   &&typeof destination.local_root==='string'&&destination.local_root.length>0
-   &&typeof destination.cloud_parent==='string'&&destination.cloud_parent.length>0;
+  const destinationReady=usableTransferDestination(destination);
   const locations=progressSection('保存位置');
   if(destinationReady){
    locations.append(factTable([['百度网盘文件夹',destination.cloud_parent],['本机收件目录',destination.local_root]]));
@@ -1235,7 +1361,7 @@ async function preconfirmPanel(savedRequest){
   const selectable=p=>!p.reasons?.includes('STALE_VERSION')&&!p.reasons?.includes('NOT_ELIGIBLE_OR_PRIOR_RESERVATION');
   const groupWindow=status.group_window;
   const groupOffset=Number.isSafeInteger(groupWindow?.offset)&&groupWindow.offset>0?groupWindow.offset:0;
-  const groupProof=/^[a-f0-9]{64}$/.test(groupWindow?.proof||'')?groupWindow.proof:null;
+  const groupProof=confirmationProof(groupWindow?.proof)?groupWindow.proof:null;
   const hasAnalysisSetup=Object.hasOwn(status,'analysis_setup');
   const analysisSetup=window.worldanalysisAnalysisPriority?.verifiedSetup?.(status.analysis_setup);
   const analysis=progressSection('分析设置');

@@ -20,7 +20,7 @@ from catalog_model import CATEGORIES, FILES, STATUS, ROOT, catalog_input_stamp, 
 
 from production_bridge import LocalProjection, TEXTBOOK_SCOPE, TEXTBOOK_TOPIC
 from catalog_decisions import analysis_decision, cross_author_playbooks
-from catalog_progress import CatalogProgress
+from catalog_progress import CatalogProgress, transfer_fields
 from operator_status import latest_batch, review_progress
 from confirm_gate import readiness
 from course_followups import related_followups
@@ -59,7 +59,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-035'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-036'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -89,6 +89,18 @@ def approved_analysis_setup(workspace):
         return analysis_setup(approved_consumer(workspace))
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
         return None
+
+
+def analysis_batch_order(choice):
+    return digest([choice['revision'], choice['ids'], choice['bindings']])
+
+
+def analysis_batch_proof(snapshot, order):
+    return digest(['analysis_batch_v1', snapshot, order])
+
+
+def pending_batch_ids(choice, window):
+    return choice['ids'][window['offset']:] if window and not window['saved_group_id'] else []
 
 
 def filters(a, library):
@@ -439,7 +451,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code);self.send_header('Content-Type',content+'; charset=UTF-8'); self.send_header('Content-Length',str(len(body)))
         self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://www.wangzjk.com; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'")
         self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY')
-        self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body)
+        self.send_header('Cache-Control','no-store')
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            # A navigation can cancel an in-flight progress read after its response is ready.
+            self.close_connection = True
     def member_worklist(self, query):
         origins = self.headers.get_all('Origin', [])
         if self.headers.get_all('Sec-Fetch-Site', []) != ['same-origin'] or origins not in ([], ['http://'+self.server.authority]):
@@ -564,14 +582,111 @@ class Handler(BaseHTTPRequestHandler):
         if len(raw) != int(sizes[0]) or type(body) is not dict:
             raise RequestError(400, '请求数据不可解析。')
         return body
+
+    def analysis_batch_preview(self, lib, draft, local, pending):
+        from grouped_acquisition import (GROUP_SIZE, MAX_ANALYSIS_BATCH, draft_group_window,
+                                         find_analysis_batch, groups_allow_submission)
+
+        workspace = self.server.path_workspace
+        choice = draft.read()
+        order = analysis_batch_order(choice)
+        batch = {'proof': analysis_batch_proof(lib.snapshot_id, order), 'maximum_items': MAX_ANALYSIS_BATCH,
+                 'item_count': len(choice['ids']), 'ordered_items': [], 'can_submit': False}
+        window, destination, setup = None, None, None
+        if self.server.confirmation_enabled and choice['ids']:
+            try:
+                saved = find_analysis_batch(workspace, choice['revision'], choice['ids'], draft_order_sha256=order)
+                if saved:
+                    root, _ = saved
+                    batch.update(proof=analysis_batch_proof(root['snapshot_id'], order),
+                                 existing_group_id=root['record_id'], item_count=len(root['analysis_plan']['reviews']))
+                else:
+                    window = draft_group_window(workspace, choice, lib.by_id, lib.snapshot_id, verify_bytes=False)
+                    ids = pending_batch_ids(choice, window)
+                    batch['item_count'] = len(ids)
+                    if window['saved_group_id']:
+                        batch['message'] = '原组仍在办理，请先从进行中查看。'
+                    elif not 1 <= len(ids) <= MAX_ANALYSIS_BATCH:
+                        batch['message'] = f'每次请选择 1 至 {MAX_ANALYSIS_BATCH} 个待办项目。'
+                    else:
+                        selected = {**choice, 'ids': ids}
+                        batch['ordered_items'] = readiness(lib, local, selected, include_examples=False)['ordered_items']
+                        invalid = any(not requestable(draft.entry(key, choice)) or lib.by_id[key].get('demo') for key in ids)
+                        if pending or invalid:
+                            batch['message'] = '有资料正在更新或暂不能办理，请重新核对选择。'
+                        elif not groups_allow_submission(
+                                workspace, verify_bytes=False,
+                                preview_finished_ref=(window['draft_tail'] or {}).get('prior_group_ref')):
+                            batch['message'] = '请先完成正在办理的一批资料。'
+                        else:
+                            destination, _ = transfer_destination_snapshot(workspace)
+                            setup = approved_analysis_setup(workspace)
+                            batch['can_submit'] = setup is not None
+                            if setup is None:
+                                batch['message'] = '暂未核实指定分析设置，请稍后重新核对。'
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                batch['message'] = '暂时无法核对原清单、保存位置或分析设置，请重试。'
+        else:
+            batch['message'] = '请先勾选要分析的项目。' if not choice['ids'] else '当前入口暂不能安排分析。'
+        return {'draft_revision': choice['revision'], 'snapshot_id': lib.snapshot_id,
+                'request_available': self.server.confirmation_enabled and not pending,
+                'recovery_available': self.server.confirmation_enabled, 'maximum_group_items': GROUP_SIZE,
+                'maximum_request_items': MAX_ANALYSIS_BATCH, 'ordered_items': batch['ordered_items'],
+                'group_window': {key: value for key, value in window.items() if key != 'draft_tail'} if window else None,
+                'platform_hold_present': bool(local.crawl.get('global_holds')), 'destination': destination,
+                'analysis_setup': setup, 'analysis_batch': batch}
+
+    def save_analysis_batch(self, body, lib, draft, choice, pending, destination):
+        from course_auto_queue import approved_consumer
+        from grouped_acquisition import (MAX_ANALYSIS_BATCH, draft_group_window, find_analysis_batch,
+                                         group_status, groups_allow_submission, submit_analysis_batch)
+
+        workspace = self.server.path_workspace
+        order = analysis_batch_order(choice)
+        saved = find_analysis_batch(workspace, choice['revision'], choice['ids'], draft_order_sha256=order)
+        if saved:
+            root, _ = saved
+            if body['expected_batch'] == analysis_batch_proof(root['snapshot_id'], order):
+                return group_status(workspace, root['record_id'])
+        if pending or body['expected_batch'] != analysis_batch_proof(lib.snapshot_id, order) or lib.snapshot_id != body['snapshot_id']:
+            raise RequestError(409, '本次选择已变化，请重新核对。', reason='analysis_batch_changed')
+        try:
+            window = draft_group_window(workspace, choice, lib.by_id, lib.snapshot_id)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise RequestError(409, '暂时无法核对原办理范围，请重试。', reason='group_window_changed') from None
+        if body.get('expected_group') != window['proof'] or window['saved_group_id']:
+            raise RequestError(409, '本组办理范围已变化，请重新核对。', reason='group_window_changed')
+        ids = pending_batch_ids(choice, window)
+        if (not 1 <= len(ids) <= MAX_ANALYSIS_BATCH or any(not requestable(draft.entry(key, choice))
+                or lib.by_id[key].get('demo') for key in ids)):
+            raise RequestError(422, f'请选择 1 至 {MAX_ANALYSIS_BATCH} 个可以办理的项目。')
+        if not groups_allow_submission(workspace):
+            raise RequestError(409, '请先完成正在办理的一批资料。', reason='analysis_batch_changed')
+        try:
+            consumer = approved_consumer(workspace)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            consumer = None
+        if consumer is None or digest(consumer) != body['expected_analysis']:
+            raise RequestError(409, '分析设置已变化或暂不可用，请重新核对。', reason='analysis_setup_changed')
+        frozen = destination(workspace)
+        selection = {'revision': body['revision'], 'order_mode': 'strict'}
+        reviews = [draft.freeze(selection, single_resource=key) for key in ids]
+        try:
+            return submit_analysis_batch(workspace, reviews, lib.snapshot_id, confirmed_destination=frozen,
+                                         draft_tail=window['draft_tail'], draft_order_sha256=order,
+                                         analysis_consumer=consumer)
+        except ValueError as error:
+            raise RequestError(422, str(error)) from None
+
     def request_transfer_confirmation(self):
         body = self.transfer_body()
         expected_destination, expected_group = body.get('expected_destination'), body.get('expected_group')
         expected_analysis = body.get('expected_analysis')
         if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped',
-                         'expected_destination', 'expected_group', 'expected_analysis'}
+                         'expected_destination', 'expected_group', 'expected_analysis', 'analysis_batch', 'expected_batch'}
                 or type(body.get('transport_first', False)) is not bool
                 or type(body.get('grouped', False)) is not bool
+                or type(body.get('analysis_batch', False)) is not bool
                 or type(body.get('revision')) is not int
                 or not isinstance(body.get('snapshot_id'), str)
                 or body.get('order_mode') not in ORDER_MODES):
@@ -589,6 +704,11 @@ class Handler(BaseHTTPRequestHandler):
         if 'expected_analysis' in body and (not grouped or not isinstance(expected_analysis, str)
                                             or not re.fullmatch(r'[a-f0-9]{64}', expected_analysis)):
             raise RequestError(400, '请重新核对本组分析设置。')
+        batch_mode = body.get('analysis_batch', False)
+        if (batch_mode and (not grouped or not {'expected_group', 'expected_destination', 'expected_analysis', 'expected_batch'} <= body.keys()
+                           or not isinstance(body['expected_batch'], str) or not re.fullmatch(r'[a-f0-9]{64}', body['expected_batch']))
+                or not batch_mode and 'expected_batch' in body):
+            raise RequestError(400, '请先核对这批项目、保存位置和分析设置。')
         from grouped_acquisition import active_group_for, draft_group_window, group_status, submit_group
 
         def current_destination(workspace):
@@ -604,11 +724,14 @@ class Handler(BaseHTTPRequestHandler):
 
         with self.server.snapshot.lock:
             lib, draft, _, pending = self.server.snapshot.get()
-            if pending or body['snapshot_id'] != lib.snapshot_id:
+            if not batch_mode and (pending or body['snapshot_id'] != lib.snapshot_id):
                 raise RequestError(409, '资料目录已更新，请重新核对。')
             choice = draft.read()
             if choice['revision'] != body['revision']:
-                raise RequestError(409, '清单已变化，请重新核对。')
+                raise RequestError(409, '清单已变化，请重新核对。', reason='analysis_batch_changed' if batch_mode else None)
+            if batch_mode:
+                result = self.save_analysis_batch(body, lib, draft, choice, pending, current_destination)
+                return self.send(202, self.group_view(lib, result))
             ids = choice['ids']
             workspace = self.server.path_workspace
             if grouped:
@@ -839,7 +962,11 @@ class Handler(BaseHTTPRequestHandler):
                 recent_batch = latest_batch(self.server.path_workspace, local)
                 return self.send(200, self.server.control.overview(
                     lib, local, pending, analysis.read(lib, local), latest_batch=recent_batch))
-            if p=='/api/meta':return self.send(200,{**lib.meta,'catalog_page_limits':CATALOG_PAGE_LIMITS,'catalog_version_filter':True,'playbooks':True,'production_integration':PRODUCTION_INTEGRATION,'public_checkpoint_pending_sync':pending})
+            if p=='/api/meta':
+                initial = {'initial_draft': draft.show(draft.read(), False)} if u.query == 'view=selection' else {}
+                return self.send(200, {**lib.meta, 'catalog_page_limits': CATALOG_PAGE_LIMITS, 'catalog_version_filter': True,
+                                       'playbooks': True, 'production_integration': PRODUCTION_INTEGRATION,
+                                       'public_checkpoint_pending_sync': pending, **initial})
             if p=='/api/draft':
                 selection = draft.read()
                 if u.query=='view=selection':
@@ -881,6 +1008,8 @@ class Handler(BaseHTTPRequestHandler):
                         or topic and topic not in TEXTBOOK_TOPIC.values()):
                     raise RequestError(400, '教材筛选条件无效')
                 return self.send(200, local.textbooks(page, q=q, scope=scope, topic=topic))
+            if p=='/api/preconfirmation' and u.query=='view=analysis':
+                return self.send(200, self.analysis_batch_preview(lib, draft, local, pending))
             if p=='/api/preconfirmation' and not u.query:
                 from grouped_acquisition import GROUP_SIZE, draft_group_window
 
@@ -888,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
                 window = None
                 if self.server.confirmation_enabled:
                     try:
-                        window = draft_group_window(self.server.path_workspace, choice, lib.by_id, lib.snapshot_id)
+                        window = draft_group_window(self.server.path_workspace, choice, lib.by_id, lib.snapshot_id, verify_bytes=False)
                     except (OSError, ValueError, KeyError, TypeError):
                         raise RequestError(409, '本组范围暂不可核，请从原组进度查看。', reason='group_window_changed') from None
                 group_id = window['saved_group_id'] if window else None
@@ -1028,27 +1157,39 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200,{**detail,**live,
                                       'baidu_share_links':lib.baidu_links(row),'project_entries':lib.project_entries(row)})
             if p=='/api/resources':
-                t=perf_counter(); raw=parse_qs(u.query,keep_blank_values=True,max_num_fields=len(DEFAULT)+2)
+                t=perf_counter(); raw=parse_qs(u.query,keep_blank_values=True,max_num_fields=len(DEFAULT)+3)
                 if any(len(v)!=1 for v in raw.values()):raise RequestError(400,'筛选参数重复')
                 requested_revision=raw.pop('draft_revision',[''])[0]
+                progress_mode = raw.pop('progress', [''])[0]
+                if progress_mode not in ('', 'defer', 'only'):
+                    raise RequestError(400, '进度查看方式无效')
                 if requested_revision and not re.fullmatch(r'[0-9]{1,18}',requested_revision):
                     raise RequestError(400,'清单版本无效')
                 f=filters({k:v[0] for k,v in raw.items()},lib);d=draft.read();selected=set(d['ids'])
                 rows,source_count,version_count,eligible_count,pending_count=self.server.snapshot.resource_matches(lib,f,selected)
                 page,cur,pages,limit=select_page(rows,f)
+                real_results = any(not row.get('demo') for row in page)
+                statuses = [transfer_fields(row) for row in page]
+                if real_results and progress_mode != 'defer':
+                    progress = self.server.snapshot.resource_progress(lib, local)
+                    pulse = progress.read()
+                    statuses = [progress.fields(row, pulse) for row in page]
+                if progress_mode == 'only':
+                    return self.send(200, {'snapshot_id':lib.snapshot_id, 'draft_revision':d['revision'], 'items': [
+                        {**{key: row[key] for key in ('id', 'display_id', 'article_key') if key in row}, **fields}
+                        for row, fields in zip(page, statuses, strict=True)]})
                 visible={r['id'] for r in page if not r.get('action_pending')}
                 all_rows=getattr(lib,'catalog_all',())
                 index_pending = (self.server.snapshot.resource_matches(lib,DEFAULT,set())[4] if all_rows else 0)
-                progress = self.server.snapshot.resource_progress(lib, local)
-                pulse = progress.read() if any(not row.get('demo') for row in page) else None
-                return self.send(200,{'items':[{**lib.summary(r),**(progress.fields(r,pulse) if pulse else {})} for r in page],'total':len(rows),'eligible':eligible_count,
+                return self.send(200,{'items':[{**lib.summary(row), **fields} for row, fields in zip(page, statuses, strict=True)],'total':len(rows),'eligible':eligible_count,
                     'source_total':source_count,'version_total':version_count,
                     'selection_pending':pending_count,
                     'page_selection_pending':sum(bool(r.get('action_pending')) for r in page),
                     'index_selection_pending':index_pending,'index_total':len(all_rows) if all_rows else len(lib.by_id),
                     'page':cur,'pages':pages,'limit':limit,'index_selectable':lib.requestable_count,'page_selectable':sum(requestable(r) for r in page),'max_draft_items':MAX_ID,
                     'draft':None if requested_revision==str(d['revision']) else draft.show(d,False),
-                    'hidden_selected':len(selected-visible),'query_ms':round((perf_counter()-t)*1000,3),'snapshot_id':lib.snapshot_id})
+                    'hidden_selected':len(selected-visible),'query_ms':round((perf_counter()-t)*1000,3),'snapshot_id':lib.snapshot_id,
+                    **({'progress_deferred': real_results} if progress_mode == 'defer' else {})})
         elif method=='POST' and p=='/api/confirm' and not u.query:
             return self.request_transfer_confirmation()
         elif method=='POST' and p=='/api/confirm/desktop' and not u.query:

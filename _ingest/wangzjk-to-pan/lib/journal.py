@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+from types import SimpleNamespace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -247,7 +248,7 @@ class Journal:
             raise JournalError("Resolved local path is outside the isolated branch") from None
         return path
 
-    def _read_json(self, path: Path) -> tuple[dict, bytes]:
+    def _read_json_bytes(self, path: Path) -> bytes:
         path = self._local(path)
         if not path.exists() or not stat.S_ISREG(path.stat().st_mode):
             raise JournalError("An existing regular JSON file is required")
@@ -256,6 +257,10 @@ class Journal:
         raw = path.read_bytes()
         if len(raw) > MAX_JSON_BYTES:
             raise JournalError("JSON evidence exceeds the bounded size")
+        return raw
+
+    def _read_json(self, path: Path) -> tuple[dict, bytes]:
+        raw = self._read_json_bytes(path)
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
         except (UnicodeError, json.JSONDecodeError):
@@ -291,10 +296,13 @@ class Journal:
         return "op-" + hashlib.sha256((account + "\0" + share).encode("utf-8")).hexdigest()
 
     def _load(self) -> dict:
+        return self._load_with_bytes()[0]
+
+    def _load_with_bytes(self) -> tuple[dict, bytes | None]:
         self._local(self.path)
         if not self.path.exists():
-            return {"schema": SCHEMA, "revision": 0, "target": None, "operations": {}}
-        data, _ = self._read_json(self.path)
+            return {"schema": SCHEMA, "revision": 0, "target": None, "operations": {}}, None
+        data, raw = self._read_json(self.path)
         if (data.get("schema") != SCHEMA or type(data.get("revision")) is not int
                 or data["revision"] < 0 or not isinstance(data.get("operations"), dict)
                 or "target" not in data):
@@ -322,7 +330,7 @@ class Journal:
                 raise JournalError("Unclaimed operation cannot have submission state")
             if operation["state"] == "prepared" and operation["ever_claimed"]:
                 raise JournalError("Claimed operation cannot be reset to prepared")
-        return data
+        return data, raw
 
     @contextmanager
     def _locked(self):
@@ -428,6 +436,56 @@ class Journal:
     def get(self, op_id: str) -> dict:
         """Read one checkpoint without writes."""
         return deepcopy(self._operation(self._load(), op_id))
+
+    def _catalog_file_stamp(self):
+        path = self._local(self.path)
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise JournalError("An existing regular JSON file is required")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    @contextmanager
+    def catalog_read_operations(self):
+        """Share one validated checkpoint within a single read-only catalog refresh."""
+        active = True
+        failure = None
+        state = None
+        stamp = None
+        expected = None
+
+        def get(op_id):
+            nonlocal failure, state, stamp, expected
+            if not active:
+                raise JournalError("Catalog journal read scope has closed")
+            if failure is not None:
+                raise failure
+            if state is None:
+                try:
+                    stamp = self._catalog_file_stamp()
+                    state, raw = self._load_with_bytes()
+                    if self._catalog_file_stamp() != stamp or (stamp is None) != (raw is None):
+                        raise JournalError("Journal changed during catalog verification")
+                    if raw is not None:
+                        expected = hashlib.sha256(raw).digest()
+                except (OSError, ValueError) as err:
+                    failure = err
+                    raise
+            return deepcopy(self._operation(state, op_id))
+
+        try:
+            yield SimpleNamespace(get=get, _check_evidence=self._check_evidence)
+        finally:
+            active = False
+        if failure is not None:
+            raise failure
+        if state is not None:
+            if (self._catalog_file_stamp() != stamp
+                    or expected is not None and hashlib.sha256(self._read_json_bytes(self.path)).digest() != expected
+                    or self._catalog_file_stamp() != stamp):
+                raise JournalError("Journal changed during catalog verification")
 
     def set_target(self, path: str, evidence_ref: str | Path) -> dict:
         """Bind an immutable, explicitly confirmed business root, never '/'."""

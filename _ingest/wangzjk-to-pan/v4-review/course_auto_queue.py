@@ -58,16 +58,21 @@ def matches_group_consumer(group, config):
     return "analysis_consumer" not in group or group["analysis_consumer"] == consumer_settings(config)
 
 
-def configured_group_ids(workspace, config):
-    """Follow only verified continuation records from the authorized group."""
+def configured_group_ids(workspace, config, *, include_mismatched_plans=False):
+    """Keep the legacy chain and add only explicitly confirmed, bound analysis batches."""
     groups = [config["group_id"]]
     successors = {}
+    planned = []
     for group_id in group_paths(workspace):
         try:
             record, _ = read_record(workspace, GROUPS, group_id)
             prior = record.get("prior_group_ref")
             if isinstance(prior, dict) and isinstance(prior.get("path"), str):
                 successors.setdefault(prior["path"], []).append(group_id)
+            if "analysis_plan" in record or "analysis_plan_ref" in record:
+                group, _ = bound_group(workspace, group_id)
+                if include_mismatched_plans or matches_group_consumer(group, config):
+                    planned.append(group_id)
         except PROOF_ERRORS:
             continue
     while following := successors.get(GROUPS + groups[-1] + ".json"):
@@ -83,7 +88,7 @@ def configured_group_ids(workspace, config):
         if len(verified) != 1 or verified[0] in groups:
             raise ValueError("原申请的后续取得组待核对")
         groups.append(verified[0])
-    return tuple(groups)
+    return tuple(dict.fromkeys(groups + planned))
 
 
 def verified_consumer(workspace, config):
@@ -103,7 +108,7 @@ def planned_group_consumer(workspace, prior_group_id):
     if prior_group_id is None:
         return None
     config = configuration(workspace)
-    if not config or prior_group_id not in configured_group_ids(workspace, config):
+    if not config or prior_group_id not in configured_group_ids(workspace, config, include_mismatched_plans=True):
         return None
     prior, _ = bound_group(workspace, prior_group_id)
     if not matches_group_consumer(prior, config):

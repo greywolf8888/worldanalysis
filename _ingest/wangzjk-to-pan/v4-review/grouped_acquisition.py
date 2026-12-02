@@ -16,6 +16,7 @@ from transfer_requests import (
 
 GROUP_ID = ACQUISITION_GROUP_ID
 GROUP_SIZE = 2
+MAX_ANALYSIS_BATCH = 6
 GROUPS = "_exchange/control/acquisition-groups/"
 INTAKES = "_exchange/codex/intake/"
 DRAFT_TAIL_FIELDS = ("prior_group_ref", "draft_order_sha256", "draft_adjacent_version_ids", "draft_offset")
@@ -37,12 +38,17 @@ def valid_analysis_consumer(consumer):
             and all(re.fullmatch(CONSUMER_SETTING, consumer[key]) for key in ("model", "reasoning_effort")))
 
 
-def group_identity(snapshot, revision, review_ids, versions, draft_tail=None, analysis_consumer=None):
+def group_identity(snapshot, revision, review_ids, versions, draft_tail=None, analysis_consumer=None,
+                   *, analysis_plan=None, analysis_plan_ref=None):
     identity = [snapshot, revision, review_ids, versions]
     if draft_tail:
         identity.append(draft_tail)
     if analysis_consumer is not None:
         identity.append({"analysis_consumer": analysis_consumer})
+    if analysis_plan is not None:
+        identity.append({"analysis_plan": analysis_plan})
+    if analysis_plan_ref is not None:
+        identity.append({"analysis_plan_ref": analysis_plan_ref})
     return "acquisition-group-" + digest(identity)[:40]
 
 
@@ -83,6 +89,79 @@ def draft_tail_binding(workspace, group):
     return tail
 
 
+def analysis_reviews(reviews, revision):
+    require(isinstance(reviews, list) and 1 <= len(reviews) <= MAX_ANALYSIS_BATCH
+            and all(isinstance(review, dict) and review.get("revision") == revision
+                    and review.get("order_mode") == "strict" and isinstance(review.get("items"), list)
+                    and len(review["items"]) == 1 and isinstance(review["items"][0], dict)
+                    and type(review["items"][0].get("item_rank")) is int and review["items"][0]["item_rank"] == 1
+                    for review in reviews), "批量分析清单中的项目或顺位无效。")
+    items = [review["items"][0] for review in reviews]
+    require(len({item["resource_version_id"] for item in items}) == len(items)
+            and len({(item["site_id"], item["article_id"]) for item in items}) == len(items)
+            and len({review["event_id"] for review in reviews}) == len(items),
+            "批量分析清单包含重复项目。")
+    return items
+
+
+def analysis_destination(plan):
+    destination = plan["confirmed_destination"]
+    intake = destination.get("intake_binding") if isinstance(destination, dict) else None
+    require(isinstance(destination, dict) and set(destination) == {"receive_target", "intake_binding"}
+            and isinstance(destination["receive_target"], str) and bool(destination["receive_target"])
+            and isinstance(intake, dict) and set(intake) == {"version_id", "root", "layout"}
+            and all(isinstance(value, str) and bool(value) for value in intake.values()),
+            "批量分析的原确认收件位置无效。")
+    return destination
+
+
+def analysis_plan_binding(workspace, group, tail):
+    if not any(key in group for key in ("analysis_plan", "analysis_plan_ref")):
+        return
+    require(valid_analysis_consumer(group.get("analysis_consumer")), "批量分析缺少原确认的分析配置。")
+    root = group
+    relative_offset = 0
+    if "analysis_plan_ref" in group:
+        ref = group["analysis_plan_ref"]
+        require("analysis_plan" not in group and tail is not None
+                and isinstance(ref, dict) and isinstance(ref.get("path"), str), "后组缺少批量分析的原确认记录。")
+        root_id = Path(ref["path"]).stem
+        require(GROUP_ID.fullmatch(root_id) and root_id != group["record_id"]
+                and ref["path"] == GROUPS + root_id + ".json", "后组的批量分析确认身份无效。")
+        raw_root, actual = read_record(workspace, GROUPS, root_id)
+        require(actual == ref and "analysis_plan" in raw_root and "analysis_plan_ref" not in raw_root,
+                "后组的批量分析确认已变化。")
+        root, _ = bound_group(workspace, root_id)
+        relative_offset = group["draft_offset"] - root.get("draft_offset", 0)
+        require(GROUP_SIZE <= relative_offset < MAX_ANALYSIS_BATCH and relative_offset % GROUP_SIZE == 0
+                and group["draft_revision"] == root["draft_revision"] and group["snapshot_id"] == root["snapshot_id"]
+                and group["analysis_consumer"] == root["analysis_consumer"], "后组与原批量分析顺位或模型不符。")
+        prior_ref = tail["prior_group_ref"]
+        if relative_offset == GROUP_SIZE:
+            require(prior_ref == ref, "后组没有承接本批第一组。")
+        else:
+            prior, _ = bound_group(workspace, Path(prior_ref["path"]).stem)
+            require(prior.get("analysis_plan_ref") == ref, "后组没有承接本批的原前组。")
+    plan = root["analysis_plan"]
+    require(isinstance(plan, dict) and set(plan) == {"reviews", "draft_order_sha256", "confirmed_destination"}
+            and isinstance(plan["draft_order_sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", plan["draft_order_sha256"])
+            and (tail is None or tail["draft_order_sha256"] == plan["draft_order_sha256"]),
+            "批量分析清单的确认顺序无效。")
+    reviews = plan["reviews"]
+    items = analysis_reviews(reviews, root["draft_revision"])
+    destination = analysis_destination(plan)
+    selected = items[relative_offset:relative_offset + GROUP_SIZE]
+    targets = reviews[relative_offset:relative_offset + GROUP_SIZE]
+    require(selected and len(selected) == len(group["requests"])
+            and group["resource_version_ids"] == [item["resource_version_id"] for item in selected]
+            and all(request["review_id"] == review["event_id"]
+                    and request["selection_sha256"] == review["selection_sha256"]
+                    and all(item.get(name) == value for name, value in request["items"][0].items())
+                    and all(request[key] == value for key, value in destination.items())
+                    for request, review, item in zip(group["requests"], targets, selected, strict=True)),
+            "实际取得组与本次原确认的项目或接收位置不符。")
+
+
 def bound_group(workspace, group_id):
     require(isinstance(group_id, str) and GROUP_ID.fullmatch(group_id), "取得组编号无效。")
     group, group_ref = read_record(workspace, GROUPS, group_id)
@@ -116,8 +195,10 @@ def bound_group(workspace, group_id):
     require("analysis_consumer" not in group or valid_analysis_consumer(consumer), "取得组的分析配置无效。")
     require(len(source_items) == len(requests)
             and group_id == group_identity(snapshot, revision, [r["review_id"] for r in requests],
-                                            versions, tail, consumer),
+                                            versions, tail, consumer, analysis_plan=group.get("analysis_plan"),
+                                            analysis_plan_ref=group.get("analysis_plan_ref")),
             "取得组的顺序或来源已变化。")
+    analysis_plan_binding(workspace, group, tail)
     return group, group_ref
 
 
@@ -132,7 +213,7 @@ def saved_group(workspace, draft_revision, resource_version_ids):
     return matches[0] if matches else None
 
 
-def draft_group_window(workspace, draft, rows, snapshot):
+def draft_group_window(workspace, draft, rows, snapshot, *, verify_bytes=True):
     """Advance only past an exact completed prefix, retaining each original request."""
     ids, revision = draft["ids"], draft["revision"]
     windows = [tuple(ids[offset:offset + GROUP_SIZE]) for offset in range(0, len(ids), GROUP_SIZE)]
@@ -179,7 +260,7 @@ def draft_group_window(workspace, draft, rows, snapshot):
                 for key, binding, request in zip(versions, identity, group["requests"], strict=True)):
             return window
         try:
-            status = group_status(workspace, group_id, verify_bytes=True)
+            status = group_status(workspace, group_id, verify_bytes=verify_bytes, include_batch=False)
         except PROOF_ERRORS:
             return window
         if status["processing_round_status"] != "finished" or status["next_group_eligible"] is not True:
@@ -196,10 +277,42 @@ def active_group_for(workspace, resource_version_ids):
     return None
 
 
-def groups_allow_submission(workspace):
-    prior = max((bound_group(workspace, group_id)[0] for group_id in group_paths(workspace)),
-                key=lambda group: (group["draft_revision"], group["observed_at"], group["record_id"]), default=None)
-    return prior is None or group_status(workspace, prior["record_id"], verify_bytes=True)["next_group_eligible"]
+def analysis_batch_tip(root, root_ref, groups):
+    members = [root, *(group for group, _ in groups if group.get("analysis_plan_ref") == root_ref)]
+    require(len({group.get("draft_offset", 0) for group in members}) == len(members),
+            "同一批量分析顺位有重复取得组。")
+    return max(members, key=lambda group: group.get("draft_offset", 0))
+
+
+def prepared_in_batch(root, tip):
+    return tip.get("draft_offset", 0) - root.get("draft_offset", 0) + len(tip["requests"])
+
+
+def groups_allow_submission(workspace, *, plan_ref=None, prior_ref=None, verify_bytes=True, preview_finished_ref=None):
+    groups = [bound_group(workspace, group_id) for group_id in group_paths(workspace)]
+    waiting = []
+    for root, ref in groups:
+        if "analysis_plan" not in root:
+            continue
+        tip = analysis_batch_tip(root, ref, groups)
+        if prepared_in_batch(root, tip) < len(root["analysis_plan"]["reviews"]):
+            actual_prior = next(saved for group, saved in groups if group["record_id"] == tip["record_id"])
+            waiting.append((ref, tip["record_id"], actual_prior))
+    if waiting:
+        return (len(waiting) == 1 and (waiting[0][0], waiting[0][2]) == (plan_ref, prior_ref)
+                and group_status(workspace, waiting[0][1], verify_bytes=verify_bytes,
+                                 include_batch=False)["next_group_eligible"])
+    if plan_ref is not None:
+        return False
+    latest = max(groups, key=lambda pair: (pair[0]["draft_revision"], pair[0].get("draft_offset", 0),
+                                          pair[0]["observed_at"], pair[0]["record_id"]), default=None)
+    if latest is None:
+        return True
+    prior, exact_ref = latest
+    if not verify_bytes and exact_ref == preview_finished_ref:
+        # The draft preview already checked completion against this exact record in the same read.
+        return True
+    return group_status(workspace, prior["record_id"], verify_bytes=verify_bytes, include_batch=False)["next_group_eligible"]
 
 
 def submitted_member(workspace, request, expected_ref):
@@ -225,7 +338,8 @@ def ensure_members(workspace, group):
         publish_submitted_request(workspace, request)
 
 
-def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None, draft_tail=None, analysis_consumer=None):
+def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None, draft_tail=None,
+                 analysis_consumer=None, analysis_plan=None, analysis_plan_ref=None):
     """Persist ownership and exact child requests before either child becomes visible."""
     require(isinstance(reviews, (tuple, list)) and 1 <= len(reviews) <= GROUP_SIZE and isinstance(snapshot_id, str)
             and re.fullmatch(r"[a-f0-9]{64}", snapshot_id)
@@ -244,13 +358,19 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
     require(len(set(versions)) == len(set(review_ids)) == len(items)
             and len({(item["site_id"], item["article_id"]) for item in items}) == len(items),
             "取得组内的资料须来自不同项目。")
-    group_id = group_identity(snapshot_id, revision, review_ids, versions, draft_tail, analysis_consumer)
+    group_id = group_identity(snapshot_id, revision, review_ids, versions, draft_tail, analysis_consumer,
+                              analysis_plan=analysis_plan, analysis_plan_ref=analysis_plan_ref)
     if previous := saved_group(workspace, revision, versions):
         require(previous == group_id, "取得组已存在，请从原申请继续。")
     else:
         require(active_group_for(workspace, versions) is None, "所选资料已有尚未结束的取得组。")
-        require(groups_allow_submission(workspace),
+        require(groups_allow_submission(workspace, plan_ref=analysis_plan_ref,
+                                        prior_ref=(draft_tail or {}).get("prior_group_ref")),
                 "请先完成前一组已收到的资料、独立验收和正式阅读核对。")
+        if analysis_plan is not None and draft_tail:
+            prior_id = Path(draft_tail["prior_group_ref"]["path"]).stem
+            require(group_status(workspace, prior_id, verify_bytes=True, include_batch=False)["next_group_eligible"],
+                    "原清单前组尚未完成正式核对。")
         requests = [prepare_request(workspace, review, snapshot_id, transport_first=True,
                                     acquisition_group_id=group_id, confirmed_destination=confirmed_destination)
                     for review in reviews]
@@ -263,13 +383,49 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
                   "request_refs": refs, "requests": requests, **(draft_tail or {})}
         if analysis_consumer is not None:
             record["analysis_consumer"] = dict(analysis_consumer)
+        if analysis_plan is not None:
+            record["analysis_plan"] = analysis_plan
+        if analysis_plan_ref is not None:
+            record["analysis_plan_ref"] = analysis_plan_ref
         if draft_tail:
             draft_tail_binding(workspace, record)
+        analysis_plan_binding(workspace, record, draft_tail)
         publish_record(workspace, GROUPS, group_id, record)
     group, _ = bound_group(workspace, group_id)
     ensure_members(workspace, group)
     return group_status(workspace, group_id)
 
+
+def submit_analysis_batch(workspace, reviews, snapshot_id, *, confirmed_destination, draft_tail,
+                          draft_order_sha256, analysis_consumer):
+    """Confirm all remaining reviews; install only the first transport group."""
+    require(isinstance(reviews, (list, tuple)) and bool(reviews) and valid_analysis_consumer(analysis_consumer),
+            "须有已核对的批量分析项目与分析配置。")
+    frozen = list(reviews)
+    analysis_reviews(frozen, frozen[0]["revision"])
+    plan = {"reviews": frozen, "draft_order_sha256": draft_order_sha256,
+            "confirmed_destination": confirmed_destination}
+    analysis_destination(plan)
+    return submit_group(workspace, frozen[:GROUP_SIZE], snapshot_id,
+                        confirmed_destination=confirmed_destination, draft_tail=draft_tail,
+                        analysis_consumer=analysis_consumer, analysis_plan=plan)
+
+
+def find_analysis_batch(workspace, revision, versions, *, draft_order_sha256=None):
+    if draft_order_sha256 is None:
+        return None
+    requested = list(versions)
+    matches = []
+    for group_id in group_paths(workspace):
+        root, ref = bound_group(workspace, group_id)
+        plan = root.get("analysis_plan")
+        if not plan or root["draft_revision"] != revision or plan["draft_order_sha256"] != draft_order_sha256:
+            continue
+        frozen = [review["items"][0]["resource_version_id"] for review in plan["reviews"]]
+        if frozen in (requested, requested[root.get("draft_offset", 0):]):
+            matches.append((root, ref))
+    require(len(matches) <= 1, "同次确认已有多个批量分析申请。")
+    return matches[0] if matches else None
 
 def dsh_backend(workspace):
     tools = str(Path(workspace) / "_tools")
@@ -318,8 +474,8 @@ def group_progress(workspace, group):
     return [member_progress(workspace, request, ref) for request, ref in pairs]
 
 
-def group_status(workspace, group_id, *, verify_bytes=False):
-    group, _ = bound_group(workspace, group_id)
+def group_status(workspace, group_id, *, verify_bytes=False, include_batch=True):
+    group, group_ref = bound_group(workspace, group_id)
     item_count = len(group["requests"])
     members = group_progress(workspace, group)
     counts = {key + "_count": sum(member[key] for member in members)
@@ -365,10 +521,24 @@ def group_status(workspace, group_id, *, verify_bytes=False):
         round_status = "repair_required"
     else:
         round_status = "in_progress"
-    return {"group_id": group_id, "observed_at": group["observed_at"], "state": state,
-            "item_count": item_count, **counts, "items": items,
-            "processing_round_status": round_status, "next_group_eligible": round_status == "finished"
-            and not any(item.get("continuation_paused") for item in items)}
+    result = {"group_id": group_id, "observed_at": group["observed_at"], "state": state,
+              "item_count": item_count, **counts, "items": items,
+              "processing_round_status": round_status, "next_group_eligible": round_status == "finished"
+              and not any(item.get("continuation_paused") for item in items)}
+    if include_batch and ("analysis_plan" in group or "analysis_plan_ref" in group):
+        root, root_ref = analysis_batch_root(workspace, group, group_ref)
+        groups = [bound_group(workspace, saved) for saved in group_paths(workspace)]
+        tip = analysis_batch_tip(root, root_ref, groups)
+        tip_id = tip["record_id"]
+        prepared = prepared_in_batch(root, tip)
+        planned = len(root["analysis_plan"]["reviews"])
+        tip_status = (result if tip_id == group_id else
+                      group_status(workspace, tip_id, verify_bytes=verify_bytes, include_batch=False))
+        result.update(analysis_batch_id=root["record_id"], analysis_batch_group_id=tip_id,
+                      planned_count=planned, prepared_count=prepared,
+                      analysis_batch_state="finished" if prepared == planned and tip_status["next_group_eligible"]
+                      else "in_progress")
+    return result
 
 
 def group_summaries(workspace):
@@ -467,12 +637,57 @@ def recover_group(server, workspace, draft, local, group, group_ref):
     return False
 
 
+def analysis_batch_root(workspace, group, group_ref):
+    if "analysis_plan" in group:
+        return group, group_ref
+    ref = group["analysis_plan_ref"]
+    return bound_group(workspace, Path(ref["path"]).stem)
+
+
+def recover_analysis_group(server, workspace, group, group_ref):
+    if not any(key in group for key in ("analysis_plan", "analysis_plan_ref")):
+        return False
+    root, ref = analysis_batch_root(workspace, group, group_ref)
+    plan = root["analysis_plan"]
+    start = prepared_in_batch(root, group)
+    reviews = plan["reviews"][start:start + GROUP_SIZE]
+    if not reviews:
+        return False
+    items = [review["items"][0] for review in reviews]
+    versions = [item["resource_version_id"] for item in items]
+    tail = {"prior_group_ref": group_ref, "draft_order_sha256": plan["draft_order_sha256"],
+            "draft_adjacent_version_ids": group["resource_version_ids"] + versions,
+            "draft_offset": root.get("draft_offset", 0) + start}
+    if existing := saved_group(workspace, root["draft_revision"], versions):
+        expected = group_identity(root["snapshot_id"], root["draft_revision"], [r["event_id"] for r in reviews],
+                                  versions, tail, root["analysis_consumer"], analysis_plan_ref=ref)
+        require(existing == expected, "原批量分析的后组出现另一份申请。")
+        return False
+    if (dsh_backend(workspace).transfer_policy().execution_route(workspace)["mode"] != "paused"
+            or not group_status(workspace, group["record_id"], include_batch=False)["next_group_eligible"]):
+        return False
+    library, _, _, pending = server.snapshot.get()
+    if pending:
+        return False
+    for item in items:
+        row = library.by_id.get(item["resource_version_id"], {})
+        if (row.get("demo") is True or row.get("action_pending")
+                or row.get("requestable", row.get("selectable")) is not True
+                or any(field not in row or row[field] != item[field] for field in SOURCE_FIELDS)):
+            return False
+    # submit_group rechecks the same prior from disk, including its full stable intake bytes.
+    submit_group(workspace, reviews, root["snapshot_id"], confirmed_destination=plan["confirmed_destination"],
+                 draft_tail=tail, analysis_consumer=root["analysis_consumer"], analysis_plan_ref=ref)
+    return True
+
+
 def recover_groups(server, workspace, draft, local):
     """Use the existing serial dispatcher and durable evidence to resume one action."""
     for group_id in group_paths(workspace):
         try:
             group, ref = bound_group(workspace, group_id)
-            if recover_group(server, workspace, draft, local, group, ref):
+            if (recover_group(server, workspace, draft, local, group, ref)
+                    or recover_analysis_group(server, workspace, group, ref)):
                 return True
         except PROOF_ERRORS:
             # The original records and any route ownership remain available for reconciliation.

@@ -1,5 +1,6 @@
 """Validate V4 handoff evidence and select work without changing course identity."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -757,11 +758,33 @@ def require_full_publication_scope(workspace, source, files, scope_status):
 
 
 def verify_intake_download(workspace, plan, item, intake):
+    return _verify_intake_download(workspace, plan, item, intake)
+
+
+@contextmanager
+def catalog_intake_verifier(workspace):
+    """Share read-only journal validation for one catalog projection."""
+    policy = run_path(str(v4_policy_path(workspace)))
+    journal = policy["Journal"](workspace / "_ingest/wangzjk-to-pan/state")
+    read_scope = getattr(journal, "catalog_read_operations", None)
+    if read_scope is None:
+        yield verify_intake_download
+        return
+    with read_scope() as read_only_journal:
+        def verify(candidate_workspace, plan, item, intake):
+            require(candidate_workspace == workspace, "教材目录的核验范围已变化")
+            return _verify_intake_download(workspace, plan, item, intake, journal=read_only_journal)
+
+        yield verify
+
+
+def _verify_intake_download(workspace, plan, item, intake, *, journal=None):
     reference = plan["confirmation_task_ref"]
     verifier, session = download_verifier(workspace, reference)
+    options = {"journal": journal} if journal is not None else {}
     result = verifier(workspace, authorization_ref=intake["download_authorization_ref"],
                       receipt_ref=intake["download_receipt_ref"], transfer_task_ref=reference,
-                      expected_session=session)
+                      expected_session=session, **options)
     observed = stable_download_files(result)
     require(observed and result["download_complete"] == intake["download_complete"]
             and result["queue_item_id"] == item["queue_item_id"]

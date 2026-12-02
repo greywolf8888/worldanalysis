@@ -71,6 +71,13 @@ def exact_analysis(project):
     return fields
 
 
+def transfer_fields(row):
+    if row.get('scope') != 'selected_roots_only':
+        return {}
+    transfer = {'verified': 'transferred_previously', 'recycled': 'recycled'}.get(row.get('status'))
+    return {'transfer_state': transfer} if transfer else {}
+
+
 def present_notes(roots):
     """Scan same-name entries beside the original or classified course folder."""
     notes = {}
@@ -151,11 +158,8 @@ class CatalogProgress:
             return self.last_index
 
     def fields(self, row, index, *, include_book=False):
-        state = row.get('status')
         scope = row.get('scope')
-        transfer = ({'verified': 'transferred_previously', 'recycled': 'recycled'}.get(state)
-                    if scope == 'selected_roots_only' else None)
-        result = {'transfer_state': transfer} if transfer else {}
+        result = transfer_fields(row)
         if row.get('action_pending') or row.get('demo'):
             return result
         _, exact, projects, names, roots, followups = index

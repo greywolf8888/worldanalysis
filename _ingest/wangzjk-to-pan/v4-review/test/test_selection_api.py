@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from catalog_model import Library, ORIGIN, Wangzjk
 from catalog_relations import CatalogRelations
 from catalog_semantics import CatalogStore
-from server import make_server
+from server import Handler, make_server
 
 
 class SharedSelectionTests(unittest.TestCase):
@@ -33,11 +33,13 @@ class SharedSelectionTests(unittest.TestCase):
                           'capacity-policy.json': {'minimum_free_bytes': 100_000_000_000}}, {})
         library = Library([source])
         library.snapshot_id = 'a'*64
+        library.meta = {}
         library.attach_catalog(CatalogStore(root/'catalog.sqlite3'), {})
         library.catalog_all = library.match({}, set())
         library.requestable_count = len(articles)
         progress = Mock()
         progress.read.return_value = {}
+        progress.fields.return_value = {}
         modules = patch.multiple('server', LocalProjection=Mock(), CatalogProgress=Mock(return_value=progress))
         modules.start()
         self.addCleanup(modules.stop)
@@ -61,6 +63,37 @@ class SharedSelectionTests(unittest.TestCase):
             return result.status, json.loads(result.read())
         finally:
             connection.close()
+
+    def test_catalog_can_paint_before_loading_verified_progress(self):
+        progress = Mock()
+        progress.fields.return_value = {'analysis_state':'queued'}
+        with patch.object(self.http.snapshot, 'resource_progress', return_value=progress) as projection:
+            code, meta = self.request('/api/meta?view=selection')
+            self.assertEqual((code, meta['initial_draft']['revision']), (200, 0))
+            code, initial = self.request('/api/resources?progress=defer&draft_revision=0')
+            self.assertEqual(code, 200)
+            self.assertTrue(initial['progress_deferred'])
+            self.assertNotIn('analysis_state', initial['items'][0])
+            projection.assert_not_called()
+            code, overlay = self.request('/api/resources?progress=only&draft_revision=0')
+            self.assertEqual(code, 200)
+            self.assertEqual(overlay['snapshot_id'], initial['snapshot_id'])
+            self.assertEqual([item['id'] for item in overlay['items']], [item['id'] for item in initial['items']])
+            self.assertTrue(all(item['analysis_state']=='queued' and 'title' not in item for item in overlay['items']))
+            projection.assert_called_once()
+
+    def test_cancelled_response_does_not_attempt_a_second_http_status(self):
+        request = object.__new__(Handler)
+        request.send_response = Mock()
+        request.send_header = Mock()
+        request.end_headers = Mock()
+        request.wfile = Mock()
+        request.wfile.write.side_effect = ConnectionAbortedError()
+        request.route = lambda method: request.send(200, {'items': []})
+        request.serve('GET')
+        request.send_response.assert_called_once_with(200)
+        request.wfile.write.assert_called_once()
+        self.assertTrue(request.close_connection)
 
     def test_retried_analysis_submission_does_not_duplicate_the_durable_event(self):
         endpoint = '/api/analysis-priority'
@@ -137,7 +170,6 @@ class SharedSelectionTests(unittest.TestCase):
                                  [row['id'] for row in punctuated[1]['items']])
 
     def test_playbooks_endpoint_is_read_only_and_leaves_unverified_index_empty(self):
-        self.http.snapshot.get()[0].meta = {}
         self.assertEqual(self.request('/api/meta')[1]['playbooks'], True)
         self.assertEqual(self.request('/api/playbooks'), (200, {'items': []}))
         self.assertEqual(self.request('/api/playbooks', {})[0], 404)

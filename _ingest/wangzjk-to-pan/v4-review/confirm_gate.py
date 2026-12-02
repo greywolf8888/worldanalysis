@@ -96,7 +96,7 @@ def inspect_for_original_executor(plan,auth_bytes,*,host_attestation_id=None,tru
             'execution_allowed':False,'confirmed_items':planned,'selected_bytes':cost,'ordered_items_sha256':context['ordered_items_sha256']}
 
 
-def readiness(library,bridge,draft):
+def readiness(library,bridge,draft, *, include_examples=True):
     ordered=[]
     for rank,k in enumerate(draft['ids'],1):
         r=library.by_id.get(k); bind=draft['bindings'].get(k); a=r or {}
@@ -108,10 +108,11 @@ def readiness(library,bridge,draft):
         if not a.get('selectable') and not has_bound_owner_share:why.append('NOT_ELIGIBLE_OR_PRIOR_RESERVATION')
         ordered.append({'item_rank':rank,'resource_version_id':k,'article_id':a.get('article_id'),'title':a.get('title'),'reasons':why,'range_manifest_ref':None,'range_total_bytes':None})
     examples=[]
-    for r in library.match({'order':'newest'},set()):
-        if len(examples)>=2:break
-        if (r.get('site_id')=='wangzjk.com' and r.get('published_at')=='2026-11-25' and r.get('selectable') is True and not r.get('operations') and r.get('weak_candidate_count')==0):
-            examples.append({'article_id':r['article_id'],'resource_version_id':r['id'],'title':r['title'],'url':r['url'],'state':'draft_candidate_only_no_live_preflight'})
+    if include_examples:
+        for r in library.match({'order':'newest'},set()):
+            if len(examples)>=2:break
+            if (r.get('site_id')=='wangzjk.com' and r.get('published_at')=='2026-11-25' and r.get('selectable') is True and not r.get('operations') and r.get('weak_candidate_count')==0):
+                examples.append({'article_id':r['article_id'],'resource_version_id':r['id'],'title':r['title'],'url':r['url'],'state':'draft_candidate_only_no_live_preflight'})
     return {'state':'await_verified_scope_and_user','snapshot_id':library.snapshot_id,'draft_revision':draft['revision'],
             'draft_order_sha256':digest([library.snapshot_id,draft['revision'],[(x['item_rank'],x['resource_version_id']) for x in ordered]]),
             'ordered_items':ordered,'eligible_for_confirmation':0,'actual_remaining_bytes':None,'minimum_free_bytes':getattr(library,'minimum_free_bytes',100_000_000_000),

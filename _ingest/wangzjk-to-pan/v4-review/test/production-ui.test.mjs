@@ -64,7 +64,7 @@ const delivered = (overrides = {}) => ({
 
 function texts(node) { return flatten(node).map(item => item.textContent); }
 
-function startup({panel='textbooks', production=true, priority=true, recoverScripts=false} = {}) {
+function startup({panel='textbooks', production=true, priority=true, recoverScripts=false, fetch} = {}) {
   const {get, el} = harness();
   const reads = [];
   const events = new Map();
@@ -73,7 +73,8 @@ function startup({panel='textbooks', production=true, priority=true, recoverScri
     textbookPanel:loadView('同版教材'), localPanel:loadView('进行中'), cleanupPanel:loadView('资料与空间'), preconfirmPanel() {},
   };
   const context = {
-    location:{search:'?panel='+panel, reload() { reads.push('reload'); }}, URLSearchParams, setTimeout, clearTimeout,
+    location:{search:'?panel='+panel, reload() { reads.push('reload'); }}, URLSearchParams, setTimeout, clearTimeout, fetch,
+    catalogFacets:{displayId:row=>row.display_id||row.article_key||row.id,statusText:row=>row.transfer_state||''},
     window:{addEventListener() {}, worldanalysisSelection:{subscribe() {}}},
     document:{getElementById:get, createElement:el, querySelectorAll:()=>[], addEventListener:(name,fn)=>events.set(name,fn),
       head:{append(script) {
@@ -88,8 +89,10 @@ function startup({panel='textbooks', production=true, priority=true, recoverScri
   };
   if (production) Object.assign(context, loaded);
   if (priority) context.window.worldanalysisAnalysisPriority = {open() {}};
-  runInNewContext(appScript, context);
-  return {get, reads, start:events.get('DOMContentLoaded')};
+  const catalog = runInNewContext(appScript+`\n({loadCatalogProgress,
+    current(result, token) { page = result; querySequence = token; }
+  })`, context);
+  return {get, reads, catalog, start:events.get('DOMContentLoaded')};
 }
 
 test('a loaded page starts directly and missing scripts retry only once in order', async () => {
@@ -116,6 +119,55 @@ test('a failed retry shows an actionable reload in each production view', async 
     reload.handlers.click();
     assert.deepEqual(page.reads, ['/production.js','reload']);
   }
+});
+
+test('deferred progress enriches the exact current card without changing its checked input', async () => {
+  let answer;
+  const requests=[];
+  const {get,catalog}=startup({fetch:async path=>{requests.push(path);const response=answer;return {ok:true,json:async()=>response};}});
+  const row={id:'rv_original',display_id:'card_original',article_key:'source_original'};
+  const page={snapshot_id:'current',items:[row]};
+  const state={textContent:''},checkbox={checked:true};
+  const tail={childElementCount:2,isConnected:true,querySelector:selector=>selector==='.card-state'?state:null};
+  const article={dataset:{version:'card_original'},querySelector:selector=>selector==='.card-tail'?tail:null,checkbox};
+  get('cards').append(article);
+  catalog.current(page,1);
+  const params=new URLSearchParams({q:'实收资料',progress:'defer'});
+  const controller=new AbortController();
+  answer={snapshot_id:'old',items:[{...row,transfer_state:'过期'}]};
+  await catalog.loadCatalogProgress(params,page,1,controller);
+  answer={snapshot_id:'current',items:[{...row,article_key:'source_other',transfer_state:'同名错误'}]};
+  await catalog.loadCatalogProgress(params,page,1,controller);
+  answer={snapshot_id:'current',draft_revision:1,items:[{...row,transfer_state:'旧选择'}]};
+  await catalog.loadCatalogProgress(new URLSearchParams({...Object.fromEntries(params),selected:'1'}),page,1,controller);
+  assert.equal(state.textContent,'');
+  answer={snapshot_id:'current',items:[{...row,transfer_state:'曾转存',analysis_state:'awaiting_acceptance'}]};
+  await catalog.loadCatalogProgress(params,page,1,controller);
+  assert.equal(state.textContent,'曾转存');
+  assert.equal(row.analysis_state,'awaiting_acceptance');
+  assert.equal(get('cards').children[0],article);
+  assert.equal(article.checkbox,checkbox);
+  assert.equal(checkbox.checked,true);
+  let releaseOld;
+  answer=new Promise(resolve=>{releaseOld=resolve;});
+  const stale=catalog.loadCatalogProgress(params,page,1,controller);
+  const nextRow={...row};
+  const nextPage={...page,items:[nextRow]},nextState={textContent:''},nextCheckbox={checked:false};
+  const nextTail={...tail,querySelector:selector=>selector==='.card-state'?nextState:null};
+  const nextArticle={...article,querySelector:selector=>selector==='.card-tail'?nextTail:null,checkbox:nextCheckbox};
+  get('cards').replaceChildren(nextArticle);
+  catalog.current(nextPage,2);
+  answer={snapshot_id:'current',items:[{...nextRow,transfer_state:'新页进度'}]};
+  await catalog.loadCatalogProgress(new URLSearchParams({q:'新搜索'}),nextPage,2,controller);
+  releaseOld({snapshot_id:'current',items:[{...row,transfer_state:'旧页面进度'}]});
+  await stale;
+  assert.equal(nextState.textContent,'新页进度');
+  assert.equal(state.textContent,'曾转存');
+  assert.equal(get('cards').children[0],nextArticle);
+  assert.equal(nextArticle.checkbox,nextCheckbox);
+  assert.equal(nextCheckbox.checked,false);
+  assert.equal(requests.length,6);
+  assert.ok(requests.every(path=>new URL(path,'http://local.test').searchParams.get('progress')==='only'));
 });
 
 function followProgressTimers() {
@@ -438,6 +490,81 @@ test('review progress keeps the last result read-only across failure and rejects
 const transferDestination = {cloud_parent:'/apps/confirmed',local_root:'G:/收件',proof:'0'.repeat(64)};
 const analysisSetup = {engine:'codex',model:'gpt-6.2-sol',reasoning_effort:'ultra',proof:'a'.repeat(64)};
 const setupLabel = '指定 Codex · Sol 6.2 · Ultra';
+const analysisBatchStatus = {
+  draft_revision:36,snapshot_id:'b'.repeat(64),maximum_group_items:2,destination:transferDestination,analysis_setup:analysisSetup,
+  platform_hold_present:true,
+  ordered_items:[{title:'已有项目'},{title:'余项甲'},{title:'余项乙'},{title:'余项丙'}],
+  group_window:{proof:'c'.repeat(64)},
+  analysis_batch:{proof:'d'.repeat(64),maximum_items:6,item_count:3,can_submit:true,
+    ordered_items:[{title:'余项甲'},{title:'余项乙'},{title:'余项丙'}]},
+};
+
+test('batch analysis confirms the full preview once and keeps current-group progress distinct', async () => {
+  const calls=[];
+  const groupId='acquisition-group-'+'a'.repeat(40);
+  const lastGroup='acquisition-group-'+'e'.repeat(40);
+  const timers=followProgressTimers();
+  let groupReads=0;
+  const report={group_id:groupId,analysis_batch_id:groupId,planned_count:3,state:'projects_received',
+    analysis_batch_state:'in_progress',analysis_batch_group_id:groupId,prepared_count:2,
+    processing_round_status:'finished',next_group_eligible:true,items:[{title:'余项甲'},{title:'余项乙'}]};
+  const {get,view}=harness(async (path,body)=>{
+    calls.push([path,body]);
+    if(path==='/api/preconfirmation?view=analysis')return analysisBatchStatus;
+    if(path==='/api/confirm')return report;
+    if(path==='/api/confirm?group_id='+groupId)return groupReads++===0?report:
+      {...report,analysis_batch_state:'finished',analysis_batch_group_id:lastGroup,prepared_count:3};
+    throw new Error('Unexpected request');
+  },timers);
+  await view.preconfirmPanel(undefined,{analysisBatch:true});
+  const area=get('preconfirm-body');
+  assert.deepEqual(calls,[['/api/preconfirmation?view=analysis',undefined]]);
+  assert.ok(texts(area).includes('3 项，分 2 组按顺序处理。'));
+  assert.ok(texts(area).includes('网盘已暂停。可以先保存安排，恢复后继续办理。'));
+  assert.ok(texts(area).includes(setupLabel));
+  assert.deepEqual(texts(area).filter(label=>label.startsWith('余项')),['余项甲','余项乙','余项丙']);
+  assert.ok(!texts(area).includes('已有项目'));
+  const action=flatten(area).find(node=>node.textContent==='确认安排 3 项');
+  await Promise.all([action.handlers.click(),action.handlers.click()]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ['/api/preconfirmation?view=analysis',null],['/api/confirm',{analysis_batch:true,expected_batch:'d'.repeat(64),grouped:true,
+      order_mode:'strict',transport_first:true,revision:36,snapshot_id:'b'.repeat(64),expected_destination:transferDestination.proof,
+      expected_analysis:analysisSetup.proof,expected_group:'c'.repeat(64)}],['/api/confirm?group_id='+groupId,null],
+  ]);
+  assert.ok(texts(area).includes('本次计划')&&texts(area).includes('本组项目'));
+  assert.ok(!texts(area).includes('下一组可继续，从转存清单查看'));
+  assert.ok(texts(area).includes('本次安排仍在处理中。'));
+  await timers.advance(3500);
+  assert.ok(texts(area).includes('本次安排已处理。'));
+  assert.ok(flatten(area).some(node=>node.textContent==='查看最新一组'&&node.href==='/?group='+lastGroup));
+  assert.equal(timers.pending.size,0);
+});
+
+test('an unknown batch write recovers only the same frozen batch and does not submit again', async () => {
+  const calls=[];
+  const original='acquisition-group-'+'a'.repeat(40),other='acquisition-group-'+'b'.repeat(40);
+  const originalPreview=analysisBatchStatus.analysis_batch;
+  const previews=[{...originalPreview},{...originalPreview,proof:'e'.repeat(64),existing_group_id:other},
+    {...originalPreview,existing_group_id:original}];
+  const {get,view}=harness(async (path,body)=>{
+    calls.push([path,body]);
+    if(path==='/api/preconfirmation?view=analysis')return {...analysisBatchStatus,analysis_batch:previews.shift()};
+    if(path==='/api/confirm?group_id='+original)return {group_id:original,state:'projects_delivered',items:[]};
+    throw new Error('Response lost');
+  });
+  await view.preconfirmPanel(undefined,{analysisBatch:true});
+  const area=get('preconfirm-body');
+  const action=flatten(area).find(node=>node.textContent==='确认安排 3 项');
+  await action.handlers.click();
+  assert.equal(action.disabled,true);
+  const recover=flatten(area).find(node=>node.textContent==='核对安排结果');
+  await recover.handlers.click();
+  assert.ok(texts(area).includes('尚未查到本次安排，请继续核对原结果。'));
+  await action.handlers.click();
+  await recover.handlers.click();
+  assert.deepEqual(calls.map(([path])=>path),['/api/preconfirmation?view=analysis','/api/confirm',
+    '/api/preconfirmation?view=analysis','/api/preconfirmation?view=analysis','/api/confirm?group_id='+original]);
+});
 
 test('one grouped confirmation uses the existing draft and follows the group by a read-only link', async () => {
   const groupId = 'acquisition-group-' + 'a'.repeat(40);

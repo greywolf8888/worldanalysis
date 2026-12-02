@@ -129,9 +129,11 @@ button.topic[aria-pressed="true"] small { color: inherit; }
 .bulk-options { padding: .25rem; min-width: 170px; }
 .bulk-options button { display: flex; justify-content: space-between; gap: 1rem; width: 100%; border-color: transparent; text-align: left; }
 .bulk-options small { font-variant-numeric: tabular-nums; color: var(--secondary); }
-.selection-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .55rem; margin-bottom: .42rem; }
-.selection-tools button { min-height: 32px; padding: .19rem .48rem; font-size: .8rem; }
-.selection-note { font-size: .83rem; color: var(--accent-dark); }
+.selection-tools { position: sticky; top: .5rem; z-index: 3; display: flex; align-items: center; flex-wrap: wrap; gap: .55rem .75rem; padding: .6rem .7rem; margin-bottom: .55rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--accent-wash); }
+.selection-note { margin-right: auto; color: var(--accent-dark); font-weight: 650; }
+.selection-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
+.selection-actions button { min-height: 32px; font-size: .8rem; }
+#batch-analysis-open { min-height: 40px; }
 .notice { padding: .55rem .68rem; border: 1px solid #e0b3a5; border-radius: var(--radius); color: var(--accent-dark); background: var(--accent-wash); }
 .error-line { margin-bottom: .55rem; }
 .empty { border-block: 1px solid var(--line); padding: 1.4rem .4rem; color: var(--secondary); }
@@ -313,6 +315,8 @@ button.quiet-button { color: var(--accent-dark); font-size: .83rem; }
 .source-list, .queued-review { margin: .4rem 0; padding-left: 1.25rem; }
 .queued-review li { padding: .4rem .1rem; border-bottom: 1px solid var(--soft-line); overflow-wrap: anywhere; }
 .queued-review li > .status-note { margin: .25rem 0 .4rem; }
+.analysis-batch-groups { display: grid; gap: .6rem; }
+.analysis-batch-groups h4 { margin: 0; font-size: .9rem; }
 .batch-folders { margin-block: .4rem .1rem; }
 .batch-folder { padding-block: .3rem; border-top: 1px solid var(--soft-line); }
 .batch-folder > .status-note { margin: .15rem 0; overflow-wrap: anywhere; }
@@ -394,6 +398,7 @@ button.quiet-button { color: var(--accent-dark); font-size: .83rem; }
   .platform-facets, .subcategory-facets { padding-top: .14rem; }
   #result-count { white-space: normal; }
   .results-actions { gap: .3rem; }
+  .selection-actions { order: 1; width: 100%; }
   .results-actions button, .results-actions summary { padding-inline: .43rem; }
   button.photo { flex-basis: 80px; }
   .list .card { grid-template-columns: 1fr; gap: .34rem; }

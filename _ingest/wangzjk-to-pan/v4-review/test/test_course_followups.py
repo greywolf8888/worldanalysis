@@ -14,10 +14,27 @@ WORKSPACE = REVIEW.parents[2]
 sys.path.insert(0, str(REVIEW))
 
 from catalog_model import compact, digest
-from course_followups import active_handoff, binding_for, related_followups, verified_bindings
+from course_followups import CourseFollowups, REGISTRY, active_handoff, binding_for, related_followups, verified_bindings
 
 
 class CourseFollowupsTest(unittest.TestCase):
+    def test_catalog_index_drops_if_registry_changes_during_download_verification(self):
+        with TemporaryDirectory(dir=WORKSPACE / '.runtime') as scratch:
+            self.workspace = Path(scratch).resolve()
+            self.write(REGISTRY, {'schema': 1, 'root': str(self.workspace / '分析目标下载地址'),
+                'v4_handoff': {'plans': {'plan': {}}, 'intakes': {'intake': {}}}})
+            followups = CourseFollowups(self.workspace)
+            registry = self.workspace / REGISTRY
+
+            def index_from_stale_registry(*args, **kwargs):
+                registry.write_bytes(registry.read_bytes() + b' ')
+                return {('catalog-item',): {'local_project_id': 'project'}}
+
+            with patch('course_followups.active_handoff', return_value={'loaded': True}), \
+                    patch('course_followups.verified_bindings', side_effect=index_from_stale_registry):
+                self.assertEqual(followups.read(), {})
+                self.assertIsNone(followups.stamp)
+
     def write(self, relative, value):
         path = self.workspace / relative
         path.parent.mkdir(parents=True, exist_ok=True)

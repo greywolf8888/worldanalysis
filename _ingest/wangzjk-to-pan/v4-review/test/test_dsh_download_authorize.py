@@ -104,6 +104,24 @@ class DownloadAuthorizeTest(unittest.TestCase):
         return producer.authorize('fixture-task', rank, self.operation, self.output, 'fixture-runner', None, sender,
                                   consent, direct_user_ref=direct_user_ref)
 
+    def test_catalog_journal_scope_validates_once_and_discards_changed_bytes(self):
+        expected = self.journal.get(self.operation)
+        with patch.object(self.journal, '_load_with_bytes', wraps=self.journal._load_with_bytes) as load:
+            with self.journal.catalog_read_operations() as catalog_journal:
+                catalog_journal.get(self.operation)['state'] = 'prepared'
+                self.assertEqual(catalog_journal.get(self.operation), expected)
+            self.assertEqual(load.call_count, 1)
+        with self.assertRaisesRegex(journal.JournalError, 'scope has closed'):
+            catalog_journal.get(self.operation)
+
+        stamp = self.journal._catalog_file_stamp()
+        with patch.object(self.journal, '_catalog_file_stamp', return_value=stamp):
+            with self.assertRaisesRegex(journal.JournalError, 'changed during catalog verification'):
+                with self.journal.catalog_read_operations() as current:
+                    self.assertEqual(current.get(self.operation), expected)
+                    raw = self.journal.path.read_bytes()
+                    self.journal.path.write_bytes(raw[:-1] + b' ')
+
     def test_affirmative_exact_scope_is_accepted_by_existing_download_verifier(self):
         operator = Mock(return_value=True)
         issued = self.authorize(operator)
