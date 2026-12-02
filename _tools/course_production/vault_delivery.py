@@ -97,6 +97,83 @@ def linked_originals(project, body):
     return references
 
 
+def _reader_binding(state):
+    if not state:
+        return None
+    try:
+        vault, target = destination(state["vault"], state["folder"])
+        entry = named_entry(target)
+        if Path(state["entry"]) == entry:
+            return vault, entry
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def preservation_state(project, state=None):
+    """Return only a verified current derivative, even if its formal reopen is pending."""
+    state = delivery(project) if state is None else state
+    binding = _reader_binding(state)
+    if not binding:
+        return None
+    vault, entry = binding
+    try:
+        digest = sha(entry)
+    except OSError:
+        return None
+    if digest == state["sha256"]:
+        return None
+    from preservation_delivery import installed_derivative
+
+    return installed_derivative(project.folder, vault, entry, state["sha256"], digest)
+
+
+def preservation_blocks_ordinary_install(project, state=None):
+    """Protect the tracked entry even when its current bytes cannot be verified."""
+    state = delivery(project) if state is None else state
+    binding = _reader_binding(state)
+    if not binding:
+        return False
+    vault, entry = binding
+    from preservation_delivery import INSTALL, SHA256, TRANSITION, digest_json
+
+    directory = local_child(project.ledger, "preservation")
+    for path in directory.glob(f"*/{INSTALL}"):
+        child = path.parent.name
+        if not SHA256.fullmatch(child):
+            continue
+        try:
+            proof_dir = local_child(directory, child)
+            record = read(local_child(proof_dir, INSTALL))
+            parent = record["parent_body_sha256"]
+            if (record.get("schema_version") != 1 or record.get("record_type") != "course_preservation_install"
+                    or Path(record["vault"]) != vault or Path(record["entry"]) != entry
+                    or record["derived_body_sha256"] != child or not SHA256.fullmatch(parent) or parent == child):
+                continue
+            if parent == state["sha256"]:
+                return True
+            replacement = record.get("replacement")
+            journal = local_child(proof_dir, TRANSITION)
+            if not replacement or not journal.is_file():
+                continue
+            transition = read(journal)
+            previous, next_state = transition["previous_delivery"], transition["next_delivery"]
+            previous_reader = transition["previous_reader_sha256"]
+            if (transition.get("schema_version") == 1
+                    and transition.get("record_type") == "course_preservation_transition"
+                    and state == previous and previous["sha256"] != parent
+                    and next_state["sha256"] == parent
+                    and next_state["folder"] == state["folder"]
+                    and Path(next_state["vault"]) == vault and Path(next_state["entry"]) == entry
+                    and SHA256.fullmatch(previous_reader)
+                    and previous_reader == replacement["previous_reader_sha256"]
+                    and SHA256.fullmatch(transition["previous_install_sha256"])
+                    and transition["install_sha256"] == digest_json(record)):
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return False
+
+
 def verify_installed(project, publication, state):
     _, target = destination(state["vault"], state["folder"])
     entry = Path(state["entry"])
@@ -186,6 +263,8 @@ def update_existing_folder(project, target, entry, current, old_sha, body, asset
 
 def install(project, publication, vault=None, folder=None, reviewed_previous=None):
     previous = delivery(project)
+    if preservation_blocks_ordinary_install(project, previous):
+        raise ValueError("正式入口使用独立保全版或正在保全换版，请沿原保全入口处理")
     if vault is None and previous is None:
         raise ValueError("首次交付请指定日常阅读所用的 Obsidian 库")
     vault, target = destination(vault or previous["vault"],
@@ -298,6 +377,14 @@ def automated_observation(project, publication, state, render_file):
 def delivery_status(project, publication, required=False):
     state = delivery(project)
     if state and state["sha256"] == publication["outputs"][ENTRY_PATH]:
+        if preserved := preservation_state(project, state):
+            reopened = preserved["status"] == "独立成品已重开"
+            if required and not reopened:
+                raise ValueError("保全版已安装，尚待正式同版重开核验")
+            return {"status": "已记录日常库重开" if reopened else "待在日常库重开",
+                    "entry": state["entry"], "uri": obsidian_uri(Path(state["entry"])),
+                    "sha256": preserved["derived_body_sha256"], "parent_sha256": state["sha256"],
+                    "method": "独立保全版正式阅读回证" if reopened else None, "preservation": preserved}
         try:
             entry = verify_installed(project, publication, state)
         except (OSError, ValueError) as error:

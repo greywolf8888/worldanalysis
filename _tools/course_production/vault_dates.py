@@ -73,7 +73,7 @@ def same_edition(package, vault, current=None):
             if not preservation:
                 return None
         observed = state.get("observation") or {}
-        if (any(observed.get(k) != state.get(k) for k in ("entry", "sha256", "installed_at"))
+        if not preservation and (any(observed.get(k) != state.get(k) for k in ("entry", "sha256", "installed_at"))
                 or observed.get("mode") != "preview"
                 or not all(observed.get(k) is True for k in ("reopened", "reached_bottom", "references_collapsed"))
                 or observed.get("visible_citations") is not False):
@@ -89,9 +89,10 @@ def same_edition(package, vault, current=None):
         if (len(check) != 1 or check[0].get("document_sha256") != parent or check[0].get("reachedBottom") is not True
                 or publication["obsidian"].get("companions", {}) != companions):
             return None
-        if observed.get("method") == "日常入口同版快照的 Obsidian 接口重开" and not observed.get("render_sha256"):
+        if (not preservation and observed.get("method") == "日常入口同版快照的 Obsidian 接口重开"
+                and not observed.get("render_sha256")):
             return None
-        if observed.get("render_sha256"):
+        if not preservation and observed.get("render_sha256"):
             render = local_child(package, f".course/work/日常库接口验收/{parent}.json")
             if sha(render) != observed["render_sha256"] or (companions and read(render).get("companions") != companions):
                 return None
@@ -99,7 +100,12 @@ def same_edition(package, vault, current=None):
         intake_digest = sha(intake)
         if publication["review"]["snapshot"]["evidence"]["ledger/intake.json"] != intake_digest:
             return None
-        relation = {"parent_sha256": parent, "preservation": preservation} if preservation else {}
+        relation = {}
+        if preservation:
+            from scope_review import publication_scope
+
+            relation = {"parent_sha256": parent, "preservation": preservation,
+                        "parent_scope_status": publication_scope(publication)["scope_status"]}
         return {"entry": locator["entry"], "sha256": digest, **relation,
                 "package": package, "publication": publication, "publication_path": publication_path,
                 "delivery_path": locator["delivery_path"], "intake_sha256": intake_digest}
@@ -119,6 +125,8 @@ def current_scope(package, vault, current):
     publication = edition["publication"]
     if edition.get("preservation"):
         result["preservation"] = edition["preservation"]
+        if edition["preservation"]["status"] != "独立成品已重开":
+            return result
     try:
         from scope_review import publication_scope
 
@@ -147,7 +155,7 @@ def analysis_update(edition, when, source, kind):
 
 def from_current_delivery(package, vault):
     edition = same_edition(package, vault)
-    if not edition:
+    if not edition or (edition.get("preservation") and edition["preservation"]["status"] != "独立成品已重开"):
         return None
     # A legacy re-open does not create an analysis-completion timestamp.
     update = analysis_update(edition, edition["publication"].get("analysis_completed_at"),
@@ -182,6 +190,13 @@ def from_batch(manifest, vault, sequence=None):
             continue
         edition = same_edition(row["package"], vault)
         if not edition:
+            continue
+        publication = row.get("publication") or {}
+        if "reader_sha256" in publication and publication["reader_sha256"] != edition["sha256"]:
+            continue
+        if edition.get("preservation") and (
+                edition["preservation"]["status"] != "独立成品已重开"
+                or publication.get("sha256") != edition["parent_sha256"]):
             continue
         update = analysis_update(edition, edition["publication"].get("analysis_completed_at"),
                                  edition["publication_path"], "新正文版次实质分析及正式同版重开")

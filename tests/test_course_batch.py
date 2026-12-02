@@ -234,6 +234,27 @@ class CourseBatchTest(unittest.TestCase):
         self.assertEqual(self.command("finish", self.state, 1, package), row)
         self.assertEqual(self.state.read_bytes(), saved)
 
+    def test_finish_preserved_reader_keeps_parent_and_actual_reader_as_distinct_editions(self):
+        source = self.source_folder("保全课件", "在位资料")
+        self.initialize()
+        package = self.root / "保全课程包"
+        self.command("claim", self.state, 1, package, "--course-folder", source.name)
+        _, _, state = self.existing_publication(source, package, folder=source.name, observed=False)
+        note = Path(state["entry"])
+        note.write_text("# 具名保全读者版\n", encoding="utf-8")
+        observed = {"status": "独立成品已接入，待原入口重开",
+                    "parent_body_sha256": state["sha256"], "derived_body_sha256": sha(note)}
+        with (patch("vault_delivery.preservation_blocks_ordinary_install", return_value=True),
+              patch("vault_delivery.preservation_state", return_value=observed)):
+            failure = self.command("finish", self.state, 1, package, success=False)
+            self.assertIn("尚待正式同版", failure)
+            observed["status"] = "独立成品已重开"
+            row = self.command("finish", self.state, 1, package)
+        self.assertEqual(row["publication"]["sha256"], state["sha256"])
+        self.assertEqual(row["publication"]["reader_sha256"], sha(note))
+        self.assertEqual(row["publication"]["entry"], str(note))
+        self.assertEqual(row["status"], batch.COMPLETE)
+
     def test_cannot_finish_into_wrong_vault_or_different_course_folder(self):
         source = self.source_folder("录课", "原片提示")
         self.initialize()

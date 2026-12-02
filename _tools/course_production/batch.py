@@ -246,7 +246,7 @@ def verify_identity(project, source, originals, row):
 def current_delivery(queue, project, folder, legacy_sha256=None):
     from acceptance import verify_publication
     from scope_review import publication_scope
-    from vault_delivery import delivery, delivery_status
+    from vault_delivery import delivery, delivery_status, preservation_blocks_ordinary_install
 
     publication = verify_publication(project, raw_verified=True)
     state = delivery(project)
@@ -258,13 +258,18 @@ def current_delivery(queue, project, folder, legacy_sha256=None):
     if publication["review"].get("schema") != 2 and state["sha256"] != legacy_sha256:
         raise ValueError("新增批次交付须通过当前来源覆盖验收，请按最新版流程复核")
     observed = state.get("observation")
-    if (not observed or any(observed.get(k) != state[k] for k in ("entry", "sha256", "installed_at"))
-            or observed.get("mode") != "preview"
-            or not all(observed.get(k) is True for k in ("reopened", "reached_bottom", "references_collapsed"))
-            or observed.get("visible_citations") is not False):
+    ordinary_reopen = (observed and all(observed.get(k) == state[k] for k in ("entry", "sha256", "installed_at"))
+                       and observed.get("mode") == "preview"
+                       and all(observed.get(k) is True for k in ("reopened", "reached_bottom", "references_collapsed"))
+                       and observed.get("visible_citations") is False)
+    if not ordinary_reopen and not preservation_blocks_ordinary_install(project, state):
         raise ValueError(f"日常库当前版本缺同入口重开记录 {expected}")
     verified = delivery_status(project, publication, required=True)
     result = {key: verified[key] for key in ("entry", "uri", "sha256", "method")}
+    if verified.get("preservation"):
+        result.update(sha256=state["sha256"], reader_sha256=verified["sha256"])
+    elif not ordinary_reopen:
+        raise ValueError(f"日常库当前版本缺同入口重开记录 {expected}")
     scope = publication_scope(publication)
     if scope["scope_status"] is None:
         from historical_companions import FIELD as HISTORICAL_ATTACHMENTS

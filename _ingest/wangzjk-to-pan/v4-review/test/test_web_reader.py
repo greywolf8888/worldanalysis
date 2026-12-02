@@ -1,4 +1,5 @@
 from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -90,4 +91,60 @@ class WebReaderTests(unittest.TestCase):
                 resolve_edition(local, self.root, "f" * 64)
             self.entry.write_bytes(b"new")
             with self.assertRaises(ValueError):
+                resolve_edition(local, self.root, self.edition.book)
+
+    def test_preserved_web_edition_requires_same_batch_and_formal_child_receipt_and_matching_assets(self):
+        def save(path, data):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        parent_body = "# Signed parent\n"
+        parent = self.digest(parent_body.encode("utf-8"))
+        child = self.edition.fingerprint
+        package = self.root / "整理结果/课程包"
+        ledger = package / ".course/ledger"
+        manifest_path = self.root / "整理结果/批次.json"
+        publication = {"entry": str(self.entry), "sha256": parent, "reader_sha256": child}
+        save(manifest_path, {"projects": [{"id": "course", "package": str(package), "publication": publication}]})
+        parent_only = "配套资料/仅父版.md"
+        save(ledger / f"publications/{parent}.json", {"schema": 1, "body": parent_body,
+            "review": {"snapshot": {"text_sha256": parent}}, "outputs": {**self.edition.assets, parent_only: "a" * 64}})
+        preserved = ledger / "preservation" / child
+        manifest = preserved / "独立成品清单.json"
+        save(manifest, {"parent_body_sha256": parent, "derived_body_sha256": child,
+                        "formal_entry": str(self.entry), "course_dir": self.root.name, "note": "课件/教材.md",
+                        "retained": {
+                            self.image_name: {"sha256": self.edition.assets[self.image_name], "role": "figure"},
+                            self.asset_name: {"sha256": self.edition.assets[self.asset_name], "role": "companion"},
+                        }})
+        save(preserved / "install.json", {"record_type": "course_preservation_install", "entry": str(self.entry),
+            "parent_body_sha256": parent, "derived_body_sha256": child, "manifest_sha256": self.digest(manifest.read_bytes())})
+        formal = preserved / "formal-reader.json"
+        save(formal, {"checks": [{"file": f"{self.root.name}/课件/教材.md", "document_sha256": child,
+                                  "mode": "preview", "reopened": True, "reachedBottom": True}]})
+        book = {"entry": str(self.entry), "current_sha256": child, "registered_sha256": parent,
+                "state": "registered_independent_derivative_matches",
+                "preservation": {"parent_body_sha256": parent, "derived_body_sha256": child,
+                                 "formal_reader_state": "verified"}}
+        local = Mock()
+        local.reader_data.return_value = {"projects": [{"textbook": book, "local_project_id": "course",
+                                                       "evidence": {"manifest": str(manifest_path)}}]}
+        local.project_view.return_value = {"web_book_id": self.edition.book, "obsidian_href": self.edition.href,
+            "title": self.edition.title, "textbook_integrity": "same_verified_independent_derivative"}
+        with patch("web_reader.reader_roots", return_value=[self.root]):
+            edition = resolve_edition(local, self.root, self.edition.book)
+            self.assertEqual(edition.assets, self.edition.assets)
+            companion, _ = web_read(local, self.root, "content", urlencode({
+                "book": self.edition.book, "edition": child, "companion": self.digest(self.asset_name.encode("utf-8")),
+            }))
+            self.assertEqual(companion["blocks"][0]["kind"], "table")
+            with self.assertRaisesRegex(ValueError, "不属于本版"):
+                asset_content(edition, self.digest(parent_only.encode("utf-8")))
+            save(manifest_path, {"projects": [{"id": "course", "package": str(package),
+                "publication": {**publication, "reader_sha256": "0" * 64}}]})
+            with self.assertRaisesRegex(ValueError, "暂不可读"):
+                resolve_edition(local, self.root, self.edition.book)
+            save(manifest_path, {"projects": [{"id": "course", "package": str(package), "publication": publication}]})
+            formal.unlink()
+            with self.assertRaisesRegex(ValueError, "暂不可读"):
                 resolve_edition(local, self.root, self.edition.book)

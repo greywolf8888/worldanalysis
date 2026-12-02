@@ -44,27 +44,60 @@ class Edition:
     assets: dict
 
 
+def preserved_assets(package, entry, parent, child, preservation):
+    if (not isinstance(child, str) or not HEX.fullmatch(child)
+            or preservation.get("parent_body_sha256") != parent
+            or preservation.get("derived_body_sha256") != child
+            or preservation.get("formal_reader_state") != "verified"):
+        raise ValueError("独立保全读本尚未正式核验。")
+    folder = package / ".course/ledger/preservation" / child
+    install = json.loads(checked_file(folder / "install.json", package, 128_000))
+    raw = checked_file(folder / "独立成品清单.json", package, 32_000_000)
+    manifest = json.loads(raw)
+    reader = json.loads(checked_file(folder / "formal-reader.json", package, 32_000_000))["checks"]
+    if (install.get("record_type") != "course_preservation_install"
+            or Path(install["entry"]) != entry or Path(manifest["formal_entry"]) != entry
+            or (install["parent_body_sha256"], install["derived_body_sha256"]) != (parent, child)
+            or (manifest["parent_body_sha256"], manifest["derived_body_sha256"]) != (parent, child)
+            or sha256(raw).hexdigest() != install["manifest_sha256"]
+            or len(reader) != 1 or reader[0].get("document_sha256") != child
+            or reader[0].get("file") != f"{Path(manifest['course_dir']).name}/{manifest['note']}"
+            or reader[0].get("reopened") is not True or reader[0].get("reachedBottom") is not True
+            or reader[0].get("mode") != "preview"
+            or not isinstance(manifest["retained"], dict)):
+        raise ValueError("独立保全读本的配套依据已变化。")
+    return manifest["retained"]
+
+
 def publication_assets(workspace, project, entry):
     book = project["textbook"]
     parent_hash = book.get("registered_sha256")
     if not isinstance(parent_hash, str) or not HEX.fullmatch(parent_hash):
-        return {}
+        return None
     results = workspace / "整理结果"
     manifest = Path(project["evidence"]["manifest"])
     snapshot = json.loads(checked_file(manifest, results, 32_000_000))
     rows = [row for row in snapshot["projects"] if row.get("id") == project["local_project_id"]]
     if len(rows) != 1:
-        return {}
+        return None
     row = rows[0]
     binding = row["publication"]
-    if binding.get("sha256") != parent_hash or Path(binding.get("entry", ".")) != entry:
-        return {}
-    receipt = Path(row["package"]) / ".course/ledger/publications" / (parent_hash + ".json")
+    child = book.get("current_sha256")
+    if (binding.get("sha256") != parent_hash or Path(binding.get("entry", ".")) != entry
+            or ("reader_sha256" in binding and binding["reader_sha256"] != child)):
+        return None
+    package = Path(row["package"])
+    receipt = package / ".course/ledger/publications" / (parent_hash + ".json")
     signed = json.loads(checked_file(receipt, results, 32_000_000))
     outputs = signed["outputs"]
     if (signed["schema"] != 1 or signed["review"]["snapshot"]["text_sha256"] != parent_hash
             or not isinstance(outputs, dict) or len(outputs) > 2000):
-        return {}
+        return None
+    retained = None
+    if book.get("state") == "registered_independent_derivative_matches":
+        if child == parent_hash or sha256(signed["body"].encode("utf-8")).hexdigest() != parent_hash:
+            return None
+        retained = preserved_assets(package, entry, parent_hash, child, book.get("preservation") or {})
     assets = {}
     for name, digest in outputs.items():
         relative = PurePosixPath(name)
@@ -75,6 +108,11 @@ def publication_assets(workspace, project, entry):
         image = relative.parts[:2] == ("课件", "原图") and relative.suffix.lower() in IMAGE_TYPES
         companion = relative.parts[0] == "配套资料" and relative.suffix.lower() in COMPANION_TYPES
         if image or companion:
+            if retained is not None:
+                approved = retained.get(name)
+                if (not isinstance(approved, dict) or approved.get("sha256") != digest
+                        or approved.get("role") != ("figure" if image else "companion")):
+                    continue
             assets[name] = digest
     return assets
 
@@ -101,8 +139,10 @@ def resolve_edition(local, workspace, book_id):
     try:
         assets = publication_assets(workspace, project, entry)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
-        assets = {}
-    return Edition(entry, view["title"], href, book_id, current, raw.decode("utf-8-sig"), assets)
+        assets = None
+    if assets is None and view.get("textbook_integrity") == "same_verified_independent_derivative":
+        raise ValueError("独立保全读本的配套依据暂不可读。")
+    return Edition(entry, view["title"], href, book_id, current, raw.decode("utf-8-sig"), assets or {})
 
 
 def relative_reference(target, from_companion):

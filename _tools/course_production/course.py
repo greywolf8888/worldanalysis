@@ -291,7 +291,10 @@ def accept(project, obsidian_exe):
     from batch import project_origin
     from handoff_order import require_full_publication_scope
     from media_inventory import verify_course_media
+    from vault_delivery import preservation_blocks_ordinary_install
 
+    if preservation_blocks_ordinary_install(project):
+        raise ValueError("正式入口已有保全版，请在独立课程包签收教学父版，再沿保全换版入口更新")
     body, figures, template, review = reviewed_preview(project)
     workspace = ROOT.parent.parent if ROOT.parent.name == ".runtime" else ROOT
     require_full_publication_scope(workspace, project_origin(project), read(project.intake)["sources"], review.get("scope_status"))
@@ -323,11 +326,15 @@ def run_obsidian(executable, *arguments):
 
 def verify_reader(project, publication, executable, *, refresh=True):
     from project import named_entry
-    from vault_delivery import RENDER_DIR, automated_observation, confirm, delivery, verify_installed
+    from vault_delivery import RENDER_DIR, automated_observation, confirm, delivery, preservation_state, verify_installed
 
     state = delivery(project)
     if not state:
         raise ValueError("请先交付到日常 Obsidian 阅读库")
+    if preservation_state(project, state):
+        from preservation_delivery import verify_installed_reader
+
+        return verify_installed_reader(project.folder, executable, refresh=refresh, already_locked=True)
     entry = verify_installed(project, publication, state)
     target = entry.parent.parent
     if entry != named_entry(target):

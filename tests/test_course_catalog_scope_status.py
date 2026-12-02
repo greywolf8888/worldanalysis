@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools/course_production"))
@@ -12,8 +13,10 @@ from project import CourseProject, ENTRY, named_entry, put, read, sha, write
 from scope_review import add_scope_summary, SCHEMA
 from source_coverage import CLAIMS_VERSION
 from vault_catalog import CATALOG, CATALOG_SOURCES, refresh_catalog
-from vault_dates import HISTORICAL_STATUS, UNBOUND_STATUS, UNCONFIRMED_STATUS
-from vault_delivery import confirm, install
+from library_quality import registered_publication
+from vault_dates import HISTORICAL_STATUS, UNBOUND_STATUS, UNCONFIRMED_STATUS, current_scope, same_edition
+from preservation_delivery import digest_json
+from vault_delivery import confirm, delivery_status, install, preservation_blocks_ordinary_install, preservation_state
 
 
 class ScopeCatalogTest(unittest.TestCase):
@@ -168,6 +171,87 @@ class ScopeCatalogTest(unittest.TestCase):
             target = unquote(line.split("](", 1)[1].split(")", 1)[0])
             self.assertTrue((self.catalog.parent / target).resolve().is_file())
         self.assertEqual(len(list(self.vault.rglob("*.md"))), 4)
+
+    def test_preservation_reopen_binds_visible_child_without_parent_formal_observation(self):
+        project, record, state = self.course("保全换版", "完整验收", confirmed=False)
+        entry = Path(state["entry"])
+        write(entry, record["body"] + "\n保全来源说明。\n")
+        child = sha(entry)
+        current = {entry.relative_to(self.vault).as_posix(): child}
+        row = self.row(1, project, state, "已验收")
+        proof = {"parent_body_sha256": state["sha256"], "derived_body_sha256": child, "source_storage": "原件保留"}
+
+        with (patch("preservation_delivery.installed_derivative", return_value={
+                **proof, "status": "独立成品已接入，待原入口重开"}),
+              patch("library_quality.bound_path", return_value=project.folder)):
+            self.assertEqual(same_edition(project.folder, self.vault)["sha256"], child)
+            self.assertEqual(current_scope(project.folder, self.vault, current)["status"], UNCONFIRMED_STATUS)
+            self.assertEqual(delivery_status(project, record)["status"], "待在日常库重开")
+            with self.assertRaisesRegex(ValueError, "保全版已安装"):
+                delivery_status(project, record, required=True)
+            self.assertEqual(registered_publication(row, self.root, self.vault)[2],
+                             "independent_derivative_awaiting_reopen")
+
+        with (patch("preservation_delivery.installed_derivative", return_value={
+                **proof, "status": "独立成品已重开"}),
+              patch("library_quality.bound_path", return_value=project.folder)):
+            self.assertEqual(current_scope(project.folder, self.vault, current)["status"], "完整验收")
+            self.assertEqual(delivery_status(project, record, required=True)["sha256"], child)
+            self.assertEqual(registered_publication(row, self.root, self.vault)[2], "verified_independent_derivative")
+            row["publication"]["sha256"] = "0" * 64
+            self.assertEqual(registered_publication(row, self.root, self.vault)[2], "different_bytes")
+
+    def test_ordinary_install_declines_recorded_derivative_even_without_full_readback(self):
+        project, record, state = self.course("保全入口", confirmed=False)
+        entry = Path(state["entry"])
+        write(entry, "# 当前保全正文\n")
+        child = sha(entry)
+        tracked = project.ledger / "preservation" / child / "install.json"
+        evidence = {"schema_version": 1, "record_type": "course_preservation_install",
+                    "vault": str(self.vault), "entry": str(entry), "derived_body_sha256": child,
+                    "parent_body_sha256": state["sha256"]}
+        put(tracked, evidence)
+        self.assertTrue(preservation_blocks_ordinary_install(project))
+        with self.assertRaisesRegex(ValueError, "原保全入口"):
+            install(project, record, reviewed_previous=child)
+        self.assertEqual(sha(entry), child)
+        write(entry, "# 用户编辑尚待核对\n")
+        self.assertTrue(preservation_blocks_ordinary_install(project))
+        self.assertIsNone(preservation_state(project))
+        entry.unlink()
+        self.assertTrue(preservation_blocks_ordinary_install(project))
+        self.assertIsNone(preservation_state(project))
+        for mismatch in ({"parent_body_sha256": "f" * 64}, {"entry": str(entry.with_name("另一课程.md"))},
+                         {"vault": str(self.root / "other-vault")}):
+            put(tracked, {**evidence, **mismatch})
+            self.assertFalse(preservation_blocks_ordinary_install(project))
+
+    def test_ordinary_install_guard_uses_valid_interrupted_replacement_pair(self):
+        project, record, state = self.course("保全断点", confirmed=False)
+        entry = Path(state["entry"])
+        child = "a" * 64
+        directory = project.ledger / "preservation" / child
+        install_path = directory / "install.json"
+        next_state = {**state, "sha256": "b" * 64}
+        previous_reader = "e" * 64
+        evidence = {"schema_version": 1, "record_type": "course_preservation_install",
+                    "vault": str(self.vault), "entry": str(entry), "derived_body_sha256": child,
+                    "parent_body_sha256": next_state["sha256"],
+                    "replacement": {"previous_reader_sha256": previous_reader}}
+        put(install_path, evidence)
+        journal = {"schema_version": 1, "record_type": "course_preservation_transition",
+                   "previous_reader_sha256": previous_reader, "previous_install_sha256": "c" * 64,
+                   "install_sha256": digest_json(evidence), "previous_delivery": state, "next_delivery": next_state}
+        self.assertNotEqual(sha(install_path), journal["install_sha256"])
+        self.assertFalse(preservation_blocks_ordinary_install(project))
+        put(directory / "transition.json", journal)
+        self.assertTrue(preservation_blocks_ordinary_install(project))
+        with self.assertRaisesRegex(ValueError, "原保全入口"):
+            install(project, record, reviewed_previous=sha(entry))
+        for mismatch in ({"install_sha256": sha(install_path)},
+                         {"previous_delivery": {**state, "entry": str(entry.with_name("另一课程.md"))}}):
+            put(directory / "transition.json", {**journal, **mismatch})
+            self.assertFalse(preservation_blocks_ordinary_install(project))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 PROJECTOR = run_path(str(HERE.parent / "_tools" / "v4-local-status-preservation.py"))
 CATEGORY_PROJECTS = PROJECTOR["category_projects"]
 MATCH_PROGRESS = PROJECTOR["match_progress"]
+PRESERVATION_STATE = PROJECTOR["preservation_state"]
 VERSION = "rv_" + "1" * 64
 OTHER_VERSION = "rv_" + "2" * 64
 PROJECT_NAME = "同名原项目"
@@ -103,6 +104,36 @@ class UnifiedIntakeProjectionTest(unittest.TestCase):
         self.assertNotIn("registry_category", project)
         self.assertEqual(project["textbook"]["state"], "registered_edition_matches")
         self.assertEqual(project["download"]["directory"], original.as_posix())
+
+    def test_replacement_projects_readable_child_without_copy_cleanup_or_stale_batch_binding(self):
+        project = self.project(f"{APPROVED}/{PROJECT_NAME}")
+        entry = Path(project["textbook"]["entry"])
+        parent = "7" * 64
+        package = self.results / "课程包"
+        records = package / ".course/ledger/preservation" / HASH
+        records.mkdir(parents=True)
+        install = {"parent_body_sha256": parent, "derived_body_sha256": HASH, "candidates": [],
+                   "replacement": {"previous_reader_sha256": "6" * 64, "staged_package": str(package)}}
+        (records / "install.json").write_text(json.dumps(install), encoding="utf-8")
+        for name in ("独立成品清单.json", "independent-review.json", "independent-reader.json", "formal-reader.json"):
+            (records / name).write_text("{}", encoding="utf-8")
+        book = {**project["textbook"], "state": "registered_edition_mismatch", "registered_sha256": parent}
+        row = {"status": "已验收", "scope_status": "完整验收", "publication": {"reader_sha256": HASH}}
+        edition = {"entry": entry.relative_to(self.vault).as_posix(), "sha256": HASH, "parent_sha256": parent,
+                   "parent_scope_status": "完整验收", "preservation": {
+                       "parent_body_sha256": parent, "derived_body_sha256": HASH, "status": "独立成品已重开",
+                       "source_storage": "原件保留"}}
+        with patch.dict(PRESERVATION_STATE.__globals__, formal_edition_reader=lambda: (lambda *args: edition)):
+            cleanup = PRESERVATION_STATE(row, book, self.vault, package)
+            self.assertEqual(book["state"], "registered_independent_derivative_matches")
+            self.assertEqual(book["preservation"]["formal_reader_state"], "verified")
+            self.assertEqual(cleanup["state"], "unknown")
+            self.assertNotIn("candidate", cleanup)
+            for invalid in ({"publication": {"reader_sha256": "5" * 64}}, {"scope_status": "配套待补"}):
+                with self.subTest(invalid=invalid):
+                    unverified = {**book, "state": "registered_edition_mismatch"}
+                    PRESERVATION_STATE({**row, **invalid}, unverified, self.vault, package)
+                    self.assertEqual(unverified["state"], "registered_edition_mismatch")
 
 
 if __name__ == "__main__":

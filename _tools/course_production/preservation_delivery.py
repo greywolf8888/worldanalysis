@@ -1,6 +1,6 @@
 """Install an independently reviewed portable edition at its existing reader entry."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import hashlib
 import json
@@ -9,13 +9,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 from course_companions import verify_published_companions
 from independent_facts import configured_reviewer
-from preservation import (MANIFEST, companion_proofs, file_identity, proved_file, reader_link_count,
-                          require_original_mp4_audio, restore_parent, retained_links, run_isolated_reader,
-                          utc_now, verify_stage, workspace_path)
-from project import copy_file, file_lock, local_child, named_entry, put, read, sha
+from preservation import (INLINE, MANIFEST, WIKI, companion_proofs, derive, file_identity, plain_link,
+                          proved_file, reader_link_count, require_original_mp4_audio, restore_parent,
+                          retained_links, run_isolated_reader, signed_parent, utc_now, verify_stage,
+                          workspace_path)
+from project import ENTRY, CourseProject, copy_file, file_lock, local_child, named_entry, put, read, sha
 
 
 LEDGER = ".course/ledger/preservation"
@@ -25,6 +28,12 @@ REVIEW = "independent-review.json"
 REVIEWER_READER = "independent-reader.json"
 INSTALL = "install.json"
 CLEANUP = "local-cleanup.json"
+TRANSITION = "transition.json"
+COMPLETED = "transition-complete.json"
+PREVIOUS_READER = "previous-reader.md"
+PARENT_FACTS = "parent-facts.json"
+PARENT_READER = "parent-isolated-reader.json"
+DELIVERY = ".course/ledger/obsidian-delivery.json"
 SHA256 = re.compile(r"[a-f0-9]{64}")
 CONFIRMED = ("only_provenance_changed", "all_figures", "all_retained_attachments",
              "no_source_media_dependency", "candidate_identity_checked")
@@ -36,7 +45,7 @@ def digest_json(value):
 
 
 def checkout_entry(package):
-    state = read(local_child(package, ".course/ledger/obsidian-delivery.json"))
+    state = read(local_child(package, DELIVERY))
     vault = Path(state["vault"]).resolve(strict=True)
     entry = named_entry(local_child(vault, state["folder"]))
     if str(entry) != state["entry"] or not entry.is_file():
@@ -152,12 +161,16 @@ def identity_matches(candidate, require_hash=False):
     return all(candidate.get(field) == value for field, value in visible.items())
 
 
-def prepare_plan(package, stage, review_path, workspace):
+def prepare_plan(package, stage, review_path, workspace, *, staged_package=None, previous_reader_sha256=None):
+    if staged_package is not None or previous_reader_sha256 is not None:
+        plan, _, _ = replacement_plan(package, stage, review_path, workspace, staged_package, previous_reader_sha256)
+        return plan
     state, vault, entry = checkout_entry(package)
     manifest_path = stage / MANIFEST
     manifest = course_from_manifest(manifest_path)
     actual = verify_stage(stage)
-    if (str(entry) != manifest["formal_entry"] or state["sha256"] != manifest["parent_body_sha256"]
+    if ("replacement" in manifest or str(entry) != manifest["formal_entry"]
+            or state["sha256"] != manifest["parent_body_sha256"]
             or manifest["note"] != entry.relative_to(entry.parent.parent).as_posix()):
         raise ValueError("成品与课程包和同名日常入口绑定不一致")
     if sha(local_child(package, ".course/ledger/intake.json")) != manifest["parent_intake_sha256"]:
@@ -172,7 +185,7 @@ def prepare_plan(package, stage, review_path, workspace):
     if independent_reader == stage / "Obsidian独立重开.json":
         raise ValueError("独立测试 Agent 须提供独立重开证据")
     check_signed_review(review_path, independent_reader, manifest, actual["manifest_sha256"],
-                        configured_reviewer(workspace=workspace))
+                        configured_reviewer())
     note = local_child(stage, f"{manifest['course_dir']}/{manifest['note']}")
     check_formal_assets(entry, manifest, note)
     candidates = candidate_specs(manifest, entry.parent.parent)
@@ -188,7 +201,213 @@ def prepare_plan(package, stage, review_path, workspace):
     return install, manifest_path, review_path, independent_reader, note
 
 
-def reviewed_install(package, stage, review, workspace):
+def replacement_plan(package, stage, review_path, workspace, staged_package, previous_reader_sha256):
+    from acceptance import verify_publication
+    from independent_facts import validate_independent_receipt
+    from scope_review import publication_scope
+
+    if staged_package is None or not isinstance(previous_reader_sha256, str) or not SHA256.fullmatch(previous_reader_sha256):
+        raise ValueError("保全换版须同时指定隔离课程包和当前已签读者版指纹")
+    workspace = workspace.resolve(strict=True)
+    project = CourseProject.open(workspace_path(workspace, package))
+    staged = CourseProject.open(workspace_path(workspace, staged_package))
+    stage = workspace_path(workspace, stage)
+    review_path = workspace_path(workspace, review_path)
+    state, vault, entry = checkout_entry(project.folder)
+    for path in (vault, entry):
+        workspace_path(workspace, path)
+    if (staged.folder.name != project.folder.name
+            or staged.folder.is_relative_to(project.folder) or project.folder.is_relative_to(staged.folder)
+            or stage.is_relative_to(project.folder) or stage.is_relative_to(vault)
+            or sha(local_child(staged.state, "project.json")) != sha(local_child(project.state, "project.json"))
+            or sha(staged.intake) != sha(project.intake)):
+        raise ValueError("隔离课程包须是当前项目和实收的独立同名快照")
+    manifest_path = local_child(stage, MANIFEST)
+    manifest = course_from_manifest(manifest_path)
+    checked = verify_stage(stage)
+    parent, child = manifest["parent_body_sha256"], manifest["derived_body_sha256"]
+    replacement = {"staged_package": str(staged.folder), "previous_reader_sha256": previous_reader_sha256}
+    if (manifest.get("replacement") != replacement or manifest["formal_entry"] != str(entry)
+            or manifest["note"] != entry.relative_to(entry.parent.parent).as_posix()
+            or manifest["parent_intake_sha256"] != sha(project.intake) or child == previous_reader_sha256
+            or manifest.get("deletion_authorization") is not None or manifest.get("executed_removals")
+            or any(source.get("proposed_removal") for source in manifest["source_videos"].values())):
+        raise ValueError("换版清单与原阅读入口、实收或旧读者版不一致，或包含原件退场")
+
+    tester = configured_reviewer()
+    staged_entry, body, publication, evidence = signed_parent(staged.folder, workspace, tester)
+    if (staged_entry.is_relative_to(vault) or staged_entry.is_relative_to(project.folder)
+            or staged_entry.name != entry.name or staged_entry.parent.parent.name != entry.parent.parent.name
+            or evidence != manifest["parent_evidence"] or sha(staged.entry) != parent
+            or publication_scope(publication)["scope_status"] is None
+            or manifest.get("preserved_scope_status") != publication.get("scope_status")
+            or manifest.get("preserved_scope_gaps", []) != publication.get("scope_gaps", [])
+            or verify_publication(staged) != publication):
+        raise ValueError("新教学父版须在独立与正式库分离的入口按当前范围具名验收")
+    facts = read(workspace_path(workspace, evidence["independent_review"]["path"]))
+    validate_independent_receipt(body, publication["review"], facts, expected_reviewer=tester)
+    for name, digest in publication["outputs"].items():
+        if name != ENTRY.as_posix() and sha(local_child(project.folder, name)) != digest:
+            raise ValueError(f"课程包保留件与新验收不同版 {name}")
+    independent_reader = workspace_path(workspace, read(review_path).get("reader", {}).get("path", ""))
+    if independent_reader == stage / "Obsidian独立重开.json":
+        raise ValueError("独立测试 Agent 须提供独立重开证据")
+    check_signed_review(review_path, independent_reader, manifest, checked["manifest_sha256"], tester)
+    note = local_child(stage, f"{manifest['course_dir']}/{manifest['note']}")
+    check_formal_assets(entry, manifest, note)
+    if verify_published_companions(entry.parent.parent, publication) != companion_proofs(manifest):
+        raise ValueError("正式阅读库保留配套与已签新父版不一致")
+    text = note.read_text(encoding="utf-8")
+    if any(urlsplit(plain_link(match["url"].split("|", 1)[0])).path.casefold().endswith(".mp4")
+           for pattern in (INLINE, WIKI) for match in pattern.finditer(text)):
+        raise ValueError("保全读者版不能包含 MP4 直链或内嵌原片")
+    record = {
+        "schema_version": 1, "record_type": "course_preservation_install", "vault": str(vault),
+        "entry": str(entry), "parent_body_sha256": parent, "derived_body_sha256": child,
+        "manifest_sha256": checked["manifest_sha256"], "review_sha256": sha(review_path),
+        "reader_sha256": sha(independent_reader), "candidates": [], "replacement": replacement,
+    }
+
+    directory = local_child(project.folder, f"{LEDGER}/{child}")
+    require_no_other_replacement(project.folder, child)
+    pending = local_child(directory, TRANSITION)
+    saved = read(pending) if pending.is_file() else None
+    old_body = local_child(directory, PREVIOUS_READER) if saved else entry
+    previous_state = saved["previous_delivery"] if saved else state
+    old_parent = previous_state["sha256"]
+    old_proofs = local_child(project.folder, f"{LEDGER}/{previous_reader_sha256}")
+    if ("publication_sha256" in previous_state or parent == old_parent
+            or (previous_state["vault"], previous_state["folder"], previous_state["entry"])
+            != (state["vault"], state["folder"], state["entry"])
+            or not (current := installed_derivative(project.folder, vault, entry, old_parent,
+                                                    previous_reader_sha256, reader_body=old_body))
+            or current["status"] != "独立成品已重开"):
+        raise ValueError("旧保全读者版缺少在位同版签收和正式重开")
+    old_manifest = read(local_child(old_proofs, MANIFEST))
+    old_publication_path = local_child(project.ledger, f"publications/{old_parent}.json")
+    old_publication = read(old_publication_path)
+    if (old_publication["outputs"][ENTRY.as_posix()] != old_parent
+            or hashlib.sha256(old_publication["body"].encode("utf-8")).hexdigest() != old_parent
+            or sha(old_publication_path) != old_manifest["parent_evidence"]["publication"]["sha256"]):
+        raise ValueError("旧教学父版与保全签收依据不一致")
+    old_changes = old_manifest["changes"]
+    changes = manifest["changes"]
+    if [row["source"] for row in changes] != [row["source"] for row in old_changes]:
+        raise ValueError("保全换版须保留原片来源索引的既有范围和顺序")
+    sources = {row["file"]: row for row in project.validate_raw()}
+    provenance = {row["source"]: row["dependency_evidence"] for row in changes}
+    if (derive(body, provenance, sources) != (text, changes)
+            or set(manifest["source_videos"]) != set(provenance)
+            or any(info["signed_intake_sha256"] != sources[name]["sha256"]
+                   for name, info in manifest["source_videos"].items())):
+        raise ValueError("读者版未按实收原片索引从新具名父版准确派生")
+    next_state = {**previous_state, "sha256": parent, "observation": None,
+                  "installed_at": saved["next_delivery"]["installed_at"] if saved else utc_now()}
+    transition = {
+        "schema_version": 1, "record_type": "course_preservation_transition",
+        "previous_reader_sha256": previous_reader_sha256,
+        "previous_install_sha256": sha(local_child(old_proofs, INSTALL)),
+        "install_sha256": digest_json(record), "previous_delivery": previous_state, "next_delivery": next_state,
+    }
+    observed = (sha(project.entry), sha(entry))
+    if saved and (saved != transition or state not in (previous_state, next_state)):
+        raise ValueError("保全换版恢复记录与正式状态不一致")
+    allowed = {(old_parent, previous_reader_sha256)}
+    if saved:
+        allowed.update(((parent, previous_reader_sha256), (parent, child)))
+    if observed not in allowed or (state == next_state and observed != (parent, child)):
+        raise ValueError("正式课程包或读者正文已变化，请保留现有编辑后重新对账")
+    if local_child(directory, COMPLETED).exists() and (
+            not saved or state != next_state or not completed_replacement(directory)):
+        raise ValueError("保全换版完成记录与实际过渡指纹冲突")
+    return (record, manifest_path, review_path, independent_reader, note), transition, evidence
+
+
+def completion_marker(directory):
+    return {"transition_sha256": sha(local_child(directory, TRANSITION))}
+
+
+def completed_replacement(directory):
+    path = local_child(directory, COMPLETED)
+    return path.is_file() and read(path) == completion_marker(directory)
+
+
+def require_no_other_replacement(package, child):
+    ledger = local_child(package, LEDGER)
+    for directory in ledger.iterdir():
+        if directory.name == child or not SHA256.fullmatch(directory.name):
+            continue
+        directory = local_child(ledger, directory.name)
+        if local_child(directory, TRANSITION).is_file() and not completed_replacement(directory):
+            raise ValueError("还有另一份保全换版待恢复，请沿原切换计划先完成对账")
+
+
+def archive_exact(source, target, fingerprint):
+    if target.exists() and sha(target) != fingerprint:
+        raise ValueError(f"换版证据与已有签收文件冲突 {target}")
+    copy_file(source, target, fingerprint)
+
+
+def install_replacement(package, stage, review, workspace, staged_package, previous_reader_sha256):
+    _, vault, entry = checkout_entry(package)
+    with file_lock(local_child(package, ".course/lock"), blocking=True):
+        with file_lock(local_child(vault, ".obsidian/worldanalysis-install.lock"), blocking=True):
+            plan, transition, evidence = replacement_plan(
+                package, stage, review, workspace, staged_package, previous_reader_sha256)
+            record, manifest, approval, reader, note = plan
+            if (record["vault"], record["entry"]) != (str(vault), str(entry)):
+                raise ValueError("加锁期间正式阅读入口已更改")
+            parent, child = record["parent_body_sha256"], record["derived_body_sha256"]
+            directory = local_child(package, f"{LEDGER}/{child}")
+            delivery_path = local_child(package, DELIVERY)
+            pending = local_child(directory, TRANSITION)
+            old_state = transition["previous_delivery"]
+            new_state = transition["next_delivery"]
+            for source, name, fingerprint in (
+                (manifest, MANIFEST, record["manifest_sha256"]),
+                (approval, REVIEW, record["review_sha256"]),
+                (reader, REVIEWER_READER, record["reader_sha256"]),
+                (Path(evidence["independent_review"]["path"]), PARENT_FACTS, evidence["independent_review"]["sha256"]),
+                (Path(evidence["reader"]["path"]), PARENT_READER, evidence["reader"]["sha256"]),
+            ):
+                archive_exact(source, local_child(directory, name), fingerprint)
+            install = local_child(directory, INSTALL)
+            if install.exists() and read(install) != record:
+                raise ValueError("同一派生正文已有不同安装记录")
+            put(install, record)
+            if not pending.is_file():
+                archive_exact(entry, local_child(directory, PREVIOUS_READER), previous_reader_sha256)
+                put(pending, transition)
+            project = CourseProject.open(package)
+            old_parent = old_state["sha256"]
+            source = evidence["publication"]
+            archive_exact(Path(source["path"]), local_child(project.ledger, f"publications/{parent}.json"), source["sha256"])
+            if sha(project.entry) not in (old_parent, parent) or sha(entry) not in (previous_reader_sha256, child):
+                raise ValueError("换版期间正式正文有新编辑，保留现场")
+            if read(delivery_path) not in (old_state, new_state):
+                raise ValueError("换版期间阅读库绑定已变化，保留现场")
+            copy_file(CourseProject.open(staged_package).entry, project.entry, parent)
+            # The only write to the live note is the reviewed, link-free reader text.
+            if sha(entry) not in (previous_reader_sha256, child):
+                raise ValueError("原子替换前正式读者正文已变化")
+            copy_file(note, entry, child)
+            if sha(entry) != child or read(delivery_path) not in (old_state, new_state):
+                raise ValueError("正式读者版或交付指针未能按计划读回")
+            put(delivery_path, new_state)
+            complete = local_child(directory, COMPLETED)
+            marker = completion_marker(directory)
+            if complete.is_file() and read(complete) != marker:
+                raise ValueError("保全换版完成记录与实际过渡指纹冲突")
+            put(complete, marker)
+    from vault_catalog import refresh_catalog
+
+    refresh_catalog(vault, packages=(package,))
+    return record
+
+
+def reviewed_install(package, stage, review, workspace, *, staged_package=None, previous_reader_sha256=None):
+    if staged_package is not None or previous_reader_sha256 is not None:
+        return install_replacement(package, stage, review, workspace, staged_package, previous_reader_sha256)
     state, vault, entry = checkout_entry(package)
     with file_lock(local_child(package, ".course/lock"), blocking=True):
         with file_lock(local_child(vault, ".obsidian/worldanalysis-install.lock"), blocking=True):
@@ -225,7 +444,7 @@ def reviewed_install(package, stage, review, workspace):
     return record
 
 
-def installed_derivative(package, vault, entry, parent, child):
+def installed_derivative(package, vault, entry, parent, child, *, reader_body=None):
     """Describe current storage only if the exact installed edition and evidence still agree."""
     if not SHA256.fullmatch(child):
         return None
@@ -242,20 +461,40 @@ def installed_derivative(package, vault, entry, parent, child):
         if sha(review) != install["review_sha256"] or sha(reader) != install["reader_sha256"]:
             return None
         check_signed_review(review, reader, manifest, install["manifest_sha256"], manifest.get("reviewer_thread_id"))
-        check_formal_assets(entry, manifest, entry)
+        check_formal_assets(entry, manifest, reader_body or entry)
         check_parent_companions(package, entry, manifest)
         if sha(local_child(package, ".course/ledger/intake.json")) != manifest["parent_intake_sha256"]:
-            return None
-        candidate = candidate_specs(manifest, entry.parent.parent)[0]
-        if install.get("candidates") != [candidate]:
             return None
         formal_reader = local_child(directory, FORMAL_READER)
         if formal_reader.is_file():
             check_reader(formal_reader, manifest)
-        after_removal = local_child(directory, POST_CLEANUP_READER)
-        if after_removal.is_file():
-            check_reader(after_removal, manifest)
-        status = original_storage(directory, install, candidate, formal_reader, after_removal)
+        if replacement := manifest.get("replacement"):
+            transition = read(local_child(directory, TRANSITION))
+            evidence = manifest["parent_evidence"]
+            publication = local_child(package, f".course/ledger/publications/{parent}.json")
+            if (install.get("replacement") != replacement or install.get("candidates") != []
+                    or not completed_replacement(directory)
+                    or transition.get("schema_version") != 1
+                    or transition.get("record_type") != "course_preservation_transition"
+                    or transition.get("previous_reader_sha256") != replacement["previous_reader_sha256"]
+                    or transition.get("install_sha256") != digest_json(install)
+                    or transition["next_delivery"]["sha256"] != parent
+                    or sha(local_child(directory, PREVIOUS_READER)) != replacement["previous_reader_sha256"]
+                    or sha(local_child(package, f"{LEDGER}/{replacement['previous_reader_sha256']}/{INSTALL}"))
+                    != transition["previous_install_sha256"]
+                    or sha(publication) != evidence["publication"]["sha256"]
+                    or sha(local_child(directory, PARENT_FACTS)) != evidence["independent_review"]["sha256"]
+                    or sha(local_child(directory, PARENT_READER)) != evidence["reader"]["sha256"]):
+                return None
+            status = "原件保留"
+        else:
+            candidate = candidate_specs(manifest, entry.parent.parent)[0]
+            if "replacement" in install or install.get("candidates") != [candidate]:
+                return None
+            after_removal = local_child(directory, POST_CLEANUP_READER)
+            if after_removal.is_file():
+                check_reader(after_removal, manifest)
+            status = original_storage(directory, install, candidate, formal_reader, after_removal)
         return {"status": "独立成品已重开" if formal_reader.is_file() else "独立成品已接入，待原入口重开",
                 "source_storage": status, "parent_body_sha256": parent, "derived_body_sha256": child}
     except (OSError, ValueError, TypeError, KeyError, StopIteration):
@@ -324,6 +563,8 @@ def cleanup_plan(package):
         raise ValueError("需要在位的已独立签收派生版")
     directory = local_child(package, f"{LEDGER}/{child}")
     install = read(local_child(directory, INSTALL))
+    if not install["candidates"]:
+        raise ValueError("当前教材未登记原件退场对象")
     reader = local_child(directory, FORMAL_READER)
     if not reader.is_file():
         raise ValueError("先完成正式同名日常入口重开")
@@ -496,6 +737,8 @@ def reconcile_cleanup(package):
     directory = local_child(package, f"{LEDGER}/{child}")
     attempt = local_child(directory, CLEANUP)
     install = read(local_child(directory, INSTALL))
+    if not install["candidates"]:
+        raise ValueError("当前教材未登记原件退场对象")
     candidate = install["candidates"][0]
     path = Path(candidate["path"])
     present = not path_absent(path)
@@ -505,27 +748,30 @@ def reconcile_cleanup(package):
             "checked_at": utc_now()}
 
 
-def verify_installed_reader(package, executable):
-    state, vault, entry = checkout_entry(package)
-    child = sha(entry)
-    if not installed_derivative(package, vault, entry, state["sha256"], child):
-        raise ValueError("尚未安装当前已指定独立签收的成品")
-    directory = local_child(package, f"{LEDGER}/{child}")
-    manifest = course_from_manifest(local_child(directory, MANIFEST))
-    with file_lock(local_child(package, ".course/lock"), blocking=True):
+def verify_installed_reader(package, executable, *, refresh=True, already_locked=False):
+    guard = nullcontext() if already_locked else file_lock(local_child(package, ".course/lock"), blocking=True)
+    with guard:
+        state, vault, entry = checkout_entry(package)
+        child = sha(entry)
         current = installed_derivative(package, vault, entry, state["sha256"], child)
         if not current:
-            raise ValueError("正式教材或清理状态并发变化，请重新读取")
+            raise ValueError("尚未安装当前已指定独立签收的成品")
+        directory = local_child(package, f"{LEDGER}/{child}")
+        manifest = course_from_manifest(local_child(directory, MANIFEST))
         receipt_name = POST_CLEANUP_READER if current["source_storage"].startswith("指定原件副本已主动清理") else FORMAL_READER
         receipt = local_child(directory, receipt_name)
         if not receipt.is_file():
-            run_isolated_reader(entry.parent.parent, manifest, receipt, executable)
-            check_reader(receipt, manifest)
-            if sha(entry) != child:
-                raise ValueError("Obsidian 重开期间正式教材内容改变")
-    from vault_catalog import refresh_catalog
+            with TemporaryDirectory(prefix=".reader-", dir=directory) as scratch:
+                temporary_receipt = Path(scratch) / receipt_name
+                run_isolated_reader(entry.parent.parent, manifest, temporary_receipt, executable)
+                check_reader(temporary_receipt, manifest)
+                if sha(entry) != child or read(local_child(package, DELIVERY)) != state:
+                    raise ValueError("Obsidian 重开期间正式教材或阅读库绑定改变")
+                archive_exact(temporary_receipt, receipt, sha(temporary_receipt))
+    if refresh:
+        from vault_catalog import refresh_catalog
 
-    refresh_catalog(vault, packages=(package,))
+        refresh_catalog(vault, packages=(package,))
     return installed_derivative(package, vault, entry, state["sha256"], child)
 
 
@@ -536,6 +782,8 @@ def main():
         sub = commands.add_parser(name)
         for arg in ("workspace", "package", "stage", "review"):
             sub.add_argument(arg, type=Path)
+        sub.add_argument("--staged-package", type=Path)
+        sub.add_argument("--previous-reader-sha256")
     reopen = commands.add_parser("verify-installed-reader")
     reopen.add_argument("workspace", type=Path)
     reopen.add_argument("package", type=Path)
@@ -561,12 +809,14 @@ def main():
         else:
             stage = workspace_path(workspace, args.stage)
             review = workspace_path(workspace, args.review)
+            replacement = {"staged_package": args.staged_package,
+                           "previous_reader_sha256": args.previous_reader_sha256}
             if args.action == "plan":
-                install, *_ = prepare_plan(package, stage, review, workspace)
+                install, *_ = prepare_plan(package, stage, review, workspace, **replacement)
                 result = {**install, "install_sha256": digest_json(install), "state": "待正式安装",
                           "changed": False, "deleted": False}
             else:
-                result = reviewed_install(package, stage, review, workspace)
+                result = reviewed_install(package, stage, review, workspace, **replacement)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:

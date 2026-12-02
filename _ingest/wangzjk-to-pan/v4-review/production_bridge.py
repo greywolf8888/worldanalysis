@@ -666,6 +666,7 @@ class LocalProjection:
             completion.pop('cleanup', None)
         web_reader_id = (sha256(href.encode('utf-8')).hexdigest()
                          if href and integrity in ('same_registered_bytes', 'same_verified_independent_derivative')
+                         and (integrity == 'same_registered_bytes' or preservation['formal_reader_state'] == 'verified')
                          and completion.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')
                          else None)
         return {'project_id':p.get('local_project_id'),'title':safe_text(p.get('title'),500),'category':p.get('category'),'sequence':p.get('sequence'),

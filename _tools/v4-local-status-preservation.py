@@ -184,7 +184,8 @@ def note_state(row, vault, folder, *, version=None):
                 "relation": "same_source_reuse" if reuse else "own", "current_sha256": None}
     observed = checked_hash(entry)
     expected = digest(publication.get("sha256")) if entry == registered_entry else None
-    state = ("registered_edition_matches" if expected and observed == expected else
+    reader_agrees = "reader_sha256" not in publication or publication["reader_sha256"] == observed
+    state = ("registered_edition_matches" if expected and observed == expected and reader_agrees else
              "registered_edition_mismatch" if expected and observed else "edition_unverified")
     return {"state": state, "entry": entry.as_posix(), "relation": "same_source_reuse" if reuse else "own",
             "current_sha256": observed, "registered_sha256": expected}
@@ -240,6 +241,9 @@ def preservation_state(row, textbook, vault, package, *, version=None):
         return cleanup
     parent = textbook["registered_sha256"]
     child = textbook["current_sha256"]
+    publication = obj(row.get("publication"))
+    if "reader_sha256" in publication and publication["reader_sha256"] != child:
+        return cleanup
     entry = matching_note(textbook["entry"], vault, version=version)
     directory = safe_path(package / ".course/ledger/preservation" / child, package)
     install = file_evidence(directory / "install.json", directory) if directory else None
@@ -252,9 +256,12 @@ def preservation_state(row, textbook, vault, package, *, version=None):
         if ((edition.get("entry"), edition.get("parent_sha256"), edition.get("sha256")) != (relative, parent, child)
                 or (preservation.get("parent_body_sha256"), preservation.get("derived_body_sha256")) != (parent, child)):
             return cleanup
+        scope = row.get("scope_status") or obj(row.get("publication")).get("scope_status")
+        if scope and scope != edition.get("parent_scope_status"):
+            return cleanup
         status = preservation.get("status")
         storage = STORAGE_STATES.get(preservation.get("source_storage"))
-        if not storage or status not in ("独立成品已重开", "独立成品已接入，待原入口重开"):
+        if status not in ("独立成品已重开", "独立成品已接入，待原入口重开"):
             return cleanup
         record = obj(json.loads(atomic_read(Path(install), NOTE_LIMIT).decode("utf-8-sig")))
         proof_paths = {key: file_evidence(directory / name, directory) for key, name in (
@@ -263,17 +270,23 @@ def preservation_state(row, textbook, vault, package, *, version=None):
             ("cleanup", "local-cleanup.json"), ("post_cleanup_reader", "post-cleanup-reader.json"),
         )}
         candidates = record.get("candidates")
-        candidate = obj(candidates[0]) if isinstance(candidates, list) and len(candidates) == 1 else {}
-        candidate_path = safe_path(candidate.get("path"), entry.parent.parent / "原始资料")
-        if (not candidate_path or type(candidate.get("bytes")) is not int or candidate["bytes"] < 0
-                or (record.get("parent_body_sha256"), record.get("derived_body_sha256")) != (parent, child)
+        replacement = record.get("replacement")
+        if ((record.get("parent_body_sha256"), record.get("derived_body_sha256")) != (parent, child)
                 or not all(proof_paths[k] for k in ("manifest", "independent_review", "independent_reader"))
                 or (status == "独立成品已重开" and not proof_paths["formal_reader"])):
             return cleanup
-        state, physical, post_reader = storage
-        if state == "removed" and (not proof_paths["cleanup"] or not proof_paths["formal_reader"]
-                                   or (post_reader == "verified" and not proof_paths["post_cleanup_reader"])):
-            return cleanup
+        if replacement is not None:
+            if not isinstance(replacement, dict) or candidates != [] or preservation.get("source_storage") != "原件保留":
+                return cleanup
+        else:
+            candidate = obj(candidates[0]) if isinstance(candidates, list) and len(candidates) == 1 else {}
+            candidate_path = safe_path(candidate.get("path"), entry.parent.parent / "原始资料")
+            if not storage or not candidate_path or type(candidate.get("bytes")) is not int or candidate["bytes"] < 0:
+                return cleanup
+            state, physical, post_reader = storage
+            if state == "removed" and (not proof_paths["cleanup"] or not proof_paths["formal_reader"]
+                                       or (post_reader == "verified" and not proof_paths["post_cleanup_reader"])):
+                return cleanup
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, StopIteration):
         return cleanup
 
@@ -283,6 +296,8 @@ def preservation_state(row, textbook, vault, package, *, version=None):
                                 "parent_body_sha256": parent, "derived_body_sha256": child,
                                 "evidence": {"install": install, **{key: proof_paths[key] for key in (
                                     "manifest", "independent_review", "independent_reader", "formal_reader")}}}
+    if replacement is not None:
+        return cleanup
     return {"state": state, "physical_state": physical, "post_cleanup_reader_state": post_reader,
             "scope": "one_reading_vault_copy", "candidate": {"path": candidate_path.as_posix(), "bytes": candidate["bytes"]},
             "evidence": {"receipt": proof_paths["cleanup"],

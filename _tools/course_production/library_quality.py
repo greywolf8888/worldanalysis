@@ -82,13 +82,18 @@ def registered_publication(row, workspace, vault):
         if not entry.is_file():
             return entry, None, "missing"
         observed = sha(entry)
+        if "reader_sha256" in publication and publication["reader_sha256"] != observed:
+            return entry, observed, "different_bytes"
         if observed == publication.get("sha256"):
             return entry, observed, "same_registered_bytes"
         package = bound_path(workspace, row["package"], area="整理结果")
         from vault_dates import same_edition
 
         edition = same_edition(package, vault, {entry.relative_to(vault).as_posix(): observed})
-        if edition and edition.get("preservation"):
+        if (edition and edition.get("preservation") and edition["sha256"] == observed
+                and edition["parent_sha256"] == publication.get("sha256")):
+            if edition["preservation"]["status"] != "独立成品已重开":
+                return entry, observed, "independent_derivative_awaiting_reopen"
             return entry, observed, "verified_independent_derivative"
         return entry, observed, "different_bytes"
     except (OSError, ValueError, TypeError, KeyError):

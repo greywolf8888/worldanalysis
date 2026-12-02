@@ -374,6 +374,27 @@ def inspect_originals(original_input, project, course, sources, provenance, cand
     return results
 
 
+def replacement_target(package, staged_package, staged_note, workspace, previous):
+    from preservation_delivery import LEDGER, checkout_entry, installed_derivative
+
+    if not isinstance(previous, str) or not re.fullmatch(r"[a-f0-9]{64}", previous):
+        raise ValueError("保全换版须指定在位读者版的完整指纹")
+    state, vault, entry = checkout_entry(package)
+    if (not vault.is_relative_to(workspace)
+            or staged_package.is_relative_to(package) or package.is_relative_to(staged_package)
+            or staged_note.is_relative_to(vault) or staged_note.parent.parent.name != entry.parent.parent.name
+            or staged_note.name != entry.name):
+        raise ValueError("教学父版必须在独立课程包和隔离阅读库按同名项目签收")
+    for identity in ("project.json", "ledger/intake.json"):
+        if sha(local_child(package, f".course/{identity}")) != sha(local_child(staged_package, f".course/{identity}")):
+            raise ValueError("新教学父版没有沿用同一个项目和原实收台账")
+    current = installed_derivative(package, vault, entry, state["sha256"], previous)
+    if not current or current["status"] != "独立成品已重开":
+        raise ValueError("在位旧保全版或其正式重开回证未通过核对")
+    old_manifest = read(local_child(package, f"{LEDGER}/{previous}/{MANIFEST}"))
+    return entry, old_manifest
+
+
 def prepare(plan_path, output):
     plan = read(plan_path)
     if plan.get("schema_version") != SCHEMA:
@@ -383,8 +404,17 @@ def prepare(plan_path, output):
     if output.exists() or not output.parent.is_dir():
         raise ValueError("成品需要尚未使用的独立输出目录，且上级目录必须存在")
     package = workspace_path(workspace, plan["package"])
-    source = workspace_path(workspace, plan["manual_download"])
-    note, parent, record, evidence = signed_parent(package, workspace, plan["reviewer"])
+    staged = "staged_package" in plan or "previous_reader_sha256" in plan
+    if staged and not {"staged_package", "previous_reader_sha256"} <= plan.keys():
+        raise ValueError("保全换版须同时指定隔离父版课程包与在位读者版")
+    if staged:
+        from independent_facts import configured_reviewer
+
+        expected_reviewer = configured_reviewer()
+        if not expected_reviewer or plan["reviewer"] != expected_reviewer:
+            raise ValueError("保全换版须沿用当前指定的独立测试角色")
+    stage_package = workspace_path(workspace, plan["staged_package"]) if staged else package
+    note, parent, record, evidence = signed_parent(stage_package, workspace, plan["reviewer"])
     course = note.parent.parent
     provenance = plan["provenance_only"]
     candidates = plan["candidates"]
@@ -392,8 +422,24 @@ def prepare(plan_path, output):
     sources = {row["file"]: row for row in read(local_child(package, ".course/ledger/intake.json"))["sources"]}
     if not provenance or not (set(provenance) | attachments) <= sources.keys() or set(provenance) & attachments:
         raise ValueError("附件与原片出处须分别列出，且须见于正式实收清单")
-    for name in provenance:
-        require_original_mp4_audio(package, name, sources[name]["sha256"])
+    if staged:
+        formal_note, old_manifest = replacement_target(
+            package, stage_package, note, workspace, plan["previous_reader_sha256"])
+        if candidates or set(provenance) != set(old_manifest["source_videos"]):
+            raise ValueError("换版须沿用已签原片索引，清理另行申请")
+        originals = {}
+        for name, basis in provenance.items():
+            digest = sources[name]["sha256"]
+            if old_manifest["source_videos"][name]["signed_intake_sha256"] != digest:
+                raise ValueError(f"在位索引与原实收记录不一致 {name}")
+            originals[name] = {"state": "沿用已签来源索引", "signed_intake_sha256": digest,
+                               "provenance": basis, "copies": {}, "proposed_removal": None}
+    else:
+        formal_note = note
+        for name in provenance:
+            require_original_mp4_audio(package, name, sources[name]["sha256"])
+        source = workspace_path(workspace, plan["manual_download"])
+        originals = inspect_originals(source, package, course, sources, provenance, candidates)
     derived, changes = derive(parent, provenance, sources)
     relative_note = note.relative_to(course).as_posix()
     images = image_outputs(record)
@@ -407,13 +453,12 @@ def prepare(plan_path, output):
                     for name, digest in sorted(companions.items()))
     retained.update((f"原始资料/{name}", {"role": "attachment", **proved_file(
         local_child(course, f"原始资料/{name}"), sources[name]["sha256"])}) for name in sorted(attachments))
-    originals = inspect_originals(source, package, course, sources, provenance, candidates)
     # Unlinked intake files remain outside the isolated copy and outside cleanup authorization.
     others = sorted(sources.keys() - set(provenance) - attachments)
     course_dir = f"vault/{course.name}"
     manifest = {
         "schema_version": SCHEMA, "record_type": "course_preservation", "state": "等待独立签收",
-        "course_dir": course_dir, "note": relative_note, "formal_entry": str(note),
+        "course_dir": course_dir, "note": relative_note, "formal_entry": str(formal_note),
         "observed_at": utc_now(), "reviewer_thread_id": plan["reviewer"],
         "parent_body_sha256": text_sha(parent), "derived_body_sha256": text_sha(derived),
         "parent_evidence": evidence, "parent_intake_sha256": sha(local_child(package, ".course/ledger/intake.json")),
@@ -422,9 +467,13 @@ def prepare(plan_path, output):
         "other_intake_files": {"state": "未进入本次清理范围", "paths": others},
         "deletion_authorization": None, "executed_removals": [],
     }
+    if staged:
+        manifest["replacement"] = {"staged_package": str(stage_package),
+                                   "previous_reader_sha256": plan["previous_reader_sha256"]}
     if companions:
         manifest["companion_links"] = sorted(name for name in links(course, note, derived) if name in companions)
-    if sha(note) != manifest["parent_body_sha256"]:
+    if (sha(note) != manifest["parent_body_sha256"]
+            or staged and sha(formal_note) != plan["previous_reader_sha256"]):
         raise ValueError("取证期间正式教材发生改动")
     with TemporaryDirectory(prefix=".preservation-", dir=output.parent) as temporary:
         stage = Path(temporary) / "edition"
@@ -444,7 +493,9 @@ def run_isolated_reader(course, manifest, receipt, executable):
     node = shutil.which("node")
     if not node:
         raise ValueError("需要可用的 Node.js")
-    env = {**os.environ, "OBSIDIAN_EXE": str(executable.resolve(strict=True))}
+    env = dict(os.environ)
+    if executable is not None:
+        env["OBSIDIAN_EXE"] = str(executable.resolve(strict=True))
     arguments = [node, str(Path(__file__).with_name("verify_obsidian.cjs")), "--installed",
                  str(course), manifest["note"], str(receipt)]
     companions = companion_proofs(manifest)
