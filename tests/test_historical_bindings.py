@@ -16,7 +16,7 @@ from project import put, read
 
 class HistoricalBindings(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory()
+        self.temp = TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(self.temp.cleanup)
         self.workspace = Path(self.temp.name).resolve()
         self.vault = self.workspace / "分析结果"
@@ -79,14 +79,19 @@ class HistoricalBindings(unittest.TestCase):
             with self.subTest(order=[row[0] for row in registrations]):
                 self.registry = registrations
                 self.assertEqual(history.read_historical_bindings(self.workspace)["entries"], expected)
+        self.registry = [self.registration("统一收件")]
+        self.assertEqual(history.read_historical_bindings(self.workspace)["entries"], [])
 
     def test_rebinding_preserves_recorded_category_and_identity(self):
         expected = history.read_historical_bindings(self.workspace)["entries"]
+        target = self.workspace / history.HISTORICAL_BINDINGS
+        original_receipt = target.read_bytes()
         self.registry.append(self.registration("统一收件"))
         outcome = history.store_historical_bindings(self.workspace, self.report)
         self.assertEqual(outcome["bound_now"], 4)
         self.assertEqual(outcome["rejected"], [])
         self.assertEqual(history.read_historical_bindings(self.workspace)["entries"], expected)
+        self.assertEqual(target.read_bytes(), original_receipt)
 
     def test_new_ambiguous_bindings_do_not_guess_from_registration_order(self):
         (self.workspace / history.HISTORICAL_BINDINGS).unlink()
@@ -94,6 +99,8 @@ class HistoricalBindings(unittest.TestCase):
         outcome = history.store_historical_bindings(self.workspace, self.report)
         self.assertEqual(outcome["bound_now"], 0)
         self.assertEqual(len(outcome["rejected"]), 4)
+        for item in outcome["rejected"]:
+            self.assertIn("多个分类", item["issue"])
         self.assertEqual(history.read_historical_bindings(self.workspace)["entries"], [])
 
     def test_unregistered_category_and_changed_edition_still_fail_validation(self):

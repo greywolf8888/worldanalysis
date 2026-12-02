@@ -287,6 +287,88 @@ $Rows[0] | ConvertTo-Json -Compress
     return _exact_transfer_fields(raw['values'])
 
 
+def _read_accessible_completed_rows(client, target):
+    """Read the signed client's completed tab and only its exact candidate rows."""
+    script = r'''$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$UI=[Windows.Automation.AutomationElement]
+$Scope=[Windows.Automation.TreeScope]::Descendants
+$Window=$UI::FromHandle([IntPtr]::new([long]$env:WA_CLIENT_WINDOW))
+$ProcessId=[int]$env:WA_CLIENT_PID
+if ($Window.Current.ProcessId -ne $ProcessId) {exit 3}
+function Text($Element) {
+    $Value=$null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$Value)) {
+        $Value.Current.Value
+    }
+    $Element.Current.Name
+    $Element.Current.HelpText
+}
+function Selected($Element) {
+    $Selection=$null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$Selection)) {
+        return $Selection.Current.IsSelected
+    }
+    $Toggle=$null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$Toggle)) {
+        return $Toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On
+    }
+    return $null
+}
+$Types=[Windows.Automation.ControlType]
+$TabTypes=[Windows.Automation.OrCondition]::new(
+    [Windows.Automation.PropertyCondition]::new($UI::ControlTypeProperty,$Types::TabItem),
+    [Windows.Automation.PropertyCondition]::new($UI::ControlTypeProperty,$Types::Button))
+$Tabs=@(foreach ($Tab in $Window.FindAll($Scope,$TabTypes)) {
+    if ($Tab.Current.ProcessId -eq $ProcessId -and $Tab.Current.Name -match '^(下载中|已完成)\s*(?:[（(]?\s*[0-9]+\s*[)）]?)?$') {
+        @{label=$Matches[1];selected=(Selected $Tab)}
+    }
+})
+$Done=@($Tabs | Where-Object {$_.label -eq '已完成'})
+$Active=@($Tabs | Where-Object {$_.label -eq '下载中'})
+if ($Done.Count -ne 1 -or $Active.Count -ne 1) {exit 3}
+$RowTypes=[Windows.Automation.OrCondition]::new(
+    [Windows.Automation.PropertyCondition]::new($UI::ControlTypeProperty,$Types::ListItem),
+    [Windows.Automation.PropertyCondition]::new($UI::ControlTypeProperty,$Types::DataItem))
+$Elements=$Window.FindAll($Scope,$RowTypes)
+if ($Elements.Count -gt 5000) {exit 3}
+$Rows=@(foreach ($Row in $Elements) {
+    if ($Row.Current.ProcessId -ne $ProcessId) {continue}
+    $Cells=$Row.FindAll($Scope,[Windows.Automation.Condition]::TrueCondition)
+    if ($Cells.Count -gt 64) {continue}
+    $Texts=@(Text $Row; foreach ($Cell in $Cells) {
+        if ($Cell.Current.ProcessId -eq $ProcessId) {Text $Cell}
+    }) | Where-Object {$_ -and $_.Length -le 1024} | Select-Object -Unique
+    $Paths=@($Texts | ForEach-Object {
+        ($_ -replace '^(下载位置|保存位置|本地路径|保存路径|存储位置)\s*[:：]\s*','').Trim().Replace('/','\')
+    })
+    if ($env:WA_COMPLETED_MOTHER -cin $Texts -or $env:WA_COMPLETED_PARENT -cin $Texts -or
+            $env:WA_COMPLETED_ABSOLUTE_PARENT -cin $Paths -or $env:WA_COMPLETED_ABSOLUTE_MOTHER -cin $Paths) {
+        @{values=@($Texts)}
+    }
+})
+if ($Rows.Count -gt 16) {exit 3}
+@{complete_selected=($Done[0].selected -eq $true -and $Active[0].selected -ne $true);rows=$Rows} |
+    ConvertTo-Json -Compress -Depth 5
+'''
+    environment = {key: value for key, value in os.environ.items() if key.lower() != 'psmodulepath'}
+    environment.update(WA_CLIENT_PID=str(client['pid']), WA_CLIENT_WINDOW=client['window'],
+                       WA_COMPLETED_MOTHER=target.name, WA_COMPLETED_PARENT=target.parent.name,
+                       WA_COMPLETED_ABSOLUTE_PARENT=str(PureWindowsPath(target.parent)),
+                       WA_COMPLETED_ABSOLUTE_MOTHER=str(PureWindowsPath(target)))
+    executable = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    try:
+        result = subprocess.run([str(executable), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+                                 '[Console]::OutputEncoding=[Text.Encoding]::UTF8\n' + script], env=environment,
+                                capture_output=True, timeout=5, check=False,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode == 0 and 0 < len(result.stdout) <= 65_536:
+            return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def _exact_transfer_fields(texts):
     states = {_VISIBLE_STATES[text] for text in texts if text in _VISIBLE_STATES}
     progress = {number for text in texts if (number := _progress_percent(text)) is not None}
@@ -341,6 +423,13 @@ def _capture_transfer_window(client):
     from dsh_download_receipt import require
 
     user32 = ctypes.WinDLL('user32', use_last_error=True)
+    user32.OpenInputDesktop.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    user32.OpenInputDesktop.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                ctypes.POINTER(wintypes.DWORD))
+    user32.GetUserObjectInformationW.restype = wintypes.BOOL
+    user32.CloseDesktop.argtypes = (wintypes.HANDLE,)
+    user32.CloseDesktop.restype = wintypes.BOOL
     user32.SetThreadDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
     user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
     user32.PrintWindow.argtypes = (wintypes.HWND, wintypes.HDC, wintypes.UINT)
@@ -349,6 +438,13 @@ def _capture_transfer_window(client):
     user32.GetDpiForWindow.restype = wintypes.UINT
     hwnd = int(client['window'])
     with ExitStack() as cleanup:
+        desktop = user32.OpenInputDesktop(0, False, 1)  # DESKTOP_READOBJECTS
+        require(desktop, '未取得已解锁的官方客户端交互桌面')
+        cleanup.callback(user32.CloseDesktop, desktop)
+        name = ctypes.create_unicode_buffer(256)
+        required = wintypes.DWORD()
+        require(user32.GetUserObjectInformationW(desktop, 2, name, ctypes.sizeof(name), ctypes.byref(required))
+                and name.value.casefold() == 'default', '官方客户端像素核对须等待正常桌面解锁')
         dpi_context = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
         require(dpi_context is not None, '无法读取实际 DPI 的官方客户端窗口')
         cleanup.callback(user32.SetThreadDpiAwarenessContext, dpi_context)
@@ -473,7 +569,7 @@ def _client_colour(image, bounds, *, folder=False):
 
 
 def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, local_bytes, created, reserved_at, now,
-                            *, minimum=.76, diagnostics=None):
+                            *, minimum=.76, diagnostics=None, allow_unmarked_title_prefix=False):
     checks = {} if diagnostics is None else diagnostics
     rows = _ocr_boxes(ocr_rows, minimum)
     tabs = {label: [row for row in rows if (match := _VISIBLE_TABS.fullmatch(row[-1])) and match[1] == label]
@@ -486,11 +582,19 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
     checks['completed_tab_selected'] = _client_colour(image, completed[:4]) and not _client_colour(image, downloading[:4])
     if not checks['tab_alignment'] or not checks['completed_tab_selected']:
         return None
-    candidates = [(row, prefix) for row in rows if row[1] >= completed[3]
-                  and (prefix := _displayed_prefix(row[-1], name, 16))]
+    candidates = []
+    for row in rows:
+        if row[1] < completed[3]:
+            continue
+        text = row[-1]
+        prefix = _displayed_prefix(text, name, 16)
+        if prefix:
+            candidates.append((row, prefix, False))
+        elif allow_unmarked_title_prefix and 32 <= len(text) < len(name) and name.startswith(text):
+            candidates.append((row, text, True))
     checks.update(title_matches=len(candidates), candidates=[])
     matched = []
-    for title, title_prefix in candidates:
+    for title, title_prefix, unmarked_title in candidates:
         candidate = {}
         if len(checks['candidates']) < 3:
             checks['candidates'].append(candidate)
@@ -513,6 +617,15 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
         location, fragment = locations[0]
         size, stamp = sizes[0], times[0]
         row_at = _row_time(stamp[-1], reserved_at, now)
+        if unmarked_title:
+            # The client draws its truncation mark separately from the title.
+            # An exact OCR prefix must share the row with a unique version marker.
+            version_rows = sum(_displayed_staging_parent_prefix(row[-1], parent_name) is not None
+                               for row in _ocr_boxes(ocr_rows, .70))
+            candidate['unique_unmarked_title_version'] = bool(
+                re.fullmatch(r'rv_[a-f0-9]{12,64}', fragment) and version_rows == 1)
+            if not candidate['unique_unmarked_title_version']:
+                continue
         candidate.update(column_order=location[2] <= size[0] < size[2] <= stamp[0],
                          unique_parent=[entry for entry in sibling_names if entry.startswith(fragment)] == [parent_name],
                          bytes_match=_displayed_size_matches(size[-1], local_bytes), time_matches=row_at is not None,
@@ -520,6 +633,7 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
         if not all(candidate[key] for key in ('column_order', 'unique_parent', 'bytes_match', 'time_matches', 'birth_matches')):
             continue
         matched.append({'title_prefix': title_prefix, 'staging_parent_prefix': fragment,
+                        **({'title_reading': 'exact_clip_without_ocr_ellipsis'} if unmarked_title else {}),
                         'displayed_size': size[-1], 'client_row_time': row_at.isoformat()})
     checks['matching_rows'] = len(matched)
     return matched[0] if len(matched) == 1 else None
@@ -547,11 +661,45 @@ def _staged_folder_metadata(workspace, target):
     return candidates, total, files, datetime.fromtimestamp(born, tz=timezone.utc)
 
 
+def _accessible_completed_row_evidence(snapshot, target, sibling_names, local_bytes, created, reserved, now):
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('rows'), list):
+        return None
+    parent = target.parent.name
+    if sibling_names.count(parent) != 1:
+        return None
+    expected_parent, expected_target = map(PureWindowsPath, (target.parent, target))
+    matches = []
+    for row in snapshot['rows']:
+        values = row.get('values') if isinstance(row, dict) else None
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            return None
+        fields = tuple(dict.fromkeys(value.strip() for value in values))
+        locations = [value for value in fields if value == parent or _matches_local_path(value, expected_parent)
+                     or _matches_local_path(value, expected_target)]
+        if locations:
+            matches.append((fields, locations))
+    if len(matches) != 1:
+        return None
+    fields, locations = matches[0]
+    states = {_UI_STATES[value] for value in fields if value in _UI_STATES}
+    progress = {number for value in fields if (number := _progress_percent(value)) is not None}
+    if (target.name not in fields or len(locations) != 1
+            or states - {'complete'} or progress - {100} or any(value in ('已取消', '重试') for value in fields)
+            or (snapshot.get('complete_selected') is not True and states != {'complete'})):
+        return None
+    sizes = [value for value in fields if _DISPLAYED_SIZE.fullmatch(value)]
+    times = [value for value in fields if _DISPLAYED_TIME.fullmatch(value)]
+    if len(sizes) != 1 or len(times) != 1 or not _displayed_size_matches(sizes[0], local_bytes):
+        return None
+    row_at = _row_time(times[0], reserved, now)
+    if row_at is None or not reserved <= created < row_at + timedelta(seconds=1):
+        return None
+    return {'method': 'signed_client_accessible_completed_row', 'title_prefix': target.name,
+            'staging_parent_prefix': parent, 'displayed_size': sizes[0], 'client_row_time': row_at.isoformat()}
+
+
 def signed_completed_transfer_observation(client, expected_path, reserved_at, *, intake_binding=None):
     """Bind one signed Completed row to the fresh original staging tree without opening it."""
-    import numpy as np
-    from rapidocr_onnxruntime import RapidOCR
-
     from dsh_download_receipt import checked_time, require
 
     workspace = Path(__file__).resolve().parents[1]
@@ -566,15 +714,27 @@ def signed_completed_transfer_observation(client, expected_path, reserved_at, *,
     reserved = checked_time(reserved_at) if isinstance(reserved_at, str) else reserved_at
     require(isinstance(reserved, datetime) and reserved.utcoffset() is not None, '原下载尝试时间不可核对')
     require(valid_client(client) and windows_client() == client, '官方客户端窗口已改变，先核对原下载尝试')
+    snapshot = _read_accessible_completed_rows(client, target)
+    observed = datetime.now(timezone.utc).astimezone()
+    sibling_names, amount, files, created = _staged_folder_metadata(workspace, target)
+    local = {'staging_files': files, 'staging_bytes': amount, 'staging_created_at': created.isoformat()}
+    evidence = _accessible_completed_row_evidence(snapshot, target, sibling_names, amount, created, reserved, observed)
+    if evidence is not None:
+        require(windows_client() == client, '官方客户端在读回期间已变化')
+        return {'state': 'complete', 'path': str(target), 'progress_percent': 100, 'evidence': {**evidence, **local}}
+
     image, dpi = _capture_transfer_window(client)
+    import numpy as np
+    from rapidocr_onnxruntime import RapidOCR
+
     observed = datetime.now(timezone.utc).astimezone()
     read = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
     rows, _ = read(np.asarray(image), text_score=.70)
     rows = rows or []
-    sibling_names, amount, files, created = _staged_folder_metadata(workspace, target)
     facts = (image, rows, target.name, parent_name, sibling_names, amount, created, reserved, observed)
     formal = {}
-    evidence = _completed_row_evidence(*facts, diagnostics=formal)
+    evidence = _completed_row_evidence(*facts, diagnostics=formal,
+                                       allow_unmarked_title_prefix=intake_binding is not None)
     confidence, reading = .76, 'primary'
     relaxed = {}
     if evidence is None:
@@ -586,8 +746,7 @@ def signed_completed_transfer_observation(client, expected_path, reserved_at, *,
         diagnostic = json.dumps({'formal_76': formal, 'diagnostic_70': relaxed}, ensure_ascii=False, separators=(',', ':'))
         raise ValueError('签名客户端未读回同一原下载的唯一已完成母项、暂存位置、容量和时间。只读检查 ' + diagnostic)
     evidence.update(method='signed_client_completed_row', dpi=dpi, frame_sha256=sha256(image.tobytes()).hexdigest(),
-                    staging_files=files, staging_bytes=amount, staging_created_at=created.isoformat(),
-                    ocr_minimum_confidence=confidence, ocr_reading=reading)
+                    ocr_minimum_confidence=confidence, ocr_reading=reading, **local)
     return {'state': 'complete', 'path': str(target), 'progress_percent': 100, 'evidence': evidence}
 
 
@@ -595,7 +754,8 @@ def verify_completed_staging_amount(observation, files, total_bytes):
     from dsh_download_receipt import require
 
     evidence = observation.get('observation_evidence')
-    if not isinstance(evidence, dict) or evidence.get('method') != 'signed_client_completed_row':
+    if not isinstance(evidence, dict) or evidence.get('method') not in (
+            'signed_client_completed_row', 'signed_client_accessible_completed_row'):
         return
     require(observation.get('state') == 'complete'
             and type(evidence.get('staging_files')) is int and evidence['staging_files'] == files > 0

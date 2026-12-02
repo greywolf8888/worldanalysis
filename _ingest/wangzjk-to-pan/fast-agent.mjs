@@ -228,7 +228,7 @@ export async function publishConfirmedSelection(tools,taskRef){
     catch{return {published:false,reason:'BOUND_ACTIVE_SHARE_OR_ACCOUNT_TAB_CHANGED'};}
   }
   if(browser.session!==tabs.browserSession||!browser.tabs.some(x=>x.active&&x.id===tabs.panTab)
-      ||(val.browser_binding&&!browser.tabs.some(x=>x.id===tabs.accountTab&&x.url.startsWith('https://pan.baidu.com/disk/main')))
+      ||(!keepShareOpen&&val.browser_binding&&!browser.tabs.some(x=>x.id===tabs.accountTab&&x.url?.startsWith('https://pan.baidu.com/disk/main')))
       ||(await tools.dsh_browser_challenge({})).blocked)return {published:false,reason:'FRESH_BOUND_ACCOUNT_PAGE_REQUIRED'};
   const floor=await configuredCapacityMinimum();
   const cap=await observeTransferCapacity((await projectUi('./capacity-ui.mjs')).createCapacityInspector(tools,{browserBinding:val.browser_binding,keepShareOpen,currentAccount:val.current_account}),

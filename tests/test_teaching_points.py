@@ -62,6 +62,17 @@ class TeachingPointsTest(unittest.TestCase):
         with self.assertRaisesRegex(ReceivedCoverageError, "教学窗缺独立原件要点"):
             validate_reviewed_units(self.scope, coarse)
 
+    def test_semantics_fills_only_applicable_slots_without_changing_source_id(self):
+        source = deepcopy(POINTS[1])
+        before = normalize_points(SCOPE, [source])[0]
+        source["semantics"] = {"state": "指示灯已熄灭", "condition": "在原画确认熄灭才继续"}
+        after = normalize_points(SCOPE, [source])[0]
+        self.assertEqual(before["id"], after["id"])
+        self.assertEqual(after["semantics"], source["semantics"])
+        for invalid in ({}, {"status": "已完成"}, {"condition": ""}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "原件语义"):
+                normalize_points(SCOPE, [{**source, "semantics": invalid}])
+
     def test_required_flag_is_enrolled_only_for_new_production_packages(self):
         with TemporaryDirectory(dir=Path(__file__).parent) as scratch:
             root = Path(scratch)
@@ -69,9 +80,12 @@ class TeachingPointsTest(unittest.TestCase):
             source.mkdir()
             (source / "原文.txt").write_text("课程原文", encoding="utf-8")
             existing = CourseProject.initialize(source, root / "既有")
-            CourseProject.initialize(source, existing.folder, source_points_required=True)
+            CourseProject.initialize(source, existing.folder, source_points_required=True, frozen_quality_required=True)
             self.assertFalse(require_baseline(existing).exists())
-            project = CourseProject.initialize(source, root / "新包", source_points_required=True)
+            self.assertFalse(existing.frozen_quality_required)
+            project = CourseProject.initialize(source, root / "新包", source_points_required=True,
+                                               frozen_quality_required=True)
+            self.assertTrue(project.frozen_quality_required)
             with self.assertRaisesRegex(ReceivedCoverageError, "尚未锁定"):
                 require_baseline(project)
             path = write_draft_template(project, SCOPE)

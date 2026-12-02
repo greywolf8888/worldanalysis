@@ -478,6 +478,10 @@ class CourseProductionTest(unittest.TestCase):
                             evidence="本测试夹具的原始教学画板和讲义")
             if "source_points_observation" in receipt:
                 receipt["source_points_observation"] = "对照隔离夹具的原始录屏或讲义与正文映射，未发现范围差额"
+            for risk in receipt["semantic_review"]:
+                risk.update(decision="支持" if risk["required"] else "不适用",
+                            observation="隔离夹具对照画板和讲义后记录的适用情况",
+                            evidence="隔离测试的比例设置与课堂练习入口")
             scope = receipt["scope_acceptance"]
             scope.update(decision="通过", coverage_observation="隔离夹具已核对收到的原始教学录屏和配套内容")
             for row in scope["teaching"] + scope["gaps"] + scope["resolutions"]:
@@ -494,6 +498,22 @@ class CourseProductionTest(unittest.TestCase):
             path = Path(receipt["receipt_path"])
             path.parent.mkdir(parents=True, exist_ok=True)
             self.save(path, receipt)
+            self.assertIn("冻结回归未通过", self.command("accept", self.package, okay=False))
+            with patch.object(sys, "path", [str(CLI.parent), *sys.path]):
+                from frozen_regression import source_identity
+                from project import CourseProject, FROZEN_CASES, WORKSPACE, sha
+
+            proof = Path(__file__).resolve()
+            evidence = [{"path": proof.relative_to(WORKSPACE).as_posix(), "sha256": sha(proof),
+                         "location": "隔离夹具的课程和签收预期"}]
+            case_set = {"schema": 1, "version": "isolated-candidate", "assessment": "candidate",
+                        "edition": "隔离画板课程", "source": source_identity(CourseProject.open(self.package)),
+                        "cases": [{"id": row["risk"], "kind": "semantic_risk", "risks": [row["risk"]],
+                                   "required": True, "expected": "PASS" if row["required"] else "NOT_APPLICABLE",
+                                   "evidence": evidence, "check": {}} for row in receipt["semantic_review"]]}
+            self.save(self.work / FROZEN_CASES, case_set)
+            self.assertEqual(json.loads(self.command("check-frozen-source", self.package))["decision"], "PASS")
+            self.assertEqual(json.loads(self.command("frozen-regression", self.package))["decision"], "PASS")
             self.publish_after_fixture_approval(expected_videos)
 
     def publish_after_fixture_approval(self, expected_videos):

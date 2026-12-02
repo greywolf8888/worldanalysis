@@ -21,7 +21,10 @@ function harness(api, extra = {}) {
     }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
-    querySelectorAll() { return flatten(this).filter(node => node.open && node.dataset.batchFolders); }
+    querySelectorAll(selector) {
+      const name = selector.includes('review-stage') ? 'reviewStage' : 'batchFolders';
+      return flatten(this).filter(node => node.open && node.dataset[name]);
+    }
     setAttribute() {}
     addEventListener(event, handler) { this.handlers[event] = handler; }
   }
@@ -80,6 +83,34 @@ test('signed batch shows verified receipt, scope and reader actions without stal
   assert.ok(flatten(container).find(node => node.dataset.batchFolders === '2').open);
 });
 
+test('pending originals show an independently verified explanation without textbook or delivery credit', async () => {
+  const calls = [];
+  const {el, view} = harness(async (path, body) => calls.push({path, body: {...body}}));
+  const open = {request_id: 'same-request', item_rank: 1};
+  const registration = '2026-12-02T02:40:56+08:00';
+  const claim = '2026-12-02T02:26:09+08:00';
+  const local = {title: '同名项目', analysis_state: 'awaiting_originals', resource_open: open,
+    claimed_at: claim, phase_updated_at: registration};
+  const row = view.projectState(local);
+  assert.ok(texts(row).includes('取得同版原件后继续。'));
+  assert.ok(texts(row).some(label => label.startsWith('领取 ')));
+  assert.ok(!texts(row).includes('用 Obsidian 打开教材'));
+  await flatten(row).find(node => node.textContent === '打开资源说明').handlers.click();
+  assert.deepEqual(calls, [{path: '/api/confirm/open-folder', body: {...open, area: 'resource'}}]);
+  assert.ok(!texts(view.projectState({...local, resource_open: undefined})).includes('打开资源说明'));
+
+  const container = el('div');
+  const result = delivered({request_id: 'same-request', item_count: 1, batch_items: [{
+    item_rank: 1, title: '同名项目', phase: 'awaiting_originals', resource_entry: true, download_complete: true,
+    claimed_at: claim, phase_updated_at: registration, folders: {source: {path: 'G:/原件', files: 2}},
+  }]});
+  view.renderTransferRequest(container, result);
+  assert.ok(texts(container).includes('待原件'));
+  assert.ok(texts(container).includes('打开资源说明'));
+  assert.ok(!texts(container).includes('原申请项目均已正式交付。'));
+  assert.ok(!texts(container).includes('用 Obsidian 打开教材'));
+});
+
 test('failed batch refresh retains last receipt and neither submits new work nor hides refresh', async () => {
   let attempts = 0;
   const calls = [];
@@ -125,6 +156,88 @@ test('one unavailable progress projection leaves current and local results visib
   assert.ok(labels.includes('项目乙'));
   assert.ok(labels.includes('网盘历史回收'));
   assert.equal(labels.filter(label => label === '配套待补').length, 1);
+  const panel = get('local-status');
+  panel.open = false;
+  panel.handlers.close();
+});
+
+test('review progress keeps the last result read-only across failure and rejects an older response', async () => {
+  const report = (time, state, result) => ({sync_state: 'live', updated_at: time, scope: '冻结稿', stages: [
+    {id: 'regression', label: '成稿复查', state, method: 'executed', result, owner: '开发',
+      observed_at: time, next: '交独立验收'}
+  ]});
+  const initial = '2026-04-05T13:09:17+08:00', current = '2026-04-05T13:09:23+08:00';
+  const responses = [
+    {sync_state: 'unavailable'}, report(initial, 'running', '初稿正在复查'), null,
+    report('2026-04-05T13:09:10+08:00', 'failed', '过期结果'), report(current, 'done', '本版复查完成'),
+  ];
+  let queued;
+  const calls = [];
+  const {get, view} = harness(async (path, body) => {
+    calls.push([path, body]);
+    if (path === '/api/local-status?view=run') {
+      const response = responses.shift();
+      if (!response) throw new Error('offline');
+      return response;
+    }
+    return {sync_state: 'live', count: 0, items: []};
+  }, {setTimeout(run, delay) { assert.equal(delay, 3500); queued = run; return 1; }, clearTimeout() { queued = null; }});
+  await view.localPanel();
+  const container = get('local-body');
+  const labels = () => texts(container);
+  const stage = () => flatten(container).find(node => node.dataset.reviewStage === 'regression');
+  assert.ok(labels().includes('本次进度待核实。'));
+  assert.equal(stage(), undefined);
+  await queued();
+  assert.ok(labels().includes('初稿正在复查'));
+  stage().open = true;
+  await queued();
+  assert.ok(labels().some(label => label?.includes('仅供查看') && label.includes('13:09:17')));
+  assert.ok(labels().includes('初稿正在复查'));
+  assert.equal(stage().open, true);
+  await queued();
+  assert.ok(!labels().includes('过期结果'));
+  await queued();
+  assert.ok(labels().includes('本版复查完成'));
+  assert.ok(labels().includes('已完成'));
+  assert.ok(labels().every(label => !label?.includes('仅供查看')));
+  assert.equal(stage().open, true);
+  const pane = get('local-status');
+  pane.open = false;
+  pane.handlers.close();
+  assert.equal(queued, null);
+  assert.ok(calls.every(([, body]) => body === undefined));
+});
+
+test('one grouped confirmation uses the existing draft and follows the group by a read-only link', async () => {
+  const groupId = 'acquisition-group-' + 'a'.repeat(40);
+  const report = {group_id:groupId,state:'projects_received',item_count:2,transferred_count:2,received_count:2,delivered_count:0,
+    items:[{title:'项目甲',state:'received',request_id:'transfer-'+'b'.repeat(40)},
+      {title:'项目乙',state:'received',request_id:'transfer-'+'c'.repeat(40)}]};
+  const input = {revision:42,snapshot_id:'d'.repeat(64),order_mode:'strict',transport_first:true,grouped:true};
+  const calls = [];
+  const timers = {setTimeout() { return 1; }, clearTimeout() {}};
+  const {get,view} = harness(async (path,body) => {
+    calls.push([path,body]);
+    if (path === '/api/preconfirmation') return {draft_revision:42,snapshot_id:input.snapshot_id,
+      request_available:true,maximum_request_items:4,maximum_group_items:2,
+      ordered_items:[{title:'项目甲'},{title:'项目乙'},{title:'项目丙'}]};
+    if (path === '/api/confirm' || path === '/api/confirm?group_id=' + groupId) return report;
+    throw new Error('unexpected request');
+  }, timers);
+  await view.preconfirmPanel();
+  const area = get('preconfirm-body');
+  assert.ok(texts(area).includes('本组办理清单前 2 项。其他资料留在清单。'));
+  const action = flatten(area).find(node => node.textContent === '先转存本组，再下载');
+  assert.equal(action.disabled,false);
+  await action.handlers.click();
+  assert.equal(get('preconfirmation-title').textContent,'本组进度');
+  assert.ok(texts(area).includes('本组资料已实收'));
+  assert.ok(texts(area).includes('项目甲'));
+  assert.ok(!texts(area).includes('项目丙'));
+  assert.ok(flatten(area).some(node => node.href === '/?group=' + groupId));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ['/api/preconfirmation',null],['/api/confirm',input],['/api/confirm?group_id=' + groupId,null]]);
 });
 
 const books = (overrides = {}) => ({

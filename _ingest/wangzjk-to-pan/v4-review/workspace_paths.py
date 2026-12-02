@@ -13,6 +13,11 @@ import stat
 import sys
 from tempfile import NamedTemporaryFile
 
+# The course dispatcher loads this file by path in a clean Python process.
+MODULE_DIRECTORY = str(Path(__file__).resolve().parent)
+if MODULE_DIRECTORY not in sys.path:
+    sys.path.insert(0, MODULE_DIRECTORY)
+
 from cloud_destination_readback import (dispatch_cloud_check, inspect_cloud_destinations, normalize_cloud_destination,
                                          prepare_cloud_check, public_view)
 

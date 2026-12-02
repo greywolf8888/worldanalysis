@@ -16,6 +16,7 @@ DEFAULT_OUTPUT = WORKSPACE / "整理结果/课程教材"
 PATH_AUTHORITY = WORKSPACE / "_ingest/wangzjk-to-pan/v4-review/workspace_paths.py"
 STATE = ".course"
 ENTRY = Path("课件/00 开始学习.md")
+FROZEN_CASES = "冻结回归用例.json"
 RECOVERY_DIR = "媒体恢复"
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".mov", ".m4v", ".webm", ".avi", ".mpg", ".mpeg",
@@ -254,6 +255,12 @@ class CourseProject:
     def intake(self):
         return self.ledger / "intake.json"
 
+    @property
+    def frozen_quality_required(self):
+        marker = local_child(self.state, "project.json")
+        return ((marker.is_file() and read(marker).get("frozen_quality_required") is True)
+                or local_child(self.work, FROZEN_CASES).is_file())
+
     def locked(self):
         return file_lock(self.state / "lock")
 
@@ -274,7 +281,8 @@ class CourseProject:
         return project
 
     @classmethod
-    def initialize(cls, source, output=None, *, path_version=None, source_points_required=False):
+    def initialize(cls, source, output=None, *, path_version=None, source_points_required=False,
+                   frozen_quality_required=False):
         source = source.resolve(strict=True)
         if not source.is_dir() or (source / STATE / "project.json").exists() or not source.name:
             raise ValueError("请提供未封装的课程原件文件夹")
@@ -302,6 +310,8 @@ class CourseProject:
                 marker_data = {"schema": 1, "origin": str(source), "name": source.name}
                 if source_points_required:
                     marker_data["source_points_required"] = True
+                if frozen_quality_required:
+                    marker_data["frozen_quality_required"] = True
                 put(marker, marker_data)
 
             inputs = inventory_files(source)

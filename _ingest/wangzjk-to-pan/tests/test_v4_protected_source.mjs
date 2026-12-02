@@ -67,6 +67,37 @@ test('matches only the pinned live session, active share, canonical digest and p
   await assert.rejects(checkBoundShareTab(tools, binding, sha(share + 'other')), /BOUND_ACTIVE_SHARE_OR_ACCOUNT_TAB_CHANGED/);
 });
 
+test('missing tab URLs require normal pinned document reads and restore the original share', async () => {
+  let active = binding.panTab;
+  let accountPage = account;
+  const switches = [];
+  const window = {};
+  window.top = window;
+  const tools = {
+    async dsh_browser_session() {
+      const state = tabs(active);
+      return {...state, tabs: state.tabs.map(({url, ...tab}) => tab)};
+    },
+    async dsh_browser_switch_tab({tabId}) {
+      switches.push(tabId);
+      active = tabId;
+      return {switched: true};
+    },
+    async dsh_browser_execute(input) {
+      protectedArguments(input);
+      const location = new URL(active === binding.panTab ? share : accountPage);
+      const context = createContext({location, window, URL, TextEncoder, crypto: webcrypto, arguments: input.args});
+      return {ok: true, value: JSON.stringify(await runInContext(input.script, context))};
+    },
+  };
+  await checkBoundShareTab(tools, binding, sha(share));
+  assert.deepEqual(switches, [binding.accountTab, binding.panTab]);
+  accountPage = account + '/different';
+  await assert.rejects(checkBoundShareTab(tools, binding, sha(share)), /BOUND_ACTIVE_SHARE_OR_ACCOUNT_TAB_CHANGED/);
+  assert.equal(active, binding.panTab);
+  assert.deepEqual(switches, [binding.accountTab, binding.panTab, binding.accountTab, binding.panTab]);
+});
+
 test('pins the opened official document and walks its exact inventory without a source navigation', async t => {
   const window = {};
   window.top = window;

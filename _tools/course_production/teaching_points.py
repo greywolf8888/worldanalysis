@@ -14,6 +14,10 @@ POINT_BASELINE = "teaching-points.json"
 POLICY_KEY = "source_points_required"
 KINDS = {"原理", "条件", "输入", "步骤", "参数", "状态", "结果", "判断", "失败修正", "案例", "商业", "配套"}
 FIELDS = {"kind", "summary", "location", "values"}
+SEMANTIC_FIELDS = {
+    "actor", "object", "direction", "quantity_context", "condition", "negation",
+    "sequence", "state", "outcome", "attribution",
+}
 WORD_TABLE = re.compile(r"word/[\w.-]+\.xml:table:\d+")
 WORD_ROW = re.compile(r"(word/[\w.-]+\.xml:table:\d+)\s+第\s*(\d+)\s*行")
 NUMBERED_TABLE_ROW = re.compile(r"第\s*(\d+)\s*(?:张|个)?表\s*(?:[·，,]\s*)?第\s*(\d+)\s*行")
@@ -128,13 +132,20 @@ def normalize_points(scope, points):
         raise ValueError("请先逐集逐件取材，登记实际独立教学要点")
     indexed = {}
     for row in points:
-        if (not isinstance(row, dict) or set(row) != FIELDS or not isinstance(row["kind"], str)
+        if (not isinstance(row, dict) or not FIELDS <= row.keys() <= FIELDS | {"semantics"}
+                or not isinstance(row["kind"], str)
                 or row["kind"] not in KINDS or not sources.substantive_note(row["summary"])
                 or "\n" in row["summary"] or "\r" in row["summary"]
                 or not isinstance(row["values"], list)
                 or any(not sources.substantive_note(value) or value.strip() != value
                        or "\n" in value or "\r" in value for value in row["values"])):
             raise ValueError("每条教学要点需独立、单行，注明性质、原件位置和必须保留的明示值")
+        if "semantics" in row:
+            semantics = row["semantics"]
+            if (not isinstance(semantics, dict) or not semantics or not semantics.keys() <= SEMANTIC_FIELDS
+                    or any(not sources.substantive_note(value) or value.strip() != value
+                           or "\n" in value or "\r" in value for value in semantics.values())):
+                raise ValueError(f"原件语义仅登记适用且可回源的观察 {row['summary']}")
         point_location(scope, row["location"])
         values = sorted(set(row["values"]))
         if len(values) != len(row["values"]):

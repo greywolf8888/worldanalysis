@@ -1113,6 +1113,8 @@ def formal_route_status(desktop, task_id=None):
             return {**result, 'execution_gate': 'platform_hold'}
         if route['mode'] != 'dedicated':
             return {**result, 'execution_gate': 'dedicated_route_not_enabled'}
+        if 'purpose' in route:
+            return {**result, 'execution_gate': 'dedicated_route_download_only'}
         if not desktop['session']['read_only_ready']:
             return {**result, 'execution_gate': 'dedicated_session_unavailable'}
         task_ref = route['task_ref']
@@ -1365,7 +1367,7 @@ def saved_download_browser_matches(proof, scope, *, client_account=True):
 WEB_FOLDER_HANDOFF = 'official_web_to_windows'
 
 
-def verify_web_folder_handoff(auth, proof, scope, client):
+def verify_web_folder_handoff(auth, proof, scope, client, *, frozen_confirmation_only=False):
     from dsh_baidu_client_download import staging_path
     from dsh_baidu_web_handoff import registered_baidu_browser_handoff
 
@@ -1377,12 +1379,16 @@ def verify_web_folder_handoff(auth, proof, scope, client):
                       else (PROJECT / staging_path(task_id, scope['root_name'])).parent)
     handoff = proof.get('web_client_handoff')
     handler = handoff.get('handler') if isinstance(handoff, dict) else None
+    destination_verified = isinstance(handoff, dict) and (
+        (isinstance(handoff.get('staging_parent_readback'), str)
+         and Path(handoff['staging_parent_readback']) == staging_parent
+         and handoff.get('configured_destination_confirmed') is True)
+        or (frozen_confirmation_only and local_intake
+            and handoff.get('native_per_download_destination_supported') is True))
     if (not isinstance(handoff, dict) or handoff.get('method') != WEB_FOLDER_HANDOFF
             or handoff.get('web_target_parent') != scope['target']
             or handoff.get('web_root_id') != scope['target_root_id']
-            or not isinstance(handoff.get('staging_parent_readback'), str)
-            or Path(handoff['staging_parent_readback']) != staging_parent
-            or handoff.get('configured_destination_confirmed') is not True
+            or not destination_verified
             or handoff.get('other_downloads_active') is not False
             or (local_intake and handoff.get('native_per_download_destination_supported') is not True)
             or not isinstance(handler, dict) or handler.get('running_client_pinned') is not True
@@ -1391,7 +1397,7 @@ def verify_web_folder_handoff(auth, proof, scope, client):
         raise ValueError('官网母项交接须核对验签接管入口、空闲传输及官方统一保存位置')
 
 
-def verify_download_runner(auth, policy, binding, clock=None):
+def verify_download_runner(auth, policy, binding, clock=None, *, frozen_confirmation_only=False):
     from dsh_download_receipt import download_provider, local_file
     from dsh_baidu_client_download import PROVIDER as WINDOWS_CLIENT, CLIENT_RECEIPT_TYPE, same_binary, windows_client
 
@@ -1428,7 +1434,8 @@ def verify_download_runner(auth, policy, binding, clock=None):
                 or (task.get('inputs') or {}).get('download_provider') != WINDOWS_CLIENT
                 or receipt.get('task_sha256') != task_ref['sha256'] or receipt.get('session_id') != binding['session_id']
                 or Path(receipt.get('cwd', '')) != workspace or receipt.get('execution_allowed') is not False
-                or receipt.get('state') != 'ready_for_review'
+                or (receipt.get('state') != 'ready_for_review'
+                    and not (frozen_confirmation_only and web_handoff and receipt.get('state') == 'needs_followup'))
                 or not same_binary(client, auth.get('client_identity')) or proof.get('client_identity') != client
                 or proof.get('provider') != provider or proof.get('transfer_panel_verified') is not True
                 or (not web_handoff and proof.get('folder_download_controls_verified') is not True)
@@ -1438,7 +1445,8 @@ def verify_download_runner(auth, policy, binding, clock=None):
                 or proof['cloud_submissions'] != 0 or not policy.fresh(proof, 300, clock or datetime.now(timezone.utc))):
             raise ValueError('须由登记 DSH 只读核对同一官方客户端、账号及整目录下载和传输面板')
         if web_handoff:
-            verify_web_folder_handoff(auth, proof, saved_scope, client)
+            verify_web_folder_handoff(auth, proof, saved_scope, client,
+                                      frozen_confirmation_only=frozen_confirmation_only)
         return ref
     if (authenticated.get('dispatch_state') != 'response_received'
             or (task.get('inputs') or {}).get('kind') != 'dedicated_download_runner_readback'
@@ -1527,7 +1535,7 @@ def browser_runner_events(events, session_id, sample):
     raise ValueError('专用宿主未返回本机样本对应的原浏览器保存结果')
 
 
-def download_stage_gate(policy, queue, route, scope=None, *, in_dispatch=False):
+def download_stage_gate(policy, queue, route, scope=None, *, in_dispatch=False, owns_lease=False):
     permission = scope.get('permission') if scope is not None else None
     if route_holds(policy, queue, permission):
         return 'platform_hold'
@@ -1537,7 +1545,8 @@ def download_stage_gate(policy, queue, route, scope=None, *, in_dispatch=False):
                 or any(name.startswith('share:') and hashlib.sha256(name.removeprefix('share:').encode()).hexdigest() == scope['source_sha256']
                        for name in relevant)):
             return 'project_hold'
-    if (queue['control_phase'] != 'paused' or queue['lease']['held']
+    external_lease = queue['lease']['held'] and not (owns_lease and queue['lease'].get('owned_by_this_instance'))
+    if (queue['control_phase'] != 'paused' or external_lease
             or ((DISPATCH_LOCK.exists() or DISPATCH_LOCK.is_symlink()) and not in_dispatch)):
         return 'dispatch_requires_reconciliation'
     if route['mode'] != 'dedicated':
@@ -1590,14 +1599,18 @@ def prepare_saved_download_readback(transfer_id, rank, operation_id, *, refresh_
     return _persist_saved_download_readback(policy, verified, previous)
 
 
-def _native_saved_download_context(transfer_id):
-    from dsh_baidu_client_download import UNIFIED_INTAKE_LAYOUT
-    from dsh_download_authorize import reviewed_transfer, saved_download_readback_scope
-
+def settled_native_saved_download(transfer_id, *, workspace=None):
+    """Verify the existing Native settlement and both durable proofs, without switching routes."""
     policy = transfer_policy()
+
+    from dsh_baidu_client_download import UNIFIED_INTAKE_LAYOUT
+    from dsh_download_authorize import settled_transfer
     from transfer_requests import DISPATCHES, REQUESTS, ranked_task_id, read_record
 
-    _, task_ref, task = task_file(transfer_id, policy.TASKS, limit=65_536)
+    workspace = PROJECT if workspace is None else workspace
+    task, task_ref = read_record(workspace, policy.TASKS, transfer_id, missing=True)
+    if task is None:
+        return None
     inputs = task.get('inputs') or {}
     rank = inputs.get('request_item_rank')
     if (inputs.get('kind') != 'confirmed_transfer' or inputs.get('acquisition_scope') != 'project_folder'
@@ -1606,13 +1619,13 @@ def _native_saved_download_context(transfer_id):
         return None
     request_ref = inputs.get('transfer_request_ref') or {}
     request_id = Path(request_ref.get('path', '')).stem
-    request, exact_request = read_record(PROJECT, REQUESTS, request_id)
+    request, exact_request = read_record(workspace, REQUESTS, request_id)
     if (exact_request != request_ref or request.get('transport_first') is not True or rank > len(request['items'])
             or ranked_task_id(request_id, rank) != transfer_id):
         return None
     for suffix in ('-corrective', '-followup', ''):
-        attempt, _ = read_record(PROJECT, DISPATCHES, transfer_id, missing=True, suffix=f'.native{suffix}-attempt.json')
-        receipt, _ = read_record(PROJECT, policy.RECEIPTS, f'{transfer_id}-native{suffix}-run', missing=True)
+        attempt, _ = read_record(workspace, DISPATCHES, transfer_id, missing=True, suffix=f'.native{suffix}-attempt.json')
+        receipt, receipt_ref = read_record(workspace, policy.RECEIPTS, f'{transfer_id}-native{suffix}-run', missing=True)
         if attempt is not None or receipt is not None:
             break
     else:
@@ -1631,10 +1644,30 @@ def _native_saved_download_context(transfer_id):
             or verified[0].get('state') != 'saved_root_verified'):
         return None
     operation = verified[0].get('operation_id')
-    checked, route, _, auth, item, scope, targets = reviewed_transfer(transfer_id, 1, operation, policy)
-    if (checked != task or auth['transfer_plan_ref'] != native.get('plan_ref') or auth['transfer_plan_ref'] != attempt.get('planRef')
-            or set(targets.values()) != set(verified[0].get('target_ids') or [])):
+    decision, _ = policy.pin(task['authorization_ref'], policy.DECISIONS, 65_536, workspace)
+    _, plan_ref = read_record(workspace, policy.PLANS, decision['batch_id'])
+    if plan_ref != native.get('plan_ref') or plan_ref != attempt.get('planRef'):
+        raise ValueError('原专用转存计划与正式读回不一致')
+    auth, item, scope, targets = settled_transfer(workspace, task_ref, task, plan_ref, 1, operation, policy)
+    names = verified[0].get('target_ids') or []
+    if not isinstance(names, list) or len(names) != 1 or list(targets.values()) != names:
         raise ValueError('原专用转存母项、计划或正式读回已变化')
+    return {'transfer_task_ref': task_ref, 'request_ref': request_ref, 'receipt_ref': receipt_ref,
+            'transfer_plan_ref': plan_ref, 'operation_id': operation, 'target_root_ids': names,
+            'task': task, 'request': request, 'auth': auth, 'item': item, 'scope': scope, 'targets': targets}
+
+
+def _native_saved_download_context(transfer_id):
+    from dsh_baidu_client_download import UNIFIED_INTAKE_LAYOUT
+    from dsh_download_authorize import reviewed_transfer, saved_download_readback_scope
+
+    settled = settled_native_saved_download(transfer_id)
+    if settled is None:
+        return None
+    policy = transfer_policy()
+    operation = settled['operation_id']
+    task, route, _, auth, item, scope, targets = reviewed_transfer(transfer_id, 1, operation, policy, settled=settled)
+    inputs = task['inputs']
     intake_binding(inputs['intake_binding'])
     verified_scope = saved_download_readback_scope(task, route, auth, item, scope, targets)
     require_intake = verified_scope.get('local_intake') or {}
@@ -1644,6 +1677,93 @@ def _native_saved_download_context(transfer_id):
     readback_id = saved_download_readback_id(policy, verified_scope)
     return policy, route, item, scope, verified_scope, {'task_id': readback_id, 'operation_id': operation,
                                                         'download_task_id': download_id}
+
+
+def group_download_membership(task_ref, task, request_id):
+    from grouped_acquisition import assert_group_download_ready
+    from transfer_requests import REQUESTS, TASKS, batch_control_status
+
+    inputs = task['inputs']
+    transfer_id = task['task_id']
+    if (inputs.get('transfer_request_ref', {}).get('path') != f'{REQUESTS}{request_id}.json'
+            or task_ref.get('path') != f'{TASKS}{transfer_id}.json'
+            or inputs.get('acquisition_scope') != 'project_folder' or inputs.get('request_item_rank') != 1
+            or batch_control_status(PROJECT, request_id)['paused']):
+        raise ValueError('当前母项、原申请或其暂停状态不允许分组下载')
+    return assert_group_download_ready(PROJECT, request_id, transfer_id)
+
+
+def grouped_download_binding(policy, task_ref, task, route, membership=None):
+    """Check the original browser provenance separately from the fresh signed runner."""
+    request_ref = task['inputs']['transfer_request_ref']
+    request_id = Path(request_ref['path']).stem
+    membership = group_download_membership(task_ref, task, request_id) if membership is None else membership
+    if (route.get('purpose') != policy.GROUP_DOWNLOAD_PURPOSE or route.get('group_ref') != membership['group_ref']
+            or route.get('request_ref') != request_ref or route.get('readback_ref') != task['inputs']['scope_receipt_ref']):
+        raise ValueError('分组下载归属与冻结申请、同组回执或原浏览器证据不同')
+    session, browser = policy.dedicated_execution_binding(task_ref, route, PROJECT)
+    receipt, _ = policy.pin(route['readback_ref'], policy.RECEIPTS, 65_536, PROJECT)
+    proof = (receipt.get('result') or {}).get('dedicated_transfer_readback') or {}
+    observations = proof.get('item_results')
+    if (session != task.get('target_session_id') or browser != proof.get('browser_binding')
+            or proof.get('account_matches') is not True or proof.get('target_readback_verified') is not True
+            or proof.get('acquisition_scope') != 'project_folder' or proof.get('transfer_request_ref') != request_ref
+            or not isinstance(observations, list) or len(observations) != 1
+            or not isinstance(observations[0], dict) or observations[0].get('item_rank') != 1):
+        raise ValueError('原转存会话、账号、母项或浏览器证据不同，先核对原凭据')
+    return session, browser
+
+
+def enable_group_download(request_id, transfer_id):
+    """Bind only the settled group child's saved parent to the official download route."""
+    from dsh_baidu_client_download import ATTEMPTS, PROVIDER
+    from dsh_download_receipt import CONFIRMATIONS, TASKS, latest_receipt
+
+    policy = transfer_policy()
+    queue = policy.CrawlQueue(policy.BRANCH / 'state')
+    with dispatch_lock('dsh_cutover'), queue.lease('dsh-cutover'):
+        route = policy.execution_route()
+        live = queue.status()
+        if route['mode'] != 'paused' or live['control_phase'] != 'paused':
+            raise ValueError('分组下载须等待原专用操作完成，并保持旧队列暂停')
+        settled = settled_native_saved_download(transfer_id)
+        if settled is None:
+            raise ValueError('原母项缺少唯一正式转存成功回执')
+        task_ref, task = settled['transfer_task_ref'], settled['task']
+        membership = group_download_membership(task_ref, task, request_id)
+        operation = settled['operation_id']
+        download_id = 'download-' + hashlib.sha256(f'{transfer_id}:1:{operation}'.encode()).hexdigest()[:40]
+        if latest_receipt(PROJECT, download_id, PROVIDER) or any(path.exists() or path.is_symlink() for path in (
+                *(PROJECT / directory / f'{download_id}.json' for directory in (CONFIRMATIONS, TASKS, ATTEMPTS)),
+                *(DISPATCH_LOCK.parent / f'{download_id}.{suffix}.json'
+                  for suffix in ('attempt', 'accepted', 'notification-uncertain')))):
+            raise ValueError('本项目已有下载授权或原尝试，请沿原编号核对，勿重新绑定')
+        if not desktop_preflight()['session']['read_only_ready']:
+            raise ValueError('登记的专用 DSH 工作区尚未就绪')
+        inputs = task['inputs']
+        binding = read_desktop_binding()
+        readback_ref = inputs['scope_receipt_ref']
+        receipt, _ = policy.pin(readback_ref, policy.RECEIPTS, 65_536, PROJECT)
+        download_scope = {'article_id': settled['item']['article_id'], 'source_sha256': settled['scope']['source_sha256'],
+                          'permission': settled['scope'].get('download_historical_hold')}
+        candidate = {'mode': 'dedicated', 'purpose': policy.GROUP_DOWNLOAD_PURPOSE, 'task_ref': task_ref,
+                     'session_id': binding['session_id'], 'group_ref': membership['group_ref'],
+                     'request_ref': settled['request_ref'], 'readback_ref': readback_ref,
+                     'browser_binding': receipt['result']['dedicated_transfer_readback']['browser_binding'],
+                     'intake_binding': inputs['intake_binding'],
+                     'desktop_binding_ref': {'path': policy.DEDICATED_BINDING, 'sha256': digest(DESKTOP_READBACK_BINDING)},
+                     'schema_version': 1, 'revision': route['revision'] + 1,
+                     'observed_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+        grouped_download_binding(policy, task_ref, task, candidate, membership)
+        if download_stage_gate(policy, live, candidate, download_scope, in_dispatch=True,
+                               owns_lease=True) != 'awaiting_verified_runner':
+            raise ValueError('平台或原项目仍有暂停记录，先核对同一任务')
+        if policy.execution_route() != route:
+            raise ValueError('核对期间专用执行归属已变化')
+        write_json(PROJECT / policy.EXECUTOR_ROUTE, candidate)
+        if policy.execution_route() != candidate:
+            raise ValueError('分组下载归属保存未读回，请核对原记录')
+        return candidate
 
 
 def _saved_download_notification_state(policy, identity):
@@ -1768,6 +1888,16 @@ def download_status(task_id=None, *, in_dispatch=False):
         if gate == 'awaiting_verified_runner':
             result['download_gate'] = 'awaiting_project_folder_provider'
         return result
+    if 'purpose' in route and receipt_ref is None and gate == 'awaiting_verified_runner':
+        try:
+            transfer_id = Path(auth['transfer_task_ref']['path']).stem
+            _, transfer_ref, transfer = task_file(transfer_id, policy.TASKS, limit=65_536)
+            if (not project_folder or auth.get('route_revision') != route['revision']
+                    or transfer_ref != auth['transfer_task_ref']):
+                raise ValueError('下载任务没有绑定当前分组下载归属')
+            grouped_download_binding(policy, transfer_ref, transfer, route)
+        except (OSError, ValueError, KeyError, TypeError):
+            return {**result, 'download_gate': 'grouped_download_not_verified'}
     if (gate != 'awaiting_verified_runner' or receipt_ref is not None
             or (DISPATCH_LOCK.parent / f'{task_id}.attempt.json').exists()):
         return result
@@ -2524,6 +2654,10 @@ def main(argv=None):
     reserve_download.add_argument('file')
     reserve_folder = commands.add_parser('reserve-download-folder', help='仅为原母文件夹登记一次官方客户端下载尝试')
     reserve_folder.add_argument('task_id')
+    continue_handoff = commands.add_parser('continue-download-folder-handoff', help='领取已核实原生未确认的原母项接续')
+    continue_handoff.add_argument('task_id')
+    continue_handoff.add_argument('--after-reboot', action='store_true',
+                                  help='原生确认窗因已核实的 Windows 重启消失时，只重开同一确认窗')
     folder_space = commands.add_parser('download-folder-space', help='只读取原下载尝试所用收件卷的实际可用空间')
     folder_space.add_argument('task_id')
     commands.add_parser('probe-official-download-client', help='只核对本机打开的官方百度网盘客户端')
@@ -2587,6 +2721,10 @@ def main(argv=None):
             record = reserve_download_file(args.task_id, args.file)
         elif args.action == 'reserve-download-folder':
             record = reserve_download_folder(args.task_id)
+        elif args.action == 'continue-download-folder-handoff':
+            from dsh_download_handoff_continuation import admit_download_handoff_once, admit_rebooted_handoff_once
+            admission = admit_rebooted_handoff_once if args.after_reboot else admit_download_handoff_once
+            record = admission(args.task_id)
         elif args.action == 'download-folder-space':
             record = download_folder_space(args.task_id)
         elif args.action == 'probe-official-download-client':

@@ -34,6 +34,7 @@ DESKTOP_ACTIONS = {"readback": "await_dsh_scope", "approve": "scope_response_rec
 READBACK_ACTIONS = ("readback", "continue_readback", "project_folder_readback", "reconcile_readback")
 ORDER_MODES = ("ready_ordered", "strict")
 REQUEST_ID = re.compile(r"transfer-[a-f0-9]{40}\Z")
+ACQUISITION_GROUP_ID = re.compile(r"acquisition-group-[a-f0-9]{40}\Z")
 SCOPE_ID = re.compile(r"transfer-[a-f0-9]{40}-scope(?:-[a-f0-9]{24})?\Z")
 MAX_BATCH = 4
 # The signed scope records selection identity. Live target, quota and challenges
@@ -135,7 +136,7 @@ def task_record(task_id, stamp, inputs, *, session=None, authorization=None):
     }
 
 
-def saved_request(workspace, draft_revision, order_mode, ids, *, transport_first=None):
+def saved_request(workspace, draft_revision, order_mode, ids, *, transport_first=None, acquisition_group_id=None):
     directory = protocol_path(workspace, REQUESTS, "unused").parent
     matches = []
     for path in sorted(directory.glob("transfer-*.json"), key=lambda item: item.name):
@@ -143,6 +144,7 @@ def saved_request(workspace, draft_revision, order_mode, ids, *, transport_first
             continue
         row, _ = read_record(workspace, REQUESTS, path.stem)
         if (row.get("record_id") == path.stem and row.get("record_type") == "transfer_request"
+                and row.get("acquisition_group_id") == acquisition_group_id
                 and row.get("draft_revision") == draft_revision
                 and (order_mode is None or row.get("order_mode") == order_mode)
                 and (transport_first is None or (row.get("transport_first") is True) == transport_first)
@@ -706,6 +708,33 @@ def native_bootstrap_stop_binds(workspace, task_id, task_ref, task, receipt):
     identity = {"taskId": task_id, "sha256": task_ref["sha256"], "sessionId": task["target_session_id"]}
     attempted, received, observed = (stamp(attempt.get("at")), stamp(accepted.get("at")), stamp(facts.get("observed_at")))
     rank = inputs.get("request_item_rank")
+    reason = facts.get("reason")
+    native = {"state": "stopped", "reason": reason, "cloud_submissions": None, "plan_published": False}
+    if reason == "ORIGINAL_BOUND_BROWSER_REQUIRED":
+        native["runner_version"] = "1.0.5"
+        scope_ref = inputs.get("scope_receipt_ref")
+        if (not isinstance(scope_ref, dict) or facts.get("scope_receipt_ref") != scope_ref
+                or not isinstance(scope_ref.get("path"), str)
+                or (receipt.get("record_type"), receipt.get("producer"), receipt.get("task_id"),
+                    receipt.get("task_sha256"), receipt.get("session_id"))
+                != ("dsh_receipt", "dsh", task_id, task_ref["sha256"], task["target_session_id"])):
+            return False
+        scope_id = Path(scope_ref["path"]).stem
+        try:
+            scope, observed_ref = read_record(workspace, RECEIPTS, scope_id, missing=True)
+            scope_task, scope_task_ref = read_record(workspace, TASKS, scope_id, missing=True)
+        except (OSError, ValueError, TypeError):
+            return False
+        if (not scope or not scope_task or observed_ref != scope_ref
+                or scope.get("task_id") != scope_id or scope.get("task_sha256") != scope_task_ref["sha256"]
+                or scope.get("session_id") != task["target_session_id"] or scope.get("producer") != "dsh"
+                or scope.get("execution_allowed") is not False
+                or any((scope_task.get("inputs") or {}).get(key) != expected for key, expected in
+                       (("kind", "dedicated_transfer_readback"), ("acquisition_scope", "project_folder"),
+                        ("item_rank", rank), ("transfer_request_ref", inputs.get("transfer_request_ref"))))):
+            return False
+    elif reason != "NATIVE_COMPONENT_UNAVAILABLE":
+        return False
     return (type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
             and receipt.get("plan_version") == "V4" and receipt.get("state") == "needs_followup"
             and receipt.get("demo") is not True and receipt.get("execution_allowed") is False
@@ -720,9 +749,7 @@ def native_bootstrap_stop_binds(workspace, task_id, task_ref, task, receipt):
             and accepted.get("cursorBefore") == attempt["cursorBefore"]
             and bool(attempted and received and observed and attempted <= received <= observed <= datetime.now(timezone.utc))
             and type(facts.get("native_tool_call_count")) is int and facts["native_tool_call_count"] == 1
-            and facts.get("reason") == "NATIVE_COMPONENT_UNAVAILABLE"
-            and facts.get("native_tool_return") == {"state": "stopped", "reason": "NATIVE_COMPONENT_UNAVAILABLE",
-                                                    "cloud_submissions": None, "plan_published": False}
+            and facts.get("native_tool_return") == native
             and facts["native_tool_return"]["plan_published"] is False
             and "cloud_submissions" in facts and facts["cloud_submissions"] is None
             and facts.get("saved_target_object_id") is None
@@ -918,13 +945,17 @@ def current_scope(workspace, request_id, request_ref, *, stop_at_scope_id=None):
 
 def publish_scope_successor(workspace, request_id, previous_scope, *, item_rank=None, project_folder=False,
                             previous_delivery_ref=None, previous_intake_ref=None,
-                            capacity_estimate_ref=None, current_account_ref=None, capacity_policy_ref=None):
+                            capacity_estimate_ref=None, current_account_ref=None, capacity_policy_ref=None,
+                            grouped_target_recheck=False):
     report = request_status(workspace, request_id)
     action = "project_folder_readback" if project_folder else "continue_readback"
     advancing = previous_delivery_ref is not None or previous_intake_ref is not None
     has_new_budget = capacity_estimate_ref is not None and project_folder and not advancing
     has_new_account = current_account_ref is not None and project_folder and not advancing
     has_new_policy = capacity_policy_ref is not None and project_folder and not advancing
+    recheck_target = (grouped_target_recheck is True and project_folder and not advancing
+                      and report["state"] == "scope_needs_followup"
+                      and (report.get("scope_progress") or {}).get("project_folder_verified") is True)
     require((advancing and project_folder and report["state"] == "execution_response_received")
             or (has_new_budget and report["state"] == "scope_needs_followup"
                 and (report.get("scope_progress") or {}).get("whole_folder_size_missing") is True)
@@ -932,6 +963,7 @@ def publish_scope_successor(workspace, request_id, previous_scope, *, item_rank=
                 and (report.get("scope_progress") or {}).get("project_folder_verified") is True)
             or (has_new_policy and report["state"] == "scope_needs_followup"
                 and (report.get("scope_progress") or {}).get("project_folder_verified") is True)
+            or recheck_target
             or (not advancing and desktop_step(report) == action), "本次资料范围尚不能续核。")
     request, request_ref = read_record(workspace, REQUESTS, request_id)
     scope_id, previous_task, task_ref = current_scope(workspace, request_id, request_ref)
@@ -945,6 +977,22 @@ def publish_scope_successor(workspace, request_id, previous_scope, *, item_rank=
         require(type(item_rank) is int and request["order_mode"] == "strict"
                 and 1 <= item_rank <= len(request["items"]), "单项核对须匹配原申请顺序。")
     receipt, receipt_ref = read_record(workspace, RECEIPTS, scope_id)
+    if grouped_target_recheck:
+        from grouped_acquisition import allows_group_transfer
+
+        proof = (receipt.get("result") or {}).get("dedicated_transfer_readback") or {}
+        child = ranked_task_id(request_id, item_rank)
+        _, decision = read_record(workspace, DECISIONS, child + "-approved", missing=True)
+        _, formal = read_record(workspace, TASKS, child, missing=True)
+        require(recheck_target and request.get("acquisition_group_id")
+                and allows_group_transfer(workspace, request_id) and decision is None and formal is None
+                and scope_dispatch(workspace, scope_id, task_ref) == ("notification_accepted", receipt.get("session_id"))
+                and receipt.get("task_sha256") == task_ref["sha256"] and receipt.get("execution_allowed") is False
+                and proof.get("transfer_request_ref") == request_ref and proof.get("account_logged_in") is True
+                and proof.get("current_official_challenge_visible") is False
+                and type(proof.get("cloud_submissions")) is int and proof["cloud_submissions"] == 0
+                and proof.get("target_readback_verified") is not True,
+                "分组父目录续核须绑定原只读回执及零提交，且当前无正式转存授权。")
     next_id = scope_successor_id(request_id, request_ref, task_ref, receipt_ref)
     observed_at = receipt["result"]["dedicated_transfer_readback"]["observed_at"]
     inputs = {"kind": "dedicated_transfer_readback", "transfer_request_ref": request_ref}
@@ -1225,16 +1273,22 @@ def verified_final_deliveries(workspace, request, request_ref, rank, final):
             and all(check(workspace, request_ref, item_rank, ref) for item_rank, ref in enumerate(refs, 1)))
 
 
-def submit_request(workspace, review, snapshot_id, *, transport_first=False):
-    """The website can freeze intent and ask for evidence. It cannot attest a user."""
+def prepare_request(workspace, review, snapshot_id, *, transport_first=False, acquisition_group_id=None):
+    """Freeze the exact request bytes before installing a request or its scope task."""
     items = review["items"]
     require(1 <= len(items) <= MAX_BATCH, "每次最多核对 4 项转存资料。")
     require(all(all(isinstance(row.get(name), str) and OPAQUE.fullmatch(row[name])
                     for name in IDENTITY) for row in items), "请先核对资料的版本和发布来源。")
+    if acquisition_group_id is not None:
+        require(isinstance(acquisition_group_id, str) and ACQUISITION_GROUP_ID.fullmatch(acquisition_group_id)
+                and transport_first and len(items) == 1 and type(items[0].get("item_rank")) is int
+                and items[0]["item_rank"] == 1,
+                "同组取得需要原有的单项母文件夹申请。")
     from workspace_paths import UNIFIED_INTAKE_LAYOUT, path_bindings, validate_cloud_destination
 
     existing_id = saved_request(workspace, review["revision"], review["order_mode"],
-                                [item["resource_version_id"] for item in items], transport_first=transport_first)
+                                [item["resource_version_id"] for item in items], transport_first=transport_first,
+                                acquisition_group_id=acquisition_group_id)
     previous, _ = read_record(workspace, REQUESTS, existing_id) if existing_id else (None, None)
     binding = path_bindings(workspace=workspace) if previous is None else None
     receive_target = validate_cloud_destination(previous["receive_target"] if previous else binding["cloud_destination"])
@@ -1242,6 +1296,8 @@ def submit_request(workspace, review, snapshot_id, *, transport_first=False):
     if transport_first:
         require(review["order_mode"] == "strict", "连续制作按清单顺位取得资料。")
         identity.append("transport_first")
+    if acquisition_group_id is not None:
+        identity.append(acquisition_group_id)
     request_id = "transfer-" + digest(identity)[:40]
     require(existing_id is None or request_id == existing_id, "原申请的资料或接收目录不一致，请核对原记录。")
     stamp = review["created_at"]
@@ -1257,22 +1313,35 @@ def submit_request(workspace, review, snapshot_id, *, transport_first=False):
             require(root.is_relative_to(workspace) and root.is_dir(), "统一收件位置暂不可用。")
             fixed_intake = {"intake_binding": {"version_id": binding["version_id"],
                            "root": root.relative_to(workspace).as_posix(), "layout": UNIFIED_INTAKE_LAYOUT}}
-    data = {
+    return {
         **base_record("transfer_request", request_id, "await_dsh_scope", stamp),
         "snapshot_id": snapshot_id, "draft_revision": review["revision"], "review_id": review["event_id"],
         "selection_sha256": review["selection_sha256"], "order_mode": review["order_mode"], "receive_target": receive_target,
         **({"transport_first": True} if transport_first else {}),
+        **({"acquisition_group_id": acquisition_group_id} if acquisition_group_id is not None else {}),
         **fixed_intake,
         "items": [{name: row[name] for name in (*IDENTITY, "source_id", "source_revision", "queue_item_id", "item_rank")}
                   for row in items],
     }
-    ref = publish_record(workspace, REQUESTS, request_id, data)
+
+
+def publish_submitted_request(workspace, request):
+    request_id, stamp = request["record_id"], request["observed_at"]
+    ref = publish_record(workspace, REQUESTS, request_id, request)
     scope_id = request_id + "-scope"
     inputs = {"kind": "dedicated_transfer_readback", "transfer_request_ref": ref}
-    if transport_first:
+    if request.get("transport_first") is True:
         inputs.update(item_rank=1, acquisition_scope="project_folder")
     poll = task_record(scope_id, stamp, inputs)
     publish_record(workspace, TASKS, scope_id, poll)
+
+
+def submit_request(workspace, review, snapshot_id, *, transport_first=False, acquisition_group_id=None):
+    """The website can freeze intent and ask for evidence. It cannot attest a user."""
+    request = prepare_request(workspace, review, snapshot_id, transport_first=transport_first,
+                              acquisition_group_id=acquisition_group_id)
+    publish_submitted_request(workspace, request)
+    request_id = request["record_id"]
     return request_status(workspace, request_id)
 
 
@@ -1499,16 +1568,44 @@ def batch_control_status(workspace, request_id, *, report=None):
     return result
 
 
-def change_batch_control(workspace, request_id, action, expected, report):
+def change_batch_control(workspace, request_id, action, expected, report, *, control_evidence=None):
     current = batch_control_status(workspace, request_id, report=report)
     require(expected == current["expected"] and report["state"] != "projects_delivered", "申请状态已变化，请刷新。")
     require((action == "resume" and current["paused"]) or (action == "pause" and not current["paused"]),
             "申请状态已变化，请刷新。")
     _, request_ref = read_record(workspace, REQUESTS, request_id)
-    write_action_record(workspace, request_id + "-batch-continuation", {
+    record_id = request_id + "-batch-continuation"
+    record = {
         "record_type": "batch_continuation_control", "request_ref": request_ref,
         "revision": current["revision"] + 1, "observed_at": now(), "state": "paused" if action == "pause" else "active",
-    })
+    }
+    if control_evidence is not None:
+        fields = {"source", "task_id", "session_id", "pause_event_ref", "paused_at"}
+        if action == "resume":
+            fields.update(("user_message_reference", "observed_at"))
+        source = "codex-physical-pause" if action == "pause" else "codex-user-resume"
+        require(isinstance(control_evidence, dict) and set(control_evidence) == fields
+                and control_evidence["source"] == source
+                and re.fullmatch(r"download-[a-f0-9]{40}", control_evidence["task_id"])
+                and re.fullmatch(r"session-[a-f0-9-]{36}", control_evidence["session_id"])
+                and re.fullmatch(r"codex-tool:exec-[a-f0-9-]{36}", control_evidence["pause_event_ref"]),
+                "原生下载接续缺少可核对的控制权事件。")
+        paused_at = stamp(control_evidence["paused_at"])
+        recorded_at = stamp(record["observed_at"])
+        require(paused_at is not None and recorded_at is not None and paused_at <= recorded_at,
+                "原生下载的暂停时间无法核对。")
+        if action == "resume":
+            previous, _ = read_record(workspace, ACTIONS, record_id)
+            earlier = previous.get("control_evidence")
+            observed = stamp(control_evidence["observed_at"])
+            require(isinstance(earlier, dict) and earlier.get("source") == "codex-physical-pause"
+                    and all(earlier.get(field) == control_evidence[field] for field in fields
+                            - {"source", "user_message_reference", "observed_at"})
+                    and re.fullmatch(r"codex-turn:[a-f0-9-]{36}", control_evidence["user_message_reference"])
+                    and observed is not None and paused_at <= observed <= recorded_at,
+                    "原生下载的用户接续与本次暂停不符。")
+        record["control_evidence"] = control_evidence
+    write_action_record(workspace, record_id, record)
     return batch_control_status(workspace, request_id, report=report)
 
 
@@ -1675,6 +1772,10 @@ def ready_dsh(workspace, request_id, action, expected_scope=None, *, expected_it
         require(latest.get("scope_id") == expected_scope, "核对任务已变化，请刷新。")
     status = dsh_dedicated.cutover_inspect()
     platform_action = "project_folder_approve" if acquisition_scope == "project_folder" else action
+    if platform_action == "project_folder_approve":
+        from grouped_acquisition import allows_group_transfer
+
+        require(allows_group_transfer(workspace, request_id), "取得组仍在处理前一项。")
     require(status["legacy_queue"] == "paused"
             and scoped_project_folder_available(workspace, request_id, platform_action, status["hold_scopes"])
             and not status["coordinator_held"] and not status["dispatch_unsettled"]
@@ -1779,8 +1880,12 @@ def dispatch_project_folder(workspace, request_id):
     sys.path.insert(0, str(workspace / "_tools"))
     import dsh_dedicated as dsh
 
+    from grouped_acquisition import allows_group_transfer
+
     require(REQUEST_ID.fullmatch(request_id or "") is not None, "原申请编号无效。")
     request, request_ref = read_record(workspace, REQUESTS, request_id)
+    if request.get("acquisition_group_id") is not None:
+        require(allows_group_transfer(workspace, request_id), "取得组仍在处理前一项。")
     rank = request_status(workspace, request_id).get("active_item_rank", 1)
     child = ranked_task_id(request_id, rank)
     task, _ = read_record(workspace, TASKS, child)
@@ -1814,6 +1919,10 @@ def advance_project_folder(workspace, request_id):
         return None
     rank, child = report["active_item_rank"], report["active_task_id"]
     request, request_ref = read_record(workspace, REQUESTS, request_id)
+    if group_id := request.get("acquisition_group_id"):
+        from grouped_acquisition import assert_group_delivery_ready
+
+        assert_group_delivery_ready(workspace, group_id, request_id)
     queue_item = request["items"][rank - 1]["queue_item_id"]
     intake, intake_ref = read_record(workspace, "_exchange/codex/intake/", queue_item, missing=True)
     if not intake or intake.get("download_complete") is not True:

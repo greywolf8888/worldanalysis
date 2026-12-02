@@ -361,17 +361,17 @@ def exact_historical_binding(workspace, gap, categories, *, require_source=True,
     entry = local_child(workspace, gap["entry"])
     project = entry.parent.parent
     vault = project.parent
-    if vault not in categories or named_entry(project) != entry or project.name != gap["title"]:
+    allowed_categories = categories.get(vault, set())
+    if not allowed_categories or named_entry(project) != entry or project.name != gap["title"]:
         raise ValueError(f"教材入口不属于登记的日常库 {entry}")
-    candidates = categories[vault]
-    if recorded_category is not None:
-        if recorded_category not in candidates:
-            raise ValueError(f"历史教材分类已不属于登记的日常库 {entry}")
-        category = recorded_category
-    elif len(candidates) == 1:
-        category, = candidates
+    if recorded_category is None:
+        if len(allowed_categories) != 1:
+            raise ValueError(f"日常库对应多个分类，须核实历史教材原分类 {entry}")
+        category, = allowed_categories
+    elif recorded_category not in allowed_categories:
+        raise ValueError(f"原分类不属于当前登记的日常库 {entry}")
     else:
-        raise ValueError(f"日常库对应多个收件分类，须核实历史教材原分类 {entry}")
+        category = recorded_category
 
     receipt, = gap["receipts"]
     package_path = Path(receipt["package"])
@@ -429,9 +429,9 @@ def exact_historical_binding(workspace, gap, categories, *, require_source=True,
 
 
 def vault_categories(workspace):
-    rows, categories = [], {}
+    rows, categories = [], defaultdict(set)
     for category, _, batch, source, vault in registered_batches(workspace):
-        categories.setdefault(vault, set()).add(category)
+        categories[vault].add(category)
         rows.extend((category, source, row) for row in batch["projects"])
     return categories, published_paths(workspace, rows)
 
@@ -458,12 +458,12 @@ def store_historical_bindings(workspace, report):
             try:
                 if local_child(workspace, gap["entry"]) in published:
                     continue
-                prior = entries.get(prior_by_path.get(gap["entry"]))
+                prior_id = prior_by_path.get(gap["entry"])
+                prior_category = entries[prior_id]["category"] if prior_id else None
                 binding = exact_historical_binding(
-                    workspace, gap, categories, recorded_category=prior.get("category") if prior else None,
+                    workspace, gap, categories, recorded_category=prior_category,
                 )
                 current = entries.get(binding["id"])
-                prior_id = prior_by_path.get(binding["entry"])
                 if (prior_id and prior_id != binding["id"]
                         or current and current["entry"] != binding["entry"]
                         and local_child(workspace, current["entry"]).exists()):

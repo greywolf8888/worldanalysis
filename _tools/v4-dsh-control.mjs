@@ -308,7 +308,10 @@ async function dispatchRoute() {
   if (file.size > 4096) throw new ControlError('Transfer routing record exceeded its size limit.');
   const route = JSON.parse(await readFile(DISPATCH_ROUTE, 'utf8'));
   if (!object(route) || route.schema_version !== 1 || !boundedInteger(route.revision, 1)
-    || !['legacy', 'paused', 'dedicated'].includes(route.mode)) throw new ControlError('Invalid transfer routing record.');
+    || !['legacy', 'paused', 'dedicated'].includes(route.mode)
+    || (Object.hasOwn(route, 'purpose') && (route.mode !== 'dedicated' || route.purpose !== 'grouped_saved_download'))) {
+    throw new ControlError('Invalid transfer routing record.');
+  }
   return route;
 }
 
@@ -655,6 +658,9 @@ async function dispatch(args, mode = 'transfer') {
   if (!readOnly && route.mode === 'legacy' && !MAIN_SESSION) throw new ControlError('Local legacy binding has not been configured.');
   if (!readOnly && route.mode === 'paused') throw new ControlError('Worldanalysis formal dispatch is paused.');
   if (download && route.mode !== 'dedicated') throw new ControlError('The dedicated download route is unavailable.');
+  if (!readOnly && !download && route.purpose === 'grouped_saved_download') {
+    throw new ControlError('The grouped route only admits the already-saved item download.');
+  }
   const binding = readOnly || route.mode === 'dedicated' ? await dedicatedBinding() : { sessionId: MAIN_SESSION, home: DISCOVERY_HOME };
   if (readOnly || download) args = { ...args, sessionId: binding.sessionId, taskPath: `_exchange/control/tasks/${args.taskId}.json` };
   if (args.sessionId !== binding.sessionId) throw new ControlError('Dispatch is restricted to the active transfer session.');

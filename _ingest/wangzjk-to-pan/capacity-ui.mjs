@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { readLegacyBrowserSettings, validCloudTarget } from './browser-runtime-config.mjs';
-const {currentAccountDOM,currentAccountMatches,proveCurrentAccountTab}=await import(
+const {currentAccountDOM,currentAccountMatches,isOfficialAccountTab,isOfficialActiveAccountTab,proveCurrentAccountTab,tabUrlUnavailable}=await import(
   new URL('./current-account-ui.mjs'+new URL(import.meta.url).search,import.meta.url));
 
 /** Observed live Baidu disk sidebar only; never reads private application state. */
@@ -42,18 +42,23 @@ export function createCapacityInspector(tools,{now=Date.now,browserBinding=null,
    }
    if(currentAccount!==null&&(!keepShareOpen||!currentAccountMatches(currentAccount,{...binding,target:context.destination})))return null;
    const s=await tools.dsh_browser_session({});const pan=s.tabs.find(t=>t.id===binding.panTab),site=s.tabs.find(t=>t.id===binding.siteTab);
-   if(!pan||!pan.url.startsWith('https://pan.baidu.com/')||
+   if(!pan||((!keepShareOpen||!tabUrlUnavailable(pan))&&!pan.url?.startsWith('https://pan.baidu.com/'))||
     (!keepShareOpen&&(!site||pan.id===site.id||!site.url.startsWith('https://www.wangzjk.com/')))||
     (binding.browserSession&&binding.browserSession!==s.session))return null;
    if(keepShareOpen){
     const account=s.tabs.find(t=>t.id===binding.accountTab);
-    if(!pan.active||!account||account.id===pan.id||typeof account.url!=='string'||
-       !/^https:\/\/pan\.baidu\.com\/disk\/main(?:[?#]|$)/.test(account.url))return null;
+    if(!pan.active||!account||account.id===pan.id||(!tabUrlUnavailable(account)&&!isOfficialAccountTab(account)))return null;
     const switched=await tools.dsh_browser_switch_tab({tabId:account.id});
     if(switched.switched!==true)return null;
    }else if(!pan.active)await tools.dsh_browser_switch_tab({tabId:pan.id});
    const previous=pan.url,back=!keepShareOpen&&context.preserve_current===true&&previous.startsWith('https://pan.baidu.com/s/');
    try{
+    if(keepShareOpen){
+     const active=await tools.dsh_browser_session({});
+     const activeTabs=active.tabs?.filter(tab=>tab.active===true)??[];
+     if(active.session!==binding.browserSession||activeTabs.length!==1||activeTabs[0].id!==binding.accountTab||
+        !await isOfficialActiveAccountTab(tools,activeTabs[0]))return null;
+    }
     if(!keepShareOpen){
      const nav=await tools.dsh_browser_do({autoDismiss:false,steps:[{open:{url:'https://pan.baidu.com/disk/main#/index?category=all&path='+encodeURIComponent(legacy.targetRoot)}},{wait_url:{url:'https://pan.baidu.com/disk/main'}}],timeoutMs:20000});
      if(!nav.ok)return null;

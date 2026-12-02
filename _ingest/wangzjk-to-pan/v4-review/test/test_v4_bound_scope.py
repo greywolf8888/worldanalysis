@@ -11,11 +11,125 @@ from unittest.mock import Mock, patch
 
 from catalog_model import digest
 from transfer_requests import (ACTIONS, CAPACITY_WARNING_BYTES, DECISIONS, DISPATCHES, RECEIPTS, REQUESTS, TASKS,
-                               base_record, now, publish_authorized, publish_record, publish_scope_successor, ranked_task_id,
+                               base_record, native_bootstrap_stop_binds, now, publish_authorized, publish_record,
+                               publish_scope_successor, ranked_task_id,
                                read_record, request_status, task_record, validate_elastic_capacity)
 
 
 class BoundScopeTests(unittest.TestCase):
+    def test_browser_bootstrap_stop_requires_exact_runtime_scope_and_zero_effects(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            root = Path(scratch).resolve()
+            at = now()
+            parent = 'transfer-' + '8' * 40
+            child = ranked_task_id(parent, 1)
+            scope_id = parent + '-scope'
+            session = 'session-11111111-1111-4111-8111-111111111111'
+            request_ref = {'path': REQUESTS + parent + '.json', 'sha256': '1' * 64}
+            scope_task_ref = publish_record(root, TASKS, scope_id, task_record(scope_id, at, {
+                'kind': 'dedicated_transfer_readback', 'item_rank': 1,
+                'acquisition_scope': 'project_folder', 'transfer_request_ref': request_ref}))
+            scope_ref = publish_record(root, RECEIPTS, scope_id, {'producer': 'dsh', 'execution_allowed': False,
+                 'task_id': scope_id, 'task_sha256': scope_task_ref['sha256'], 'session_id': session})
+            authorization = {'path': DECISIONS + child + '-approved.json', 'sha256': '2' * 64}
+            task = task_record(child, at, {'acquisition_scope': 'project_folder', 'request_item_rank': 1,
+                               'transfer_request_ref': request_ref, 'scope_receipt_ref': scope_ref},
+                               session=session, authorization=authorization)
+            task_ref = publish_record(root, TASKS, child, task)
+            dispatch = {'taskId': child, 'sha256': task_ref['sha256'], 'sessionId': session, 'cursorBefore': 9, 'at': at}
+            (root / DISPATCHES).mkdir(parents=True)
+            for suffix, row in (('attempt', dispatch), ('accepted', {**dispatch, 'accepted': True})):
+                (root / DISPATCHES / f'{child}.{suffix}.json').write_text(json.dumps(row), encoding='utf-8')
+            _, acceptance_ref = read_record(root, DISPATCHES, child, suffix='.accepted.json')
+            reason = 'ORIGINAL_BOUND_BROWSER_REQUIRED'
+            facts = {
+                'state': 'native_tool_stopped', 'reason': reason, 'acquisition_scope': 'project_folder',
+                'item_rank': 1, 'authorization_ref': authorization, 'acceptance_ref': acceptance_ref,
+                'scope_receipt_ref': scope_ref, 'observed_at': at, 'native_tool_call_count': 1,
+                'native_tool_return': {'state': 'stopped', 'reason': reason, 'cloud_submissions': None,
+                                       'plan_published': False, 'runner_version': '1.0.5'},
+                'cloud_submissions': None, 'saved_target_object_id': None,
+                **dict.fromkeys(('plan_published', 'saved_target_readback_verified', 'download_started',
+                                 'prior_claim_or_journal_effect_verified', 'alternate_ui_submission_attempted',
+                                 'cloud_children_accessed_by_operator', 'legacy_queue_changed_by_operator'), False),
+                'postcondition_files': dict.fromkeys(('formal_plan_present', 'native_attempt_marker_present',
+                                                     'native_run_receipt_present'), False),
+            }
+            receipt = {'schema_version': 1, 'plan_version': 'V4', 'state': 'needs_followup',
+                       'record_type': 'dsh_receipt', 'producer': 'dsh', 'execution_allowed': False,
+                       'cwd': str(root), 'task_id': child, 'task_sha256': task_ref['sha256'], 'session_id': session}
+
+            def binds(**changes):
+                return native_bootstrap_stop_binds(root, child, task_ref, task,
+                    {**receipt, 'result': {'confirmed_transfer': {**facts, **changes}}})
+
+            self.assertTrue(binds())
+            self.assertFalse(binds(native_tool_return={**facts['native_tool_return'], 'runner_version': '1.0.4'}))
+            self.assertFalse(binds(scope_receipt_ref={**scope_ref, 'sha256': 'a' * 64}))
+            self.assertFalse(binds(acceptance_ref={**acceptance_ref, 'sha256': 'b' * 64}))
+            self.assertFalse(binds(prior_claim_or_journal_effect_verified=True))
+            self.assertFalse(binds(postcondition_files={**facts['postcondition_files'], 'native_attempt_marker_present': True}))
+            (root / scope_ref['path']).write_text('{}', encoding='utf-8')
+            self.assertFalse(binds())
+
+    def test_group_target_recheck_keeps_original_scope_and_checks_zero_remote_writes(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            workspace = Path(scratch).resolve()
+            at = now()
+            parent = "transfer-" + "2" * 40
+            scope = parent + "-scope"
+            root = {**base_record("transfer_request", parent, "await_dsh_scope", at), "order_mode": "strict",
+                    "transport_first": True, "acquisition_group_id": "acquisition-group-" + "b" * 40,
+                    "items": [{"item_rank": 1}]}
+            request_ref = publish_record(workspace, REQUESTS, parent, root)
+            task = task_record(scope, at, {"kind": "dedicated_transfer_readback", "item_rank": 1,
+                                          "acquisition_scope": "project_folder", "transfer_request_ref": request_ref})
+            task_ref = publish_record(workspace, TASKS, scope, task)
+            proof = {"transfer_request_ref": request_ref, "account_logged_in": True, "cloud_submissions": 0,
+                     "current_official_challenge_visible": False, "target_readback_verified": False, "observed_at": at}
+            report = {"state": "scope_needs_followup", "scope_progress": {"project_folder_verified": True}}
+            receipt = {"session_id": "original-session", "task_sha256": task_ref["sha256"], "execution_allowed": False,
+                       "result": {"dedicated_transfer_readback": proof}}
+            with (patch("transfer_requests.request_status", return_value=report),
+                  patch("transfer_requests.scope_dispatch", return_value=("notification_accepted", "original-session")),
+                  patch("grouped_acquisition.allows_group_transfer", return_value=True)):
+                receipt_path = workspace / RECEIPTS / (scope + ".json")
+                receipt_path.parent.mkdir(parents=True)
+                proof["cloud_submissions"] = 1
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "零提交"):
+                    publish_scope_successor(workspace, parent, scope, project_folder=True, grouped_target_recheck=True)
+                proof["cloud_submissions"] = 0
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                _, receipt_ref = read_record(workspace, RECEIPTS, scope)
+                after = publish_scope_successor(workspace, parent, scope, project_folder=True, grouped_target_recheck=True)
+                new_task, _ = read_record(workspace, TASKS, after)
+                self.assertIs(new_task["execution_allowed"], False)
+                self.assertEqual(new_task["inputs"], task["inputs"])
+                self.assertEqual(read_record(workspace, RECEIPTS, scope)[1], receipt_ref)
+
+    def test_register_work_order_pins_exact_turn_and_request_without_rewriting(self):
+        from batch_work_order import register_user_batch_order, validate_user_batch_order
+
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            workspace = Path(scratch).resolve()
+            identifier = "transfer-" + "3" * 40
+            at = now()
+            request = {**base_record("transfer_request", identifier, "await_dsh_scope", at),
+                       "transport_first": True, "items": [{"item_rank": 1}]}
+            ref = publish_record(workspace, REQUESTS, identifier, request)
+            turn = {"user_thread_id": "11111111-1111-4111-8111-111111111111",
+                    "user_turn_id": "22222222-2222-4222-8222-222222222222",
+                    "user_message_id": "33333333-3333-4333-8333-333333333333", "confirmed_at": at}
+            with self.assertRaises(ValueError):
+                register_user_batch_order(workspace, {**ref, "sha256": "e" * 64}, **turn)
+            self.assertFalse((workspace / DECISIONS).exists())
+            saved = register_user_batch_order(workspace, ref, **turn)
+            self.assertEqual(saved, register_user_batch_order(workspace, ref, **turn))
+            self.assertTrue(validate_user_batch_order(workspace, ref, saved, 1, operation="download_project_folder"))
+            with self.assertRaisesRegex(ValueError, "记录已有不同版本"):
+                register_user_batch_order(workspace, ref, **{**turn, "user_message_id": turn["user_turn_id"]})
+
     def test_automatic_native_slot_without_primary_requires_exact_scope_and_settled_result(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
             root = Path(scratch).resolve()

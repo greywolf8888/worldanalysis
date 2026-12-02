@@ -1,6 +1,7 @@
 """Production contract regression. Synthetic approvals stay in memory, never publish files."""
 import json
 import os
+import subprocess
 from copy import deepcopy
 from datetime import datetime,timezone,timedelta
 from hashlib import sha256
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import patch
 from catalog_model import open_index, compact, digest, SITE
 from course_completion import verified_companion_install
-from production_bridge import LocalProjection, exact_map, batch_directory, received_file_facts, signed_reader_files
+from production_bridge import LocalProjection, exact_map, batch_directory, historical_textbooks, received_file_facts, signed_reader_files
 from confirm_gate import inspect_for_original_executor,receipt_binds,readiness,ordered_items_sha256
 from v4_exchange import selection_sha256
 
@@ -47,6 +48,112 @@ class ConfirmationGate(unittest.TestCase):
         p,a,k=fixture();k['crawl']['platform_cleared']=False;self.assertEqual(inspect_for_original_executor(p,a,**k)['code'],'ORIGINAL_COORDINATOR_OR_PLATFORM_HOLD')
 
 class ProductionProjection(unittest.TestCase):
+    def test_pending_originals_explanation_requires_named_same_edition_and_formal_claim_history(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            workspace = Path(scratch).resolve()
+            package = workspace / '整理结果/课程教材/来件项目'
+            work = package / '.course/work'
+            work.mkdir(parents=True)
+            receipt_dir = workspace / '_qa/来件复核'
+            receipt_dir.mkdir(parents=True)
+            source = workspace / 'intake/version/原件'
+            source.mkdir(parents=True)
+            original = source / '发放说明.txt'
+            original.write_bytes(b'pointer')
+            files = [{'file': original.name, 'bytes': 7, 'mtime_ns': original.stat().st_mtime_ns}]
+
+            def record(path, value):
+                raw = compact(value)
+                path.write_bytes(raw)
+                return {'path': path.relative_to(workspace).as_posix(), 'sha256': sha256(raw).hexdigest()}
+
+            roles = workspace / '整理结果/生产控制/上线状态.json'
+            roles.parent.mkdir()
+            role_value = {'test_thread': 'named-independent', 'analysis_thread': 'named-producer'}
+            record(roles, role_value)
+            body = '实收只有资料入口。'.encode()
+            note = work / f'{package.name}.md'
+            note.write_bytes(body)
+            candidate = {'path': note.relative_to(workspace).as_posix(), 'sha256': sha256(body).hexdigest()}
+            claim_at = '2026-12-02T02:26:09+08:00'
+            changed_at = '2026-12-02T02:40:56+08:00'
+            identity = {'source_sha256': 'a' * 64, 'package': str(package)}
+            queue_id, project_id = 'queue-identity', 'local-identity'
+            registration = {'id': project_id, 'sequence': 4, 'name': source.name, 'metadata': files,
+                            'status': '待补原件', 'package_ready': True, 'last_changed': changed_at, **identity,
+                            'v4_order': {'queue_item_id': queue_id},
+                            'history': [{'status': '处理中', 'last_changed': claim_at, **identity}]}
+            manifest = workspace / '整理结果/batch.json'
+            manifest_value = {'source': str(source.parent), 'projects': [registration]}
+            batch = record(manifest, manifest_value)
+            reader = record(receipt_dir / '独立重开.json', {
+                'observed_at': '2026-12-02T02:32:00+08:00', 'reader': {'reopened': True, 'reached_bottom': True,
+                    'body': {'bytes': len(body), 'sha256': candidate['sha256']}},
+            })
+            version = {'source_id': 'original', 'source_revision': 'revision', 'resource_version_id': 'version'}
+            independent = record(receipt_dir / '具名结果.json', {
+                'schema': 1, 'kind': 'received_resource_candidate_independent_review', 'decision': '通过',
+                'disposition': '待补原件', 'candidate_kind': '资源说明', 'candidate': candidate, 'reader': reader,
+                'candidate_sha256': candidate['sha256'], 'article_id': 606044, 'local_project_id': project_id,
+                'sequence': 4, 'rank': 1, 'batch_ref': batch['path'], 'source_sha256': identity['source_sha256'],
+                **version, 'count': 1, 'bytes': 7, 'course_acceptance_completed': False,
+                'formal_publication_applied': False, 'reviewer_thread_id': role_value['test_thread'],
+                'reviewer': {'thread_id': role_value['test_thread']}, 'reviewed_at': '2026-12-02T02:34:00+08:00',
+            })
+            command = record(work / '登记命令.json', {
+                'observed_at': '2026-12-02T02:41:00+08:00', 'exit_code': 0, 'status_readback': '待补原件',
+                'changed_rows': [4], 'batch_after': batch, 'source_sha256': identity['source_sha256'],
+                'signed_review': independent, 'reader': reader, 'candidate': candidate,
+            })
+            record(work / '606044待补原件正式读回.json', {
+                'schema': 1, 'project_number': 606044, 'status': '待补原件', 'course_complete': False,
+                'official_textbook_entry_exists': False, 'batch': batch, 'sequence': 4, 'candidate': candidate,
+                'source_sha256': identity['source_sha256'], 'intake_file_count': 1, 'intake_bytes': 7,
+                'independent_review': independent, 'same_edition_obsidian': reader, 'command_receipt': command,
+                'observed_at': '2026-12-02T02:43:00+08:00',
+            })
+            local = LocalProjection(SimpleNamespace(by_id={}))
+            project = {'local_project_id': project_id, 'analysis': {'state': 'awaiting_originals'},
+                       'evidence': {'manifest': str(manifest)}, 'download': {'directory': str(source)}}
+            item = {'item_rank': 1, 'queue_item_id': queue_id, 'article_id': '606044', **version}
+            intake = {'local_project_id': project_id, 'files': files, 'download_complete': True, **version}
+            bindings = [{'state': 'observed', 'category': '统一收件', 'manifest': str(manifest),
+                         'analysis_work': str(package.parent)}]
+
+            def display():
+                references = {}
+                with patch('production_bridge.path_bindings', side_effect=ValueError('no override')):
+                    view = local.batch_item(workspace, item, intake, source, {project_id: project}, {}, bindings, {},
+                                            resource_refs=references)
+                return view, references
+
+            view, references = display()
+            self.assertEqual(view['phase'], 'awaiting_originals')
+            self.assertEqual(view['claimed_at'], claim_at)
+            self.assertEqual(view['phase_updated_at'], changed_at)
+            self.assertTrue(view['resource_entry'])
+            self.assertNotIn('reader_href', view)
+            self.assertNotIn('started_at', view)
+            self.assertEqual(references, {1: candidate})
+            self.assertNotIn('candidate', view)
+
+            record(roles, {**role_value, 'test_thread': 'wrong-role'})
+            view, references = display()
+            self.assertEqual(view['phase'], 'awaiting_originals')
+            self.assertNotIn('resource_entry', view)
+            self.assertEqual(references, {})
+            record(roles, role_value)
+            note.write_bytes(body + b'changed')
+            self.assertNotIn('resource_entry', display()[0])
+            note.write_bytes(body)
+            registration['history'] = []
+            record(manifest, manifest_value)
+            view, _ = display()
+            self.assertTrue(view['resource_entry'])
+            self.assertNotIn('claimed_at', view)
+            original.write_bytes(b'changed source bytes')
+            self.assertEqual(display()[0]['phase'], 'files_review')
+
     def test_confirmed_batch_folders_require_project_children_and_current_file_metadata(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
             base = Path(scratch).resolve()
@@ -302,3 +409,44 @@ class ProductionProjection(unittest.TestCase):
         def broken():raise ValueError('test unavailable')
         box.load=broken;box.loaded_at=-10000000; g=box.get(); self.assertEqual(g['sync_state'],'pending_sync');self.assertEqual(g['observed_at'],'2026-11-26T14:00:00Z')
         p=readiness(lib,box,{'ids':[],'bindings':{},'revision':0});self.assertEqual(p['eligible_for_confirmation'],0);self.assertIsNone(p['actual_remaining_bytes']);self.assertFalse(p['execution_allowed'])
+
+    def test_local_project_count_distinguishes_unknown_empty_and_last_observed(self):
+        def unavailable():
+            raise ValueError('projection unavailable')
+
+        box = LocalProjection(SimpleNamespace(), load=unavailable)
+        self.assertEqual(box.local_rows(1), {'sync_state': 'pending_sync', 'observed_at': None,
+                                             'page': 1, 'count': None, 'items': []})
+
+        observed_at = '2026-11-26T14:00:00Z'
+        last = {'projection_status': 'available', 'observed_at': observed_at, 'projects': []}
+        box.load = lambda: last
+        box.loaded_at = -10000000
+        self.assertEqual(box.local_rows(1), {'sync_state': 'live', 'observed_at': observed_at,
+                                             'page': 1, 'count': 0, 'items': []})
+
+        box.load = unavailable
+        box.loaded_at = -10000000
+        self.assertEqual(box.local_rows(1), {'sync_state': 'pending_sync', 'observed_at': observed_at,
+                                             'page': 1, 'count': 0, 'items': []})
+
+    def test_historical_child_failure_cannot_report_an_empty_healthy_library(self):
+        box = LocalProjection(SimpleNamespace(), load=lambda: {'projection_status': 'available',
+                              'observed_at': '2026-11-26T14:00:00Z', 'projects': []})
+        empty = SimpleNamespace(stdout=compact({'schema': 1, 'kind': 'worldanalysis_historical_textbook_bindings',
+                                                'observed_at': None, 'entries': []}))
+        with (patch('production_bridge.HISTORICAL_SCRIPT', Path(__file__).resolve()),
+              patch('production_bridge.subprocess.run') as launch):
+            launch.side_effect = subprocess.TimeoutExpired('history', 8)
+            self.assertIsNone(historical_textbooks())
+            launch.side_effect = None
+            launch.return_value = empty
+            self.assertEqual(historical_textbooks(), [])
+
+        with (patch.object(box, 'roots', return_value={Path(__file__).resolve().parent}),
+              patch('production_bridge.historical_textbooks', side_effect=[None, []])):
+            self.assertEqual(box.textbooks(1)['sync_state'], 'partial')
+            box.history_at = -float('inf')
+            verified = box.textbooks(1)
+        self.assertEqual(verified['sync_state'], 'live')
+        self.assertEqual(verified['count'], 0)

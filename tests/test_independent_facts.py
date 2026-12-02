@@ -83,6 +83,28 @@ class IndependentFactTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "实际证据"):
             validate_independent_receipt(BODY, review, approved)
 
+    def test_new_edition_requires_independent_semantic_support(self):
+        review = candidate()
+        old_receipt = approved_test_fixture(BODY, review)
+        review["snapshot"] = {"semantic_review_schema": 1}
+        approved = approved_test_fixture(BODY, review)
+        with self.assertRaisesRegex(ValueError, "当前正文"):
+            validate_independent_receipt(BODY, review, old_receipt)
+        with self.assertRaisesRegex(ValueError, "F1"):
+            validate_independent_receipt(BODY, review, approved)
+        for row in approved["semantic_review"]:
+            row.update(decision="支持" if row["required"] else "不适用", observation="已对照对应原书证据与风险",
+                       evidence="独立测试夹具记录中的第13讲口述位置")
+        validate_independent_receipt(BODY, review, approved)
+        for risk in ("F5", "F6", "F8"):
+            for decision in ("冲突", "缺证", "待核", "不适用"):
+                with self.subTest(risk=risk, decision=decision):
+                    conflicting = deepcopy(approved)
+                    observed = next(row for row in conflicting["semantic_review"] if row["risk"] == risk)
+                    observed["decision"] = decision
+                    with self.assertRaisesRegex(ValueError, risk):
+                        validate_independent_receipt(BODY, review, conflicting)
+
     def test_separate_receipt_location_used_and_changes_create_new_identity(self):
         review = candidate()
         with TemporaryDirectory() as scratch, patch.dict("os.environ", {"WORLDANALYSIS_COURSE_RUNTIME": scratch}):

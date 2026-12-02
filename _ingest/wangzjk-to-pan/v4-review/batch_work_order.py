@@ -43,3 +43,18 @@ def validate_user_batch_order(workspace, request_ref, order_ref, rank, *, operat
     stored, observed = read_record(workspace, DECISIONS, name)
     require(observed == order_ref, "原批次的用户委托已变化。")
     return verify_work_order(workspace, request_ref, stored, rank, operation=operation)
+
+
+def register_user_batch_order(workspace, request_ref, *, user_thread_id, user_turn_id, user_message_id,
+                              confirmed_at):
+    """Persist the actual user turn for a request already checked by the operator."""
+    from transfer_requests import DECISIONS, publish_record
+
+    identifier = Path(request_ref["path"]).stem + "-user-work-order"
+    record = {"schema_version": 1, "record_type": "user_batch_acquisition_order", "producer": "codex-control",
+              "record_id": identifier, "request_ref": request_ref, "execution_allowed": False,
+              "confirmed_at": confirmed_at, "operations": list(OPERATIONS), "confirmation_actor": "user",
+              "confirmation_channel": "codex_direct_user_work_order", "user_thread_id": user_thread_id,
+              "user_turn_id": user_turn_id, "user_message_id": user_message_id}
+    verify_work_order(workspace, request_ref, record, 1)
+    return publish_record(workspace, DECISIONS, identifier, record)

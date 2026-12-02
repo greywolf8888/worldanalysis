@@ -12,6 +12,17 @@ from source_coverage import fingerprint, substantive_note
 
 
 SCHEMA = 1
+SEMANTIC_REVIEW_SCHEMA = 1
+SEMANTIC_RISKS = {
+    "F1": ("主体、对象及方向", {"actor", "object", "direction"}, {"步骤"}),
+    "F2": ("数值、单位及范围", {"quantity_context"}, {"参数"}),
+    "F3": ("条件、否定及顺序", {"condition", "negation", "sequence"}, {"条件", "步骤"}),
+    "F4": ("实际状态及结果", {"state", "outcome"}, {"状态", "结果", "失败修正"}),
+    "F5": ("讲师、外部与整理者归属", {"attribution"}, set()),
+    "F6": ("项目、原件和正文身份", set(), set()),
+    "F7": ("原图、实际时码、附件及可用性", set(), set()),
+    "F8": ("独立从原件查漏及正文事实反查", set(), set()),
+}
 READER_METHODS = {
     "操作": {"本地操作", "隔离演示", "只读跟做"},
     "理论": {"理论推演", "只读跟做"},
@@ -41,8 +52,39 @@ def required_facts(review):
             rows.append({"claim_id": link["claim_id"], "paragraph_sha256": claims[link["claim_id"]]["paragraph_sha256"],
                          "anchor": link["anchor"], "origin": "原件", "source": label,
                          "source_point_id": point["id"], "source_point": point["summary"],
+                         **({"source_semantics": point["semantics"]} if "semantics" in point else {}),
                          "candidate_fact_sha256": fingerprint([point, link])})
     return rows
+
+
+def semantic_review_rows(review):
+    scope = review["source_scope"]
+    points = scope.get("teaching_points", [])
+    rows = []
+    for risk, (label, slots, kinds) in SEMANTIC_RISKS.items():
+        related = [point["id"] for point in points if point["kind"] in kinds
+                   or slots.intersection(point.get("semantics", {})) or (risk == "F2" and point.get("values"))]
+        required = bool(related) or risk in {"F5", "F6", "F8"}
+        if risk == "F7":
+            required = bool(scope.get("videos") or scope.get("documents") or review["snapshot"].get("companions"))
+        rows.append({"risk": risk, "check": label, "required": required, "point_ids": related,
+                     "decision": "", "observation": "", "evidence": ""})
+    return rows
+
+
+def validate_semantic_review(review, receipt):
+    """Bind the independent risk decisions to the same source scope and edition."""
+    actual = receipt.get("semantic_review")
+    expected = semantic_review_rows(review)
+    if not isinstance(actual, list) or len(actual) != len(expected):
+        raise ValueError("本版缺少测试 agent 对八类原文语义风险的逐项核对")
+    for requested, observed in zip(expected, actual):
+        decisions = {"支持"} if requested["required"] else {"支持", "不适用"}
+        if (not isinstance(observed, dict)
+                or any(observed.get(key) != requested[key] for key in ("risk", "check", "required", "point_ids"))
+                or observed.get("decision") not in decisions
+                or any(not substantive_note(observed.get(key)) for key in ("observation", "evidence"))):
+            raise ValueError(f"独立语义核对尚未通过 {requested['risk']} · {requested['check']}")
 
 
 def identity(body, review):
@@ -60,12 +102,16 @@ def identity(body, review):
             "snapshot", "source_coverage", "episodes", "documents", "supplements", "follow_along")})
     if review.get("scope_review_schema") == TEACHING_SCHEMA:
         result["reader_task_sha256"] = fingerprint(review["reader_task"])
+    if (schema := review.get("snapshot", {}).get("semantic_review_schema")) is not None:
+        if schema != SEMANTIC_REVIEW_SCHEMA:
+            raise ValueError("原文语义复核规则版本不可用")
+        result["semantic_review_schema"] = schema
     return result
 
 
 def needs_receipt(review):
     return bool(required_facts(review) or review.get("scope_review_schema") in SCOPE_SCHEMAS
-                or review.get("snapshot", {}).get("companions"))
+                or review.get("snapshot", {}).get("companions") or review.get("snapshot", {}).get("semantic_review_schema"))
 
 
 def review_runtime():
@@ -104,6 +150,8 @@ def review_request(body, review):
         request["expected_reviewer_thread_id"] = reviewer
     if "teaching_points" in review["source_scope"]:
         request["source_points_observation"] = ""
+    if "semantic_review_schema" in request:
+        request["semantic_review"] = semantic_review_rows(review)
     if review.get("scope_review_schema") in SCOPE_SCHEMAS:
         request["scope_acceptance"] = {"scope_status": review["scope_status"], "prior_scope": review["scope_prior"], "decision": "",
             "coverage_observation": "", "gaps": [{**row, "decision": "", "review_observation": ""}
@@ -152,7 +200,8 @@ def validate_independent_receipt(body, review, receipt, *, expected_reviewer=Non
     expected = required_facts(review)
     if not needs_receipt(review) and receipt is None:
         return
-    if not isinstance(receipt, dict) or any(receipt.get(field) != value for field, value in identity(body, review).items()):
+    current_identity = identity(body, review)
+    if not isinstance(receipt, dict) or any(receipt.get(field) != value for field, value in current_identity.items()):
         raise ValueError("独立事实核验回执与当前正文、原件范围或事实归属不一致，须交测试 agent 复核")
     reviewer = receipt.get("reviewer")
     if (not isinstance(reviewer, dict) or reviewer.get("role") != "测试agent"
@@ -179,6 +228,8 @@ def validate_independent_receipt(body, review, receipt, *, expected_reviewer=Non
     if ("teaching_points" in review["source_scope"]
             and not substantive_note(receipt.get("source_points_observation"))):
         raise ValueError("需记录独立从原件查漏的范围、核对方式和实际差额处置")
+    if "semantic_review_schema" in current_identity:
+        validate_semantic_review(review, receipt)
     if review.get("scope_review_schema") in SCOPE_SCHEMAS:
         scope_acceptance = receipt.get("scope_acceptance")
         if (not isinstance(scope_acceptance, dict) or scope_acceptance.get("scope_status") != review["scope_status"]

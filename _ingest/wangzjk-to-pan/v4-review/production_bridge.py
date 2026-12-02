@@ -26,6 +26,7 @@ SCRIPT_SHA='74233b266ef0bcd3d5d53566786e0169b33cceab3d015e2306582a4290c05485'
 PREVIOUS_SCRIPT=BASE/'.runtime/formal-projection-v2/v4-local-status-preservation.py'
 PREVIOUS_SCRIPT_SHA='7d158324f54a9401fc20aab241a5f8f50c1a9dac1b5ce95bf3737ae5892c0f96'
 HISTORICAL_SCRIPT = BASE / '.runtime/course-production-worktree/_tools/course_production/history_inventory.py'
+HISTORICAL_REGISTER = BASE / RESULTS / '.course-dispatch/历史教材关联.json'
 HEX=re.compile(r'[a-f0-9]{64}\Z')
 PROJECTION_CACHE_SECONDS = 25
 MAX_DOWNLOAD_METADATA_BYTES = 8_388_608
@@ -276,16 +277,28 @@ def projection_snapshot():
 
 def historical_textbooks():
     try:
-        if HISTORICAL_SCRIPT.resolve(strict=True) != HISTORICAL_SCRIPT:
-            return []
+        try:
+            canonical = HISTORICAL_SCRIPT.resolve(strict=True)
+        except FileNotFoundError:
+            try:
+                HISTORICAL_REGISTER.lstat()
+            except FileNotFoundError:
+                return []
+            return None
+        if canonical != HISTORICAL_SCRIPT or not canonical.is_file():
+            return None
         response = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(HISTORICAL_SCRIPT),
                                    '--read-historical'], cwd=BASE, capture_output=True, timeout=8, check=True)
         data = json.loads(response.stdout) if len(response.stdout) <= 1_000_000 else None
-        if isinstance(data, dict) and isinstance(data.get('entries'), list):
+        if (isinstance(data, dict) and type(data.get('schema')) is int and data['schema'] == 1
+                and data.get('kind') == 'worldanalysis_historical_textbook_bindings'
+                and isinstance(data.get('entries'), list)
+                and all(isinstance(row, dict) for row in data['entries'])
+                and (not data['entries'] or stamp(data.get('observed_at')))):
             return data['entries']
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return []
+    return None
 
 
 CLEANUP_STAGES={
@@ -396,6 +409,84 @@ def received_file_facts(workspace, folder, files):
             bytes_present += info.st_size
         return {'files': len(paths), 'bytes': bytes_present, 'free_bytes': disk_usage(folder).free}
     except (OSError, ValueError, TypeError):
+        return None
+
+
+def formal_claim_time(registration):
+    source, package = registration.get('source_sha256'), registration.get('package')
+    if not isinstance(source, str) or not HEX.fullmatch(source) or not isinstance(package, str) or not package:
+        return None
+    history = registration.get('history')
+    rows = [*(history if isinstance(history, list) else ()), registration]
+    times = [point for row in rows if isinstance(row, dict) and row.get('status') == '处理中'
+             and row.get('source_sha256') == source and row.get('package') == package
+             and (point := stamp(row.get('last_changed')))]
+    return min(times).isoformat() if times else None
+
+
+def pinned_resource_receipt(workspace, reference, root):
+    if not isinstance(reference, dict) or set(reference) != {'path', 'sha256'} or Path(reference['path']).is_absolute():
+        raise ValueError('缺少同版资源说明回证')
+    raw = checked_file(workspace / reference['path'], root, 1_000_000)
+    if sha256(raw).hexdigest() != reference['sha256']:
+        raise ValueError('同版资源说明回证已变化')
+    return json.loads(raw)
+
+
+def pending_resource_ref(workspace, item, intake, manifest_path, registration, package, facts):
+    """Verify a signed resource explanation without treating it as a textbook."""
+    article = item.get('article_id')
+    if (not isinstance(article, str) or not re.fullmatch(r'[0-9]{1,20}', article) or package is None
+            or registration.get('status') != '待补原件' or registration.get('package_ready') is not True
+            or intake.get('download_complete') is not True or facts is None):
+        return None
+    work = package / '.course/work'
+    try:
+        record, _ = read_bound(work / f'{article}待补原件正式读回.json', 65_536)
+        candidate = {'path': (work / f'{package.name}.md').relative_to(workspace).as_posix(),
+                     'sha256': record['candidate']['sha256']}
+        batch = record['batch']
+        source_sha = registration['source_sha256']
+        if (type(record.get('schema')) is not int or record['schema'] != 1 or record.get('project_number') != int(article)
+                or record.get('status') != '待补原件' or record.get('course_complete') is not False
+                or record.get('official_textbook_entry_exists') is not False or record.get('candidate') != candidate
+                or batch['path'] != manifest_path.relative_to(workspace).as_posix() or not HEX.fullmatch(batch['sha256'])
+                or record.get('sequence') != registration['sequence'] or record.get('source_sha256') != source_sha
+                or record.get('intake_file_count') != facts['files'] or record.get('intake_bytes') != facts['bytes']):
+            return None
+        body = checked_file(workspace / candidate['path'], work, 4_000_000)
+        if not body or sha256(body).hexdigest() != candidate['sha256']:
+            return None
+        roles, _ = read_bound(workspace / RESULTS / '生产控制/上线状态.json', 1_000_000)
+        reviewer, analyst = roles.get('test_thread'), roles.get('analysis_thread')
+        review_ref, reader_ref = record['independent_review'], record['same_edition_obsidian']
+        review = pinned_resource_receipt(workspace, review_ref, workspace / '_qa')
+        reader = pinned_resource_receipt(workspace, reader_ref, workspace / '_qa')
+        command = pinned_resource_receipt(workspace, record['command_receipt'], work)
+        expected = {'schema': 1, 'kind': 'received_resource_candidate_independent_review', 'decision': '通过',
+                    'disposition': '待补原件', 'candidate_kind': '资源说明', 'candidate': candidate,
+                    'candidate_sha256': candidate['sha256'], 'reader': reader_ref, 'article_id': int(article),
+                    'local_project_id': registration['id'], 'sequence': registration['sequence'],
+                    'rank': item['item_rank'], 'batch_ref': batch['path'], 'source_sha256': source_sha,
+                    'source_id': intake['source_id'], 'source_revision': intake['source_revision'],
+                    'resource_version_id': item['resource_version_id'], 'count': facts['files'], 'bytes': facts['bytes'],
+                    'course_acceptance_completed': False, 'formal_publication_applied': False}
+        reading = reader['reader']
+        dates = [stamp(value) for value in (reader.get('observed_at'), review.get('reviewed_at'),
+                                           registration.get('last_changed'), command.get('observed_at'), record.get('observed_at'))]
+        if (not isinstance(reviewer, str) or not reviewer or not isinstance(analyst, str) or not analyst or reviewer == analyst
+                or review.get('reviewer_thread_id') != reviewer or (review.get('reviewer') or {}).get('thread_id') != reviewer
+                or any(type(review.get(key)) is not type(value) or review[key] != value for key, value in expected.items())
+                or reading.get('reopened') is not True or reading.get('reached_bottom') is not True
+                or reading.get('body') != {'bytes': len(body), 'sha256': candidate['sha256']}
+                or type(command.get('exit_code')) is not int or command['exit_code'] != 0
+                or command.get('status_readback') != '待补原件' or command.get('batch_after') != batch
+                or command.get('changed_rows') != [registration['sequence']] or command.get('source_sha256') != source_sha
+                or command.get('signed_review') != review_ref or command.get('reader') != reader_ref
+                or command.get('candidate') != candidate or not all(dates) or dates != sorted(dates)):
+            return None
+        return candidate
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         return None
 
 
@@ -526,7 +617,7 @@ class LocalProjection:
                 'analysis_date':curr.get('analysis'),'production_date':curr.get('production'),
                 'course_completion':completion,**preservation}
 
-    def batch_items(self, workspace, request, report):
+    def batch_items(self, workspace, request, report, *, resource_refs=None):
         """Project exact request items from existing intake and formal course records."""
         from transfer_requests import REQUESTS, read_record
 
@@ -547,10 +638,12 @@ class LocalProjection:
         except (OSError, ValueError, KeyError, TypeError):
             bindings = []
         projects = {row['local_project_id']: row for row in data.get('projects', [])}
-        return [self.batch_item(workspace, item, intake, source, projects, data, bindings, report, request_ref=request_ref)
+        return [self.batch_item(workspace, item, intake, source, projects, data, bindings, report, request_ref=request_ref,
+                                resource_refs=resource_refs)
                 for item, intake, source in rows]
 
-    def batch_item(self, workspace, item, intake, source, projects, data, bindings, report, *, request_ref=None):
+    def batch_item(self, workspace, item, intake, source, projects, data, bindings, report, *, request_ref=None,
+                   resource_refs=None):
         rank = item['item_rank']
         active = bool(report) and rank == report.get('active_item_rank', 1)
         resource = self.lib.by_id.get(item['resource_version_id']) or {}
@@ -582,6 +675,8 @@ class LocalProjection:
             result['folders']['source'] = {'path': source.as_posix(), **facts}
             result['phase'] = 'intake' if intake.get('download_complete') is True else 'partial'
             result['download_complete'] = intake.get('download_complete') is True
+            if observed := stamp(intake.get('observed_at')):
+                result['intake_at'] = observed.isoformat()
         else:
             result['phase'] = 'files_review'
             result['files_needing_review'] = True
@@ -615,6 +710,18 @@ class LocalProjection:
             if package is not None and package != source:
                 result['folders']['work'] = {'path': package.as_posix()}
         except (OSError, ValueError, KeyError, TypeError):
+            return result
+        if facts is not None and (claimed := formal_claim_time(registration)):
+            result['claimed_at'] = claimed
+        if facts is not None and registration.get('status') == '待补原件':
+            result['phase'] = 'awaiting_originals'
+            if updated := stamp(registration.get('last_changed')):
+                result['phase_updated_at'] = updated.isoformat()
+            reference = pending_resource_ref(workspace, item, intake, Path(binding['manifest']), registration, package, facts)
+            if reference:
+                result['resource_entry'] = True
+                if resource_refs is not None:
+                    resource_refs[rank] = reference
             return result
         if facts is not None and registration.get('status') == '留档' and request_ref is not None:
             reference = self.batch_resource_ref(workspace, request_ref, rank)
@@ -660,7 +767,13 @@ class LocalProjection:
         from transfer_requests import REQUESTS, read_record
 
         actual, request_ref = read_record(workspace, REQUESTS, request['record_id'])
-        reference = self.batch_resource_ref(workspace, request_ref, rank) if actual == request else None
+        if actual != request:
+            raise ValueError('原申请已变化')
+        reference = self.batch_resource_ref(workspace, request_ref, rank)
+        if not reference:
+            pending = {}
+            self.batch_items(workspace, request, {}, resource_refs=pending)
+            reference = pending.get(rank)
         if not reference:
             raise ValueError('资源说明尚未验收或已经变化')
         path = normalize_path(workspace, reference['path'])
@@ -684,6 +797,39 @@ class LocalProjection:
             raise ValueError(READER_UNAVAILABLE)
         path = reader_href_path(workspace, item.get('reader_href'))
         return check_reader_path(path, reader_roots(workspace, self.roots(self.reader_data())))
+
+    def local_pending_resource(self, workspace, project, data, bindings):
+        """Find an exact open action for a registered pending project's original request."""
+        from transfer_requests import REQUESTS, TASKS, read_record
+
+        try:
+            project_id = project['local_project_id']
+            manifest_path = Path((project.get('evidence') or {})['manifest'])
+            if not any(row.get('state') == 'observed' and Path(row['manifest']) == manifest_path for row in bindings):
+                return {}
+            manifest = read_object(manifest_path)
+            matches = [row for row in manifest.get('projects', ()) if row.get('id') == project_id]
+            if len(matches) != 1 or matches[0].get('status') != '待补原件':
+                return {}
+            order = matches[0]['v4_order']
+            task, _ = read_record(workspace, TASKS, order['batch_id'])
+            request_ref = task['inputs']['transfer_request_ref']
+            request = batch_reference(workspace, REQUESTS, request_ref)
+            items = [item for item in request['items'] if item['queue_item_id'] == order['queue_item_id']]
+            if len(items) != 1:
+                return {}
+            item = items[0]
+            intake, source = batch_intake(workspace, request, request_ref, item)
+            result = self.batch_item(workspace, item, intake, source, {project_id: project}, data, bindings, {},
+                                     request_ref=request_ref)
+            if result.get('phase') != 'awaiting_originals':
+                return {}
+            details = {key: result[key] for key in ('claimed_at', 'phase_updated_at') if key in result}
+            if result.get('resource_entry') is True and sys.platform == 'win32':
+                details['resource_open'] = {'request_id': request['record_id'], 'item_rank': item['item_rank']}
+            return details
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            return {}
 
     def exact_targets(self,row):
         found=set(); roots=set(); histories=set()
@@ -735,16 +881,37 @@ class LocalProjection:
                 'scope_note':'本地目录已见、完整下载、分析、验收、教材、清理分别读取；历史双键只连接过去确证身份。',
                 'cloud_live_confirmation_for_cleanup':False,'cloud_deletion_allowed':False,'current_site_total_unknown':True}
     def local_rows(self,page):
-        r=self.get();d=(r['data'] or {}) if r['sync_state'] in ('live','partial') else {}
-        rows=d.get('projects') or [];start=(page-1)*16;links=set(exact_map(d.get('legacy_links') or []).values())
-        return {'sync_state':r['sync_state'],'observed_at':r['observed_at'],'page':page,'count':len(rows),
-                'items':[self.project_view(p,d,'historical_exact_link_available' if p['local_project_id'] in links else 'independently_registered') for p in rows[start:start+16]]}
+        observation = self.get()
+        data = observation['data'] or {}
+        records = data.get('projects')
+        count = len(records) if isinstance(records, list) else None
+        result = {'sync_state': observation['sync_state'], 'observed_at': observation['observed_at'],
+                  'page': page, 'count': count, 'items': []}
+        if count is None or observation['sync_state'] not in ('live', 'partial'):
+            return result
+        start = (page - 1) * 16
+        links = set(exact_map(data.get('legacy_links') or []).values())
+        bindings = None
+        for project in records[start:start + 16]:
+            view = self.project_view(project, data, 'historical_exact_link_available'
+                                     if project['local_project_id'] in links else 'independently_registered')
+            if view.get('analysis_state') == 'awaiting_originals':
+                if bindings is None:
+                    try:
+                        _, bindings = read_bindings(BASE)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        bindings = []
+                view.update(self.local_pending_resource(BASE, project, data, bindings))
+            result['items'].append(view)
+        return result
     def historical_items(self, roots, formal_entries):
         with self.history_guard:
             if monotonic() - self.history_at >= PROJECTION_CACHE_SECONDS:
                 self.history = historical_textbooks()
                 self.history_at = monotonic()
             records = self.history
+        if records is None:
+            return None
         items = {}
         seen = set(formal_entries)
         for row in records:
@@ -794,11 +961,11 @@ class LocalProjection:
                 overview_paths.update((path, root.parent.name) for path in overview_textbook_order(overview, root))
         formal = {Path(project['textbook']['entry']): project for project in rows if project['textbook'].get('entry')}
         reused = legacy_reuse_textbooks(projects, roots, overview_paths)
-        readers = {**reused, **history}
-        entries = dict.fromkeys([*formal, *history, *reused])
+        readers = {**reused, **(history or {})}
+        entries = dict.fromkeys([*formal, *(history or {}), *reused])
         ordered = [path for path in overview_paths if path in entries]
         ordered.extend(path for path in entries if path not in overview_paths)
-        return formal, readers, ordered, overviews, roots
+        return formal, readers, ordered, overviews, roots, history is not None
 
     def textbooks(self, page):
         with self.textbook_guard:
@@ -814,24 +981,26 @@ class LocalProjection:
                         'items': [readonly(item) for item in cached['items']] if cached else [],
                         'overviews': [readonly(item) for item in cached['overviews']] if cached else []}
             data = observation['data'] or {}
-            formal, readers, ordered, overviews, _ = self.textbook_index(data)
+            formal, readers, ordered, overviews, _, history_ready = self.textbook_index(data)
             start = (page - 1) * 16
             items = [self.project_view(formal[path], data, 'independently_registered') if path in formal else readers[path]
                      for path in ordered[start:start+16]]
-            result = {'sync_state': observation['sync_state'], 'observed_at': observation['observed_at'],
+            result = {'sync_state': observation['sync_state'] if history_ready else 'partial',
+                      'observed_at': observation['observed_at'],
                       'display_only': False, 'page': page, 'count': len(ordered),
                       'items': [item for item in items if item['course_completion'].get('textbook')], 'overviews': overviews}
-            if self.textbook_snapshot is not data:
-                self.textbook_pages = {}
-                self.textbook_snapshot = data
-            if page == 1 or 0 <= start < len(ordered):
-                self.textbook_pages[page] = deepcopy(result)
+            if history_ready:
+                if self.textbook_snapshot is not data:
+                    self.textbook_pages = {}
+                    self.textbook_snapshot = data
+                if page == 1 or 0 <= start < len(ordered):
+                    self.textbook_pages[page] = deepcopy(result)
             return result
 
     def textbook_reader(self, workspace, href):
         path = reader_href_path(workspace, href)
         data = self.reader_data()
-        formal, readers, _, overviews, roots = self.textbook_index(data)
+        formal, readers, _, overviews, roots, _ = self.textbook_index(data)
         if path in formal:
             view = self.project_view(formal[path], data, 'independently_registered')
             available = (view.get('obsidian_href') == href

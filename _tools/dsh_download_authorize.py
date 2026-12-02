@@ -114,13 +114,16 @@ def settled_transfer(workspace, task_ref, task, plan_ref, rank, operation_id, po
     return evidence, item, scope, targets
 
 
-def reviewed_transfer(transfer_id, rank, operation_id, policy):
+def reviewed_transfer(transfer_id, rank, operation_id, policy, *, settled=None):
     workspace = dsh.PROJECT
     _, task_ref, task = dsh.task_file(transfer_id, policy.TASKS, limit=65_536)
     route = policy.execution_route(workspace)
     require(route.get('mode') == 'dedicated' and route.get('task_ref') == task_ref,
             '当前专用执行归属未绑定该份已发布的转存任务')
-    session, browser = policy.execution_target(task_ref, workspace)
+    if 'purpose' in route:
+        session, browser = dsh.grouped_download_binding(policy, task_ref, task, route)
+    else:
+        session, browser = policy.execution_target(task_ref, workspace)
     registered = dsh.read_desktop_binding()
     require(session == registered['session_id'] == task.get('target_session_id')
             and browser == route.get('browser_binding') and ID.fullmatch(browser['browserSession']),
@@ -129,9 +132,14 @@ def reviewed_transfer(transfer_id, rank, operation_id, policy):
     require(frozen == route.get('intake_binding') and (task['inputs'].get('kind') != 'confirmed_transfer'
             or task['inputs'].get('scope_receipt_ref') == route.get('readback_ref')),
             '当前专用归属的正式收件或原范围回证与转存任务不同')
-    decision, _ = policy.pin(task['authorization_ref'], policy.DECISIONS, 65_536, workspace)
-    _, plan_ref, _ = dsh.task_file(decision['batch_id'], policy.PLANS, limit=65_536)
-    evidence, item, scope, targets = settled_transfer(workspace, task_ref, task, plan_ref, rank, operation_id, policy)
+    if settled is None:
+        decision, _ = policy.pin(task['authorization_ref'], policy.DECISIONS, 65_536, workspace)
+        _, plan_ref, _ = dsh.task_file(decision['batch_id'], policy.PLANS, limit=65_536)
+        evidence, item, scope, targets = settled_transfer(workspace, task_ref, task, plan_ref, rank, operation_id, policy)
+    else:
+        require(rank == 1 and settled['transfer_task_ref'] == task_ref and settled['task'] == task
+                and settled['operation_id'] == operation_id, '原母项转存已核回执与当前下载范围不一致')
+        evidence, item, scope, targets = (settled[key] for key in ('auth', 'item', 'scope', 'targets'))
     auth = {
         **evidence,
         'download_provider': WINDOWS_CLIENT if evidence.get('acquisition_scope') == 'project_folder' else 'dsh_builtin_browser',

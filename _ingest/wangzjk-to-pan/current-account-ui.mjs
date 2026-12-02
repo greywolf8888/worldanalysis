@@ -26,6 +26,19 @@ export function isOfficialAccountTab(tab) {
   try{const u=new URL(tab.url);return u.origin==='https://pan.baidu.com'&&u.pathname==='/disk/main'&&!u.username&&!u.password;}catch{return false;}
 }
 
+export function tabUrlUnavailable(tab) {
+  return tab?.url === undefined || tab.url === null || tab.url === '';
+}
+
+export async function isOfficialActiveAccountTab(tools, tab) {
+  if (tab?.active !== true) return false;
+  if (!tabUrlUnavailable(tab)) return isOfficialAccountTab(tab);
+  const result = await tools.dsh_browser_execute({
+    script: 'window.top === window && location.origin === "https://pan.baidu.com" && location.pathname === "/disk/main"',
+  });
+  return result?.ok === true && (result.value === true || result.value === 'true');
+}
+
 export function currentAccountDOM() {
   const visible=e=>!!(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[aria-hidden=true]'));
   const find=selector=>[...document.querySelectorAll(selector)].filter(visible);
@@ -58,7 +71,7 @@ export async function proveCurrentAccountTab(tools,selection,{now=Date.now,expec
   const requireTab=async()=>{
     const state=await tools.dsh_browser_session({});
     const tabs=Array.isArray(state?.tabs)?state.tabs.filter(tab=>tab.active):[];
-    if(state?.session!==selection.browserSession||tabs.length!==1||tabs[0].id!==selection.accountTab||!isOfficialAccountTab(tabs[0]))
+    if(state?.session!==selection.browserSession||tabs.length!==1||tabs[0].id!==selection.accountTab||!await isOfficialActiveAccountTab(tools,tabs[0]))
       throw Error('BOUND_CURRENT_ACCOUNT_TAB_REQUIRED');
   };
   await requireTab();

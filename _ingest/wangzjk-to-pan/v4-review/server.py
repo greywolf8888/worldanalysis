@@ -21,7 +21,7 @@ from catalog_model import CATEGORIES, FILES, STATUS, ROOT, catalog_input_stamp, 
 from production_bridge import LocalProjection
 from catalog_decisions import analysis_decision, cross_author_playbooks
 from catalog_progress import CatalogProgress
-from operator_status import latest_batch
+from operator_status import latest_batch, review_progress
 from confirm_gate import readiness
 from course_followups import related_followups
 from analysis_priority import AnalysisPriority, AnalysisPriorityError
@@ -59,7 +59,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261201-021'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261202-026'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -224,19 +224,23 @@ class Draft:
             c.execute('INSERT OR REPLACE INTO draft(single,body) VALUES(1,?)',(compact(d).decode(),));c.commit()
             return self.show(d, not body.get('compact'))
         finally:c.close()
-    def freeze(self,b):
+    def freeze(self,b, *, single_resource=None):
         if type(b) is not dict or set(b)!={'revision','order_mode'} or type(b['revision']) is not int or b['order_mode'] not in ('ready_ordered','strict'):
             raise RequestError(400,'复核需要当前草稿版本和明确顺序模式')
         c=self.connect()
         try:
             c.execute('BEGIN IMMEDIATE');d=self.load(c)
             if b['revision']!=d['revision']:raise RequestError(409,'草稿版本改变，未冻结')
-            if not d['ids']:raise RequestError(422,'没有已勾选资料')
-            if any(not requestable(self.entry(k,d)) for k in d['ids']):raise RequestError(409,'有过期或不可选资料，未保存顺序')
-            key=digest([getattr(self.lib,'operations_snapshot_id',self.lib.snapshot_id),d['revision'],d['ids'],d['bindings'],b['order_mode']]); old=c.execute('SELECT body FROM review WHERE identity=?',(key,)).fetchone()
+            if single_resource is not None and single_resource not in d['ids']:
+                raise RequestError(409, '本组资料已从清单移除，请重新核对。')
+            ids = d['ids'] if single_resource is None else [single_resource]
+            bindings = d['bindings'] if single_resource is None else {single_resource: d['bindings'][single_resource]}
+            if not ids:raise RequestError(422,'没有已勾选资料')
+            if any(not requestable(self.entry(k,d)) for k in ids):raise RequestError(409,'有过期或不可选资料，未保存顺序')
+            key=digest([getattr(self.lib,'operations_snapshot_id',self.lib.snapshot_id),d['revision'],ids,bindings,b['order_mode']]); old=c.execute('SELECT body FROM review WHERE identity=?',(key,)).fetchone()
             if old:return json.loads(old[0])
             items=[]
-            for n,k in enumerate(d['ids'],1):
+            for n,k in enumerate(ids,1):
                 r=self.lib.by_id[k]; items.append({'queue_item_id':'draft_'+digest([key,k]),'resource_version_id':k,
                     **{x:r[x] for x in ('article_revision','site_id','article_id','source_id','source_revision')},
                     'range_manifest_ref':None,'item_rank':n,'transfer_task_id':None})
@@ -539,12 +543,18 @@ class Handler(BaseHTTPRequestHandler):
         return body
     def request_transfer_confirmation(self):
         body = self.transfer_body()
-        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first'}
+        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped'}
                 or type(body.get('transport_first', False)) is not bool
+                or type(body.get('grouped', False)) is not bool
                 or type(body.get('revision')) is not int
                 or not isinstance(body.get('snapshot_id'), str)
                 or body.get('order_mode') not in ORDER_MODES):
             raise RequestError(400, '请重新核对当前资料和顺序。')
+        grouped = body.get('grouped', False)
+        if grouped and (body['order_mode'] != 'strict' or body.get('transport_first') is not True):
+            raise RequestError(400, '本组资料需要按转存清单的顺位办理。')
+        from grouped_acquisition import GROUP_SIZE, active_group_for, group_status, saved_group, submit_group
+
         with self.server.snapshot.lock:
             lib, draft, _, pending = self.server.snapshot.get()
             if pending or body['snapshot_id'] != lib.snapshot_id:
@@ -552,14 +562,24 @@ class Handler(BaseHTTPRequestHandler):
             choice = draft.read()
             if choice['revision'] != body['revision']:
                 raise RequestError(409, '清单已变化，请重新核对。')
-            if not 1 <= len(choice['ids']) <= MAX_BATCH:
+            ids = choice['ids'][:GROUP_SIZE] if grouped else choice['ids']
+            if not 1 <= len(ids) <= MAX_BATCH:
                 raise RequestError(422, '请选择 1 至 4 项资料。')
-            if any(lib.by_id.get(key, {}).get('demo') is True for key in choice['ids']):
+            if any(lib.by_id.get(key, {}).get('demo') is True for key in ids):
                 raise RequestError(422, '请使用实际来源的资料。')
             try:
                 workspace = self.server.path_workspace
                 transport_first = body.get('transport_first', False)
-                existing = saved_request(workspace, choice['revision'], body['order_mode'], choice['ids'],
+                selection = {'revision': body['revision'], 'order_mode': body['order_mode']}
+                if grouped:
+                    group_id = saved_group(workspace, choice['revision'], ids)
+                    if group_id is not None:
+                        result = group_status(workspace, group_id)
+                    else:
+                        reviews = [draft.freeze(selection, single_resource=key) for key in ids]
+                        result = submit_group(workspace, reviews, lib.snapshot_id)
+                    return self.send(202, self.group_view(lib, result))
+                existing = saved_request(workspace, choice['revision'], body['order_mode'], ids,
                                          transport_first=transport_first)
                 if existing:
                     result = transfer_status(workspace, existing)
@@ -570,11 +590,19 @@ class Handler(BaseHTTPRequestHandler):
                             raise RequestError(409, '资料或草稿已变更，请重新核对。')
                         result = submit_transfer(workspace, frozen, request['snapshot_id'], transport_first=transport_first)
                 else:
-                    frozen = draft.freeze({'revision': body['revision'], 'order_mode': body['order_mode']})
+                    if active_group_for(workspace, ids) is not None:
+                        raise RequestError(409, '清单中有资料正在按组办理，请先查看原组进度。')
+                    frozen = draft.freeze(selection)
                     result = submit_transfer(workspace, frozen, lib.snapshot_id, transport_first=transport_first)
             except ValueError as error:
                 raise RequestError(422, str(error)) from None
             return self.send(202, result)
+    @staticmethod
+    def group_view(lib, report):
+        return {**report, 'items': [
+            {**item, 'title': lib.by_id.get(item['resource_version_id'], {}).get('title')}
+            for item in report['items']
+        ]}
     def transfer_desktop_action(self):
         body = self.transfer_body()
         if not self.server.transfer_desktop_enabled:
@@ -600,6 +628,12 @@ class Handler(BaseHTTPRequestHandler):
                 request, _ = read_record(workspace, REQUESTS, request_id)
             except ValueError as error:
                 raise RequestError(404, str(error)) from None
+            if request.get('acquisition_group_id') and action in (
+                    'approve', 'dispatch', 'project_folder_approve', 'project_folder_dispatch'):
+                from grouped_acquisition import allows_group_transfer
+
+                if not allows_group_transfer(workspace, request_id):
+                    raise RequestError(409, '本项需等待同组前序作业，请查看本组进度。')
             if action != 'reconcile_readback' and batch_control_status(workspace, request_id)['paused']:
                 raise RequestError(409, '本批接续已暂停，请先恢复本批。')
             if not scoped_project_folder_available(workspace, request_id, action, local.crawl.get('global_holds')):
@@ -702,6 +736,8 @@ class Handler(BaseHTTPRequestHandler):
                 from workspace_paths import snapshot
                 return self.send(200, {**snapshot(self.server.path_workspace),
                                        'catalog_in_use': self.server.catalog_directory})
+        if p == '/api/local-status' and method == 'GET' and u.query == 'view=run':
+            return self.send(200, review_progress(self.server.path_workspace))
         lib,draft,local,pending=self.server.snapshot.get()
         analysis=AnalysisPriority(draft.path.with_name('analysis-priority.sqlite3'))
         if method=='GET':
@@ -750,11 +786,30 @@ class Handler(BaseHTTPRequestHandler):
                 page=filters({'page':pr.get('page',['1'])[0]},lib)['page']
                 return self.send(200,local.textbooks(page) if p=='/api/textbooks' else local.local_rows(page))
             if p=='/api/preconfirmation' and not u.query:
-                return self.send(200, {**readiness(lib, local, draft.read()),
+                from grouped_acquisition import GROUP_SIZE, saved_group
+
+                choice = draft.read()
+                grouped_ids = choice['ids'][:GROUP_SIZE]
+                group_id = (saved_group(self.server.path_workspace, choice['revision'], grouped_ids)
+                            if self.server.confirmation_enabled and grouped_ids else None)
+                return self.send(200, {**readiness(lib, local, choice),
                                        'request_available': self.server.confirmation_enabled and not pending,
                                        'recovery_available': self.server.confirmation_enabled,
+                                       'maximum_group_items': GROUP_SIZE,
+                                       **({'saved_group_id': group_id} if group_id else {}),
                                        'maximum_request_items': MAX_BATCH})
             if p == '/api/confirm' and self.server.confirmation_enabled:
+                if u.query.startswith('group_id='):
+                    from grouped_acquisition import GROUP_ID, group_status
+
+                    group_id = u.query.removeprefix('group_id=')
+                    if not GROUP_ID.fullmatch(group_id):
+                        raise RequestError(400, '本组编号无效。')
+                    try:
+                        result = group_status(self.server.path_workspace, group_id)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        raise RequestError(404, '本组进度暂不可读。') from None
+                    return self.send(200, self.group_view(lib, result))
                 match = re.fullmatch(r'request_id=(transfer-[a-f0-9]{40})', u.query)
                 order_mode = u.query.removeprefix('order_mode=') if u.query.startswith('order_mode=') else None
                 if not match and order_mode not in {*ORDER_MODES, 'recover'}:
@@ -781,6 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                         current = draft.saved_review(request, workspace, include_received=True) is not None
                         paused = bool(next_action and not scoped_project_folder_available(
                             workspace, request_id, next_action, local.crawl.get('global_holds')))
+                        if request.get('acquisition_group_id') and next_action in (
+                                'approve', 'dispatch', 'project_folder_approve', 'project_folder_dispatch'):
+                            from grouped_acquisition import allows_group_transfer
+
+                            paused = paused or not allows_group_transfer(workspace, request_id)
                         report.update(desktop_available=bool(next_action and current and not pending and not paused and not batch_paused),
                                       desktop_busy=bool(worker is not None and worker.poll() is None),
                                       desktop_actions=desktop_status(workspace, request_id, item_rank=report.get('active_item_rank', 1)),
@@ -799,6 +859,8 @@ class Handler(BaseHTTPRequestHandler):
                                     project['source_preflight'] = {key: observed[key] for key in
                                                                    ('state', 'project_folder_visible') if key in observed}
                     report['open_folder_available'] = os.name == 'nt' and workspace == BASE
+                    if request.get('acquisition_group_id'):
+                        report['group_id'] = request['acquisition_group_id']
                     return self.send(200, report)
                 except ValueError as error:
                     raise RequestError(404, str(error)) from None
@@ -1011,22 +1073,30 @@ class LocalServer(ThreadingHTTPServer):
                                  'ensure-current-batch-download', request_id], workspace)
         return True
 
-    def recover_saved_request(self, workspace, draft, local, request_id):
+    def recover_saved_request(self, workspace, draft, local, request_id, *, phase=None):
+        request, request_ref = read_record(workspace, REQUESTS, request_id)
+        if phase not in (None, 'transfer', 'download') or bool(request.get('acquisition_group_id')) != (phase is not None):
+            return False
         if batch_control_status(workspace, request_id)['paused']:
             return False
         status = transfer_status(workspace, request_id)
-        if status['state'] not in ('scope_submission_incomplete', 'await_dsh_scope', 'scope_needs_followup',
-                                   'project_folder_authorized', 'execution_response_received'):
+        state = status['state']
+        if state not in ('scope_submission_incomplete', 'await_dsh_scope', 'scope_needs_followup',
+                         'project_folder_authorized', 'execution_response_received'):
             return False
-        request, request_ref = read_record(workspace, REQUESTS, request_id)
-        if status['state'] == 'scope_needs_followup':
+        if phase == 'transfer' and state in ('scope_submission_incomplete', 'execution_response_received'):
+            # The group owns the frozen child scope and the transition to its download phase.
+            return False
+        if phase == 'download' and state != 'execution_response_received':
+            return False
+        if state == 'scope_needs_followup':
             if request.get('transport_first') is not True or not draft.saved_review(request, workspace):
                 return False
             if self.start_confirmed_batch_approval(workspace, request, request_ref, status, local.crawl.get('global_holds')):
                 return True
             return ((status.get('scope_progress') or {}).get('whole_folder_size_missing') is True
                     and self.start_pending_source_preflight(workspace, request, status))
-        read_only = status['state'] == 'execution_response_received'
+        read_only = state == 'execution_response_received'
         review = draft.saved_review(request, workspace, include_received=read_only)
         if read_only and request.get('transport_first') is True:
             rank = status.get('active_item_rank')
@@ -1041,7 +1111,7 @@ class LocalServer(ThreadingHTTPServer):
                         return True
                     if self.start_pending_batch_download(workspace, request_id, child):
                         return True
-        if review is None:
+        if phase == 'download' or review is None:
             return False
         if status['state'] == 'scope_submission_incomplete':
             status = submit_transfer(workspace, review, request['snapshot_id'],
@@ -1063,18 +1133,28 @@ class LocalServer(ThreadingHTTPServer):
 
     def recover_transfer_dispatch(self):
         """Advance untouched handoffs. Recorded attempts are resolved by their original evidence."""
+        from course_auto_queue import start_due
+        from grouped_acquisition import recover_groups
+
         with self.snapshot.lock:
             if not self.transfer_desktop_enabled or (self.transfer_worker and self.transfer_worker.poll() is None):
                 return
             _, draft, local, pending = self.snapshot.get()
             if pending or desktop_paused(local.crawl.get('global_holds'), 'readback'):
                 return
-            choice = draft.read()
             workspace = self.path_workspace
+            if start_due(self):
+                return
+            if recover_groups(self, workspace, draft, local):
+                return
+            choice = draft.read()
             selected = saved_request(workspace, choice['revision'], None, choice['ids']) if choice['ids'] else None
             other = sorted(path.stem for path in (workspace / REQUESTS).glob("transfer-*.json")
                            if REQUEST_ID.fullmatch(path.stem) and path.stem != selected)
             for request_id in ([selected] if selected else []) + other:
+                request, _ = read_record(workspace, REQUESTS, request_id)
+                if request.get('acquisition_group_id'):
+                    continue
                 if self.recover_saved_request(workspace, draft, local, request_id):
                     return
 

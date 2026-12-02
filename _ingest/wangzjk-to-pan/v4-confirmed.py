@@ -18,6 +18,7 @@ from lib.journal import Journal, root_name_collision_key
 from lib.crawl import CrawlQueue
 
 EXECUTOR_ROUTE='.runtime/dsh-worldanalysis/transfer-route.json'
+GROUP_DOWNLOAD_PURPOSE = 'grouped_saved_download'
 DEDICATED_BINDING='.runtime/dsh-worldanalysis/desktop-session-readback.json'
 LEGACY_BINDING='.runtime/dsh-worldanalysis/legacy-control-binding.json'
 UUID=r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
@@ -62,7 +63,9 @@ def execution_route(root=WORKSPACE):
     route=json.loads(raw)
     require(type(route) is dict and route.get('schema_version')==1
             and type(route.get('revision')) is int and route['revision']>0
-            and route.get('mode') in ('legacy','paused','dedicated'),'EXECUTOR_ROUTE_INVALID')
+            and route.get('mode') in ('legacy','paused','dedicated')
+            and ('purpose' not in route or (route['mode']=='dedicated' and route['purpose']==GROUP_DOWNLOAD_PURPOSE)),
+            'EXECUTOR_ROUTE_INVALID')
     return route
 
 
@@ -85,12 +88,19 @@ def legacy_control_binding(root=WORKSPACE):
 def execution_target(task_ref,root=WORKSPACE):
     route=execution_route(root)
     require(route['mode']!='paused','FORMAL_EXECUTOR_PAUSED')
-    local_legacy=legacy_control_binding(root)
-    legacy_session=local_legacy['primary_session_id'] if local_legacy else None
+    require('purpose' not in route,'DEDICATED_ROUTE_IS_DOWNLOAD_ONLY')
     if route['mode']=='legacy':
+        local_legacy=legacy_control_binding(root)
+        legacy_session=local_legacy['primary_session_id'] if local_legacy else None
         require(legacy_session is not None,'LOCAL_LEGACY_BINDING_REQUIRED')
         return legacy_session,None
-    require(route.get('task_ref')==task_ref,'DEDICATED_EXECUTOR_ONLY_FOR_BOUND_TASK')
+    return dedicated_execution_binding(task_ref,route,root)
+
+
+def dedicated_execution_binding(task_ref,route,root):
+    require(route.get('mode')=='dedicated' and route.get('task_ref')==task_ref,'DEDICATED_EXECUTOR_ONLY_FOR_BOUND_TASK')
+    local_legacy=legacy_control_binding(root)
+    legacy_session=local_legacy['primary_session_id'] if local_legacy else None
     binding,_=pin(route.get('desktop_binding_ref'),'.runtime/dsh-worldanalysis/',8192,root)
     binding_version = binding.get('schema_version', 1)
     root_bound = ((binding_version == 1 and Path(binding.get('project_path','')) == root)
@@ -556,6 +566,15 @@ def build_artifacts(task_ref,*,root=WORKSPACE,clock=None,expected_session=None,r
         followup=native_followup_time(root,task_id,task_ref,task['target_session_id'],clock)
         if followup is not None:
             effective_at=followup.isoformat()
+    if (decision.get('batch_order_ref') is not None and admission_clock is not None
+            and not reconstruct_saved and not fresh({'observed_at':effective_at},1800,clock)):
+        from bootstrap_refresh import bootstrap_refresh_time
+
+        # The frozen scope keeps its original admission clock. A new actual
+        # readback can reopen only the unused first slot of this exact task.
+        refreshed=bootstrap_refresh_time(root,task_id,task_ref,task,task['inputs']['scope_receipt_ref'],clock)
+        if refreshed is not None:
+            effective_at=refreshed.isoformat()
     require(decision.get('schema_version')==1 and decision.get('record_type')=='user_confirmation' and decision.get('producer')=='codex-control'
             and decision.get('state')=='confirmed' and decision.get('execution_allowed') is True and decision.get('confirmation_actor')=='user'
             and decision.get('demo') is not True and decision.get('authorized_task_id')==task_id

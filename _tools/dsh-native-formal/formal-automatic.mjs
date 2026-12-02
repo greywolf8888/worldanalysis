@@ -14,6 +14,7 @@ const RECEIPTS = '_exchange/dsh/receipts';
 const FAST_PATH = '_ingest/wangzjk-to-pan/fast-agent.mjs';
 const SOURCE_UI_PATH = '_ingest/wangzjk-to-pan/v4-source-ui.mjs';
 const ROOT_PREFLIGHT_STOP = 'LIVE_PROJECT_FOLDER_CAPACITY_OR_ROOT_CHANGED';
+const ORIGINAL_BROWSER_STOP = 'ORIGINAL_BOUND_BROWSER_REQUIRED';
 const NO_REPLAY = 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY';
 const ENGINE_FILES = ['browser-pan.js', 'quick-ui.js', 'pan-receipt-observer.js']
   .map(name => `_ingest/wangzjk-to-pan/${name}`);
@@ -79,10 +80,15 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
     && [inputs.transfer_request_ref, inputs.scope_receipt_ref, inputs.current_account_ref, inputs.batch_order_ref,
       inputs.capacity_policy_ref].every(ref => SHA.test(ref?.sha256 ?? '')), 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
 
+  let browserStopRef;
   if (primary) {
     const receipt = primary.value;
     const facts = receipt.result?.confirmed_transfer;
     const outcome = facts?.native_tool_return;
+    const browserGuardStop = outcome?.reason === ORIGINAL_BROWSER_STOP && outcome.runner_version === '1.0.5'
+      && sameRef(receipt.authorization_ref, task.authorization_ref)
+      && sameRef(facts?.scope_receipt_ref, inputs.scope_receipt_ref)
+      && (facts?.human_verification === null || facts?.human_verification === false);
     requireFact(receipt.schema_version === 1 && receipt.plan_version === 'V4' && receipt.record_type === 'dsh_receipt'
       && receipt.producer === 'dsh' && receipt.task_id === task.task_id && receipt.task_sha256 === taskRef.sha256
       && receipt.session_id === session && samePath(receipt.cwd, root)
@@ -90,7 +96,7 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
       && facts?.state === 'native_tool_stopped' && facts.acquisition_scope === 'project_folder' && facts.item_rank === rank
       && sameRef(facts.authorization_ref, task.authorization_ref) && sameRef(facts.acceptance_ref, acceptance.ref)
       && facts.native_tool_call_count === 1 && Date.parse(facts.observed_at) >= Date.parse(acceptance.value.at)
-      && outcome?.state === 'stopped' && outcome.reason === 'NATIVE_COMPONENT_UNAVAILABLE'
+      && outcome?.state === 'stopped' && (outcome.reason === 'NATIVE_COMPONENT_UNAVAILABLE' || browserGuardStop)
       && outcome.cloud_submissions === null && outcome.plan_published === false && outcome.receipt === undefined
       && facts.reason === outcome.reason && facts.cloud_submissions === null && facts.plan_published === false
       && ['formal_plan_present', 'native_attempt_marker_present', 'native_run_receipt_present']
@@ -99,6 +105,7 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
       && facts.download_started === false && facts.prior_claim_or_journal_effect_verified === false
       && facts.alternate_ui_submission_attempted === false && facts.cloud_children_accessed_by_operator === false
       && facts.legacy_queue_changed_by_operator === false, 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
+    if (browserGuardStop) browserStopRef = primary.ref;
   }
 
   const planPath = '_exchange/dsh/plans/' + task.task_id + '.json';
@@ -141,7 +148,9 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
     && observed.browser_tab_id === browser.panTab && observed.project_folder_visible === true && observed.root_count === 1
     && observed.security_verification_visible === false && observed.login_required === false && observed.site_rejection_visible === false,
   'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED');
-  return scope.ref;
+  const shareSha = observed.canonical_share_sha256;
+  requireFact(!browserStopRef || SHA.test(shareSha ?? ''), 'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED');
+  return { preflightRef: scope.ref, shareSha, browserStopRef };
 }
 
 async function acceptedHandoff(root, taskId, session, publishedPlan = null) {
@@ -152,11 +161,11 @@ async function acceptedHandoff(root, taskId, session, publishedPlan = null) {
     record(root, `${attemptBase}.attempt.json`), record(root, `${attemptBase}.accepted.json`),
   ]);
   const primaryPath = `${RECEIPTS}/${taskId}.json`;
-  const preflight = await absent(join(root, primaryPath)) ? null : await record(root, primaryPath);
+  const preflightRecord = await absent(join(root, primaryPath)) ? null : await record(root, primaryPath);
   const task = taskRecord.value;
   const route = routeRecord.value;
   const binding = desktop.value;
-  const earlier = preflight?.value;
+  const earlier = preflightRecord?.value;
   const facts = earlier?.result?.confirmed_transfer;
   const inputs = task.inputs;
   const browser = route.browser_binding;
@@ -182,7 +191,7 @@ async function acceptedHandoff(root, taskId, session, publishedPlan = null) {
     && previousOwner?.protocol === 2 && Number.isSafeInteger(previousOwner.pid)
     && acceptance.value.accepted === true && /^[0-9a-f-]{36}$/i.test(acceptance.value.requestId ?? '')
     && acceptance.value.cursorBefore === attempt.value.cursorBefore, 'ACCEPTED_DISPATCH_ATTEMPT_REQUIRED');
-  let preflightRef;
+  let preflight;
   if (facts?.state === 'blocked_before_plan_publication') {
     requireFact(earlier.schema_version === 1 && earlier.plan_version === 'V4' && earlier.record_type === 'dsh_receipt'
     && earlier.producer === 'dsh' && earlier.task_id === taskId && earlier.task_sha256 === taskRecord.ref.sha256 && earlier.session_id === session
@@ -197,11 +206,11 @@ async function acceptedHandoff(root, taskId, session, publishedPlan = null) {
     && facts.browser_actions_taken === false && facts.pause_or_queue_changed === false
     && facts.operation_id === null && facts.saved_target_object_id === null
     && facts.cloud_submissions === 0 && facts.transfers === 0 && facts.downloads === 0, 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
-    preflightRef = preflight.ref;
+    preflight = { preflightRef: preflightRecord.ref };
   } else {
-    preflightRef = await automaticBatchPreflight(root, task, taskRecord.ref, session, browser, acceptance, preflight, publishedPlan);
+    preflight = await automaticBatchPreflight(root, task, taskRecord.ref, session, browser, acceptance, preflightRecord, publishedPlan);
   }
-  return { taskRef: taskRecord.ref, routeRef: routeRecord.ref, preflightRef, browser,
+  return { taskRef: taskRecord.ref, routeRef: routeRecord.ref, ...preflight, browser,
     itemRank: inputs.request_item_rank, attemptRef: attempt.ref, acceptanceRef: acceptance.ref };
 }
 
@@ -331,11 +340,88 @@ function nativeTools(executor, exec, browser, root) {
   } });
 }
 
-function currentBrowser(state, expected) {
+const missingTabUrl = value => value === undefined || value === null || value === '';
+
+function currentBrowser(state, expected, observedAccountUrl) {
   return state?.session === expected.browserSession && Array.isArray(state.tabs)
     && state.tabs.some(x => x.active === true && x.id === expected.panTab)
-    && state.tabs.some(x => x.id === expected.accountTab && typeof x.url === 'string'
-      && /^https:\/\/pan\.baidu\.com\/disk\/main(?:[#/?]|$)/.test(x.url));
+    && state.tabs.some(x => {
+      const url = missingTabUrl(x.url) ? observedAccountUrl : x.url;
+      return x.id === expected.accountTab && typeof url === 'string'
+        && /^https:\/\/pan\.baidu\.com\/disk\/main(?:[#/?]|$)/.test(url);
+    });
+}
+
+function boundTabs(state, expected) {
+  if (state?.session !== expected.browserSession || !Array.isArray(state.tabs)
+      || state.tabs.filter(tab => tab.active === true).length !== 1) return null;
+  const account = state.tabs.filter(tab => tab.id === expected.accountTab);
+  const share = state.tabs.filter(tab => tab.id === expected.panTab);
+  return account.length === 1 && share.length === 1 ? { account: account[0], share: share[0] } : null;
+}
+
+function officialTabUrl(value) {
+  if (typeof value !== 'string' || /[\x00-\x20\x7f]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.origin === 'https://pan.baidu.com' && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function officialAccount(value) {
+  return officialTabUrl(value)?.pathname === '/disk/main';
+}
+
+function pinnedShare(value, expectedSha) {
+  const url = officialTabUrl(value);
+  const share = url?.pathname.match(/^\/s\/(1[A-Za-z0-9_-]{1,128})\/?$/);
+  return Boolean(share && ![...url.searchParams.keys()].some(name => /^(pwd|accesscode|password)$/i.test(name))
+    && HASH(url.origin + '/s/' + share[1]) === expectedSha);
+}
+
+async function verifyBoundBrowser(tools, handoff) {
+  const expected = handoff.browser;
+  let state = await tools.dsh_browser_session({});
+  const hasSharePin = SHA.test(handoff.shareSha ?? '');
+  if (currentBrowser(state, expected) && !handoff.browserStopRef && !hasSharePin) {
+    requireFact(state.tabs.some(tab => tab.id === expected.accountTab && officialAccount(tab.url)), ORIGINAL_BROWSER_STOP);
+    return;
+  }
+  const initial = boundTabs(state, expected);
+  requireFact(initial && hasSharePin && pinnedShare(initial.share.url, handoff.shareSha), ORIGINAL_BROWSER_STOP);
+
+  let observedAccountUrl = initial.account.url;
+  const switchTo = async tabId => {
+    const result = await tools.dsh_browser_switch_tab({ tabId });
+    requireFact(result?.switched === true, ORIGINAL_BROWSER_STOP);
+    return tools.dsh_browser_session({});
+  };
+  if (missingTabUrl(observedAccountUrl)) {
+    const accountView = initial.account.active === true ? initial : boundTabs(await switchTo(expected.accountTab), expected);
+    requireFact(accountView?.account.active === true, ORIGINAL_BROWSER_STOP);
+    observedAccountUrl = accountView.account.url;
+    if (missingTabUrl(observedAccountUrl)) {
+      const proof = await tools.dsh_browser_execute({ script:
+        'window.top === window && location.origin === "https://pan.baidu.com" && location.pathname === "/disk/main"' });
+      const checked = boundTabs(await tools.dsh_browser_session({}), expected);
+      requireFact(checked?.account.active === true, ORIGINAL_BROWSER_STOP);
+      if (proof?.ok === true && proof.value === 'true'
+          && (missingTabUrl(checked.account.url) || officialAccount(checked.account.url))) {
+        observedAccountUrl = 'https://pan.baidu.com/disk/main';
+      }
+    }
+    state = await switchTo(expected.panTab);
+  } else {
+    requireFact(officialAccount(observedAccountUrl), ORIGINAL_BROWSER_STOP);
+    if (initial.share.active !== true) state = await switchTo(expected.panTab);
+  }
+  const restored = boundTabs(state, expected);
+  requireFact(restored && officialAccount(observedAccountUrl)
+    && (missingTabUrl(restored.account.url) || officialAccount(restored.account.url))
+    && restored.share.active === true && pinnedShare(restored.share.url, handoff.shareSha)
+    && currentBrowser(state, expected, observedAccountUrl), ORIGINAL_BROWSER_STOP);
 }
 
 async function append(tools, path, payload) {
@@ -358,7 +444,9 @@ async function sourceDigest(root, file) {
 }
 
 async function engineRevision(root) {
-  const digests = await Promise.all([FAST_PATH, SOURCE_UI_PATH].map(file => sourceDigest(root, file)));
+  const files = [FAST_PATH, SOURCE_UI_PATH,
+    '_ingest/wangzjk-to-pan/current-account-ui.mjs', '_ingest/wangzjk-to-pan/capacity-ui.mjs'];
+  const digests = await Promise.all(files.map(file => sourceDigest(root, file)));
   return HASH(digests.join(':'));
 }
 
@@ -402,8 +490,7 @@ export async function runFormal({ root, args, exec, executor, loadFast = loadPro
     const handoff = await acceptedHandoff(root, taskId, session);
     const slot = await attemptSlot(root, taskId, session, handoff);
     const tools = nativeTools(executor, exec, handoff.browser, root);
-    const browser = await tools.dsh_browser_session({});
-    requireFact(currentBrowser(browser, handoff.browser), 'ORIGINAL_BOUND_BROWSER_REQUIRED');
+    await verifyBoundBrowser(tools, handoff);
     const fast = await loadFast(root);
     // This calls the current Python stage and checks the actual Journal even when the plan is already published.
     const result = await fast.publishConfirmedSelection(tools, handoff.taskRef);
@@ -413,7 +500,7 @@ export async function runFormal({ root, args, exec, executor, loadFast = loadPro
     }
     planPublished = true;
     const current = await acceptedHandoff(root, taskId, session, result.plan_ref);
-    requireFact(['taskRef', 'routeRef', 'preflightRef', 'attemptRef', 'acceptanceRef']
+    requireFact(['taskRef', 'routeRef', 'preflightRef', 'browserStopRef', 'attemptRef', 'acceptanceRef']
       .every(key => sameRef(handoff[key], current[key])), 'ACCEPTED_HANDOFF_CHANGED_BEFORE_EXECUTION');
     const rechecked = await attemptSlot(root, taskId, session, current);
     requireFact(rechecked.markerPath === slot.markerPath

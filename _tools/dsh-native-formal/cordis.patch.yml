@@ -1,3 +1,3 @@
 - insert:
-    - id: worldanalysis-native-formal-automatic
-      name: dsh-worldanalysis-native-formal/automatic
+    - id: worldanalysis-native-formal-browser-guard
+      name: dsh-worldanalysis-native-formal/browser-guard

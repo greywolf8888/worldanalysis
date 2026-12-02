@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from project import CourseProject, ENTRY, ROOT, ReceivedCoverageError, local_child, put, read, require_readable_videos, sha
+from project import CourseProject, ENTRY, FROZEN_CASES, ROOT, ReceivedCoverageError, local_child, put, read, require_readable_videos, sha
 
 sys.path.insert(0, str(ROOT))
 
@@ -141,7 +141,82 @@ def reviewed_preview(project):
     receipt = load_independent_receipt(body, review)
     if receipt is not None:
         review["independent_fact_review"] = receipt
+    if project.frozen_quality_required:
+        result = frozen_regression(project, local_child(project.work, FROZEN_CASES), approved_receipt=receipt)
+        if result["assessment"] != "candidate" or result["decision"] != "PASS":
+            raise ValueError(f"当前稿件冻结回归未通过：{result['detail']}")
+        review["frozen_regression"] = result
     return body, figures, template, review
+
+
+def frozen_regression(project, cases, *, previous=None, approved_receipt=None, archive=None):
+    from frozen_regression import evaluate_frozen, evaluate_frozen_archive
+
+    if not cases.is_file():
+        return {"assessment": None, "decision": "BLOCKED", "detail": f"缺少冻结成稿用例 {cases}"}
+    try:
+        spec = read(cases)
+        prior = read(previous) if previous else None
+        if archive is not None:
+            manifest = read(archive)
+            files = next(manifest[key] for key in ("files", "frozen_files", "冻结文件") if key in manifest)
+            digests = {name: row["sha256"] if isinstance(row, dict) else row for name, row in files.items()}
+            return evaluate_frozen_archive(project, archive.parent, digests[ENTRY.as_posix()], digests,
+                                           spec, previous=prior)
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, AttributeError) as error:
+        return {"assessment": None, "decision": "EVALUATOR_ERROR", "detail": f"无法读取冻结检查输入：{error}"}
+    return evaluate_frozen(project, spec, previous=prior, approved_receipt=approved_receipt)
+
+
+def frozen_source_status(project):
+    """Recheck source coverage on the frozen edition without compiling the textbook."""
+    from acceptance import REVIEW, TEMPLATE, edition_snapshot, validate_review_proofs, validate_scope_against_template
+    from independent_facts import load_independent_receipt
+    from source_coverage import fingerprint, validate_source_coverage
+    from teaching_points import verify_baseline_snapshot
+
+    result = {"schema": 1, "observed_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        template = read(local_child(project.work, TEMPLATE))
+        review = read(local_child(project.work, REVIEW))
+        preview = local_child(project.preview, ENTRY)
+        body = preview.read_bytes().decode("utf-8")
+        scope = template["source_scope"]
+        snapshot = template["snapshot"]
+        result.update(body_sha256=snapshot["text_sha256"], source_scope_sha256=snapshot["source_scope_sha256"])
+        if (review.get("snapshot") != snapshot or review.get("source_scope") != scope
+                or fingerprint(scope) != snapshot["source_scope_sha256"]):
+            raise ValueError("验收记录与冻结正文或原件范围不一致")
+        current = edition_snapshot(project.preview, body)
+        if any(snapshot.get(key) != current.get(key) for key in ("text_sha256", "images", "companions")):
+            raise ValueError("冻结正文、原图或配套与当前版不一致")
+        if snapshot["evidence"].get("ledger/intake.json") != sha(project.intake):
+            raise ValueError("冻结版与当前实收清单不一致")
+        verify_baseline_snapshot(project, scope, snapshot)
+        for name, digest in snapshot["evidence"].items():
+            if sha(local_child(project.state, name)) != digest:
+                raise ValueError(f"冻结版证据已变动 {name}")
+        validate_source_coverage(body, scope, review)
+        validate_scope_against_template(body, review, template)
+        validate_review_proofs(project, review)
+    except FileNotFoundError as error:
+        return {**result, "decision": "BLOCKED", "detail": str(error)}
+    except ReceivedCoverageError as error:
+        status = "INSUFFICIENT_EVIDENCE" if error.state in {"received_unresolved", "received_unreadable"} else "FAIL"
+        return {**result, "decision": status, "detail": str(error), "location": error.location}
+    except ValueError as error:
+        return {**result, "decision": "FAIL", "detail": str(error)}
+    except (OSError, LookupError, RuntimeError, TypeError) as error:
+        return {**result, "decision": "EVALUATOR_ERROR", "detail": str(error)}
+    try:
+        receipt = load_independent_receipt(body, review)
+    except (OSError, ValueError, LookupError, TypeError) as error:
+        return {**result, "decision": "NEEDS_REVIEW", "detail": str(error), "source_coverage": "PASS"}
+    if receipt is None or "semantic_review" not in receipt or "semantic_review_schema" not in snapshot:
+        return {**result, "decision": "NEEDS_REVIEW", "detail": "冻结版尚未具名核对八类原文语义风险",
+                "source_coverage": "PASS", "existing_same_edition_receipt": receipt is not None}
+    return {**result, "decision": "PASS", "detail": "双向覆盖与同版独立原文语义核对通过",
+            "source_coverage": "PASS", "semantic_review": receipt["semantic_review"]}
 
 
 def check_review_status(project):
@@ -331,6 +406,8 @@ def main(argv=None):
         ("preview", "编译一篇阅读稿和逐集验收填写模板"),
         ("fact-review-template", "生成同版待独立核验的事实清单，不代替测试 agent 签收"),
         ("check-review", "运行双向内容验收，暂不发布或打开阅读器"),
+        ("check-frozen-source", "只读复核已冻结的来源范围、正文、配套与具名语义回执"),
+        ("frozen-regression", "仅用已冻结教材与独立依据运行回归，输出 JSON"),
         ("accept", "核验课程包预览并更新已绑定的日常阅读库"),
         ("verify", "复验课程包文件与交付状态"),
         ("deliver", "在日常 Obsidian 阅读库更新课程入口"),
@@ -348,6 +425,10 @@ def main(argv=None):
         if name == "check-review":
             command.add_argument("--status-json", action="store_true", help="输出本次实际发现的已收内容核对结果")
             command.add_argument("--record", action="store_true", help="把本次核对结果保存在课程工作区，供接力读取")
+        if name == "frozen-regression":
+            command.add_argument("--cases", type=Path, help="独立确认的用例。默认为课程工作区的冻结回归用例.json")
+            command.add_argument("--previous", type=Path, help="可选的上一轮判定记录，用于比较")
+            command.add_argument("--archive-manifest", type=Path, help="已有历史冻结清单，用于只读比较")
         if name == "verify":
             command.add_argument("--require-vault", action="store_true", help="要求日常阅读入口及同版重开核验")
         if name == "deliver":
@@ -429,12 +510,20 @@ def main(argv=None):
             print(refresh_catalog(args.vault, manifests=args.batch, production_evidence=args.production_evidence))
             return 0
         project = (CourseProject.initialize(args.source, args.output, path_version=args.path_version,
-                                            source_points_required=True)
+                                            source_points_required=True, frozen_quality_required=True)
                    if args.action == "start"
                    else CourseProject.open(args.project))
         if args.action == "status":
             show_status(project)
             return 0
+        if args.action in ("check-frozen-source", "frozen-regression"):
+            if args.action == "check-frozen-source":
+                result = frozen_source_status(project)
+            else:
+                cases = args.cases or local_child(project.work, FROZEN_CASES)
+                result = frozen_regression(project, cases, previous=args.previous, archive=args.archive_manifest)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["decision"] == "PASS" else 1
         formal_write = args.action in ("accept", "deliver", "confirm-vault", "verify-reader", "accept-historical-attachments")
         guard = nullcontext()
         if formal_write:

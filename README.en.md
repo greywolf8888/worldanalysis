@@ -43,6 +43,12 @@ Browse the resource library by topic, or use the course calendar to read project
 
 The console brings public collection, member link intake, transfer review, local downloads, analysis, independent acceptance, and cleanup together. It can run public collection and workflow checks and retains the existing approvals for transfer and cleanup. See the [operator guide](_ingest/wangzjk-to-pan/v4-review/README.md) for setup, repeatable commands, and local data requirements.
 
+### Current progress
+
+- Grouped transfers and per-project intake have been verified locally. Batch progress can open a reviewed resource note while originals are pending, and delivered textbooks remain available through their existing reader links.
+- The background queue can wake the existing Codex session. A local check confirmed the session and model settings. Automatic claim through the first analysis output still awaits a newly ready project.
+- The repository includes read-only fallback for textbook listing failures, historical category binding fixes, and support for first-time archives in new category folders.
+
 See the [workflow and acceptance guide](docs/全链路升级实施与验收.md) for course production, role handoffs, and deployment checks.
 <!-- worldanalysis-library-end -->
 

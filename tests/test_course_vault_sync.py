@@ -146,12 +146,13 @@ class CourseVaultSyncTest(unittest.TestCase):
         @contextmanager
         def redirect_after_lock(*args, **kwargs):
             with lock(*args, **kwargs):
-                try:
+                if sys.platform == "win32":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(outside), str(category))
+                    self.addCleanup(category.rmdir)
+                else:
                     category.symlink_to(outside, target_is_directory=True)
-                except PermissionError:
-                    if sys.platform != "win32":
-                        raise
-                    self.skipTest("Windows directory symlink creation requires enabled privileges")
                 yield
 
         with patch.object(vault_delivery, "file_lock", side_effect=redirect_after_lock):

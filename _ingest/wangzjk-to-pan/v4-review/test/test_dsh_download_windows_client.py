@@ -14,7 +14,8 @@ from dsh_baidu_client_download import (ATTEMPTS, CLIENT_RECEIPT_TYPE, OBSERVATIO
                                       folder_source_budget, frozen_folder_progress, signed_completed_transfer_observation,
                                       signed_visible_transfer_observation, staging_path,
                                       verify_completed_staging_amount,
-                                      _completed_row_evidence, _staged_folder_metadata, _visible_transfer_row)
+                                      _accessible_completed_row_evidence, _capture_transfer_window, _completed_row_evidence,
+                                      _staged_folder_metadata, _visible_transfer_row)
 from dsh_download_receipt import RECEIPTS, latest_receipt
 import dsh_baidu_folder_picker as picker
 import dsh_dedicated as desktop
@@ -236,6 +237,7 @@ class WindowsFolderDownloadTest(unittest.TestCase):
         fixed = self.root / parent / name
         with patch.dict(sys.modules, {'numpy': numpy, 'rapidocr_onnxruntime': ocr}), \
                 patch('dsh_baidu_client_download.windows_client', return_value=self.client) as signed, \
+                patch('dsh_baidu_client_download._read_accessible_completed_rows', return_value=None), \
                 patch('dsh_baidu_client_download._capture_transfer_window', return_value=(image, 144)) as capture, \
                 patch('dsh_baidu_client_download.unified_folder_path', return_value=fixed), \
                 patch('dsh_baidu_client_download._staged_folder_metadata', return_value=([parent], 5505024, 10, stored)):
@@ -253,6 +255,133 @@ class WindowsFolderDownloadTest(unittest.TestCase):
         self.assertTrue(diagnostics['completed_tab_selected'])
         self.assertEqual(diagnostics['candidates'][0]['sizes'], 0)
         self.assertNotIn(parent, str(diagnostics))
+
+    def test_unified_completed_row_requires_unique_version_for_unmarked_title_prefix(self):
+        from PIL import Image, ImageDraw
+
+        image = Image.new('RGB', (1463, 240), 'white')
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((214, 16, 242, 36), fill=(37, 137, 254))
+        draw.rectangle((234, 79, 283, 118), fill=(254, 185, 26))
+        name = '123-20260402-AI+示例项目，使用样本制作课程材料，验证正式下载母文件夹名称过长时的截断与位置核对'
+        parent = 'rv_' + 'abc120d02ef3c4a596b' + '8' * 45
+        reserved = datetime.fromisoformat('2026-04-02T02:03:39.480732+08:00')
+        created = datetime.fromisoformat('2026-04-02T02:06:17.329900+08:00')
+        now = datetime.fromisoformat('2026-04-02T02:07:00+08:00')
+
+        def text(left, top, right, label, confidence=.90):
+            return ([(left, top), (right, top), (right, top + 21), (left, top + 21)], label, confidence)
+
+        tabs = [text(60, 14, 163, '下载中(0)'), text(213, 14, 323, '已完成(1000)')]
+        title = name[:47]
+        location = 'rv_abc120d02ef3c4a596b...'
+        self.assertLess(len(title), len(name))
+
+        def verify(*, title_text=title, parent_name=parent, location_text=location, extra_rows=(), size=124801,
+                   allow=True):
+            rows = tabs + [text(313, 88, 803, title_text), text(849, 88, 966, location_text),
+                           text(1009, 88, 1089, '121.88 KB'), text(1262, 88, 1335, '02:06:19'), *extra_rows]
+            return _completed_row_evidence(image, rows, name, parent_name, [parent_name], size, created, reserved, now,
+                                           allow_unmarked_title_prefix=allow)
+
+        result = verify()
+        self.assertEqual(result['title_prefix'], title)
+        self.assertEqual(result['title_reading'], 'exact_clip_without_ocr_ellipsis')
+        self.assertEqual(result['staging_parent_prefix'], location.removesuffix('...'))
+        self.assertEqual(result['client_row_time'], '2026-04-02T02:06:19+08:00')
+        self.assertIsNone(verify(allow=False))
+        legacy = 'download-' + 'b' * 40
+        self.assertIsNone(verify(parent_name=legacy, location_text=legacy[:24] + '...'))
+        self.assertIsNone(verify(title_text=name[:31]))
+        self.assertIsNone(verify(title_text='0' + title[1:]))
+        self.assertIsNone(verify(location_text='rv_abc120d02ef...'))
+        for confidence in (.90, .73):
+            with self.subTest(duplicate_location_confidence=confidence):
+                duplicate = (text(313, 130, 803, '另一项'), text(849, 130, 966, location, confidence),
+                             text(1009, 130, 1089, '25.30 KB'), text(1262, 130, 1335, '02:00:30'))
+                self.assertIsNone(verify(extra_rows=duplicate))
+        for wrong_size in (124799, 124811):
+            with self.subTest(wrong_size=wrong_size):
+                self.assertIsNone(verify(size=wrong_size))
+
+        observation = {'state': 'complete', 'observation_evidence': {
+            **result, 'method': 'signed_client_completed_row', 'staging_files': 2, 'staging_bytes': 124801}}
+        verify_completed_staging_amount(observation, 2, 124801)
+        with self.assertRaisesRegex(ValueError, '文件数量或字节数'):
+            verify_completed_staging_amount(observation, 2, 124802)
+
+    def test_accessible_completion_requires_one_full_row_with_amount_and_completion_status(self):
+        parent = 'rv_' + 'a' * 64
+        target = PureWindowsPath('G:/Work/统一收件') / parent / '正式示例母目录'
+        full_row = [target.name, parent, '121.88 KB', '02:06:19']
+        now = datetime.fromisoformat('2026-04-02T02:10:00+08:00')
+        reserved = datetime.fromisoformat('2026-04-02T02:03:39+08:00')
+        created = datetime.fromisoformat('2026-04-02T02:06:17+08:00')
+
+        def verify(*rows, complete=True, amount=124801, birth=created):
+            snapshot = {'complete_selected': complete, 'rows': [{'values': row} for row in rows]}
+            return _accessible_completed_row_evidence(snapshot, target, [parent], amount, birth, reserved, now)
+
+        positive = verify(full_row)
+        self.assertEqual(positive['method'], 'signed_client_accessible_completed_row')
+        self.assertEqual(positive['client_row_time'], '2026-04-02T02:06:19+08:00')
+        self.assertEqual(verify([target.name, str(target.parent), *full_row[2:]]), positive)
+        self.assertEqual(verify([*full_row, '已完成'], complete=False), positive)
+        self.assertIsNone(verify(full_row, complete=False))
+        self.assertIsNone(verify([*full_row, '下载失败']))
+        self.assertIsNone(verify([*full_row, '92%']))
+        self.assertIsNone(verify([target.name + '...', *full_row[1:]]))
+        self.assertIsNone(verify([target.name, parent[:22] + '...', *full_row[2:]]))
+        self.assertIsNone(verify([target.name, str(target.parent.parent / '其他版本'), *full_row[2:]]))
+        self.assertIsNone(verify(full_row[:2], full_row[2:]))
+        self.assertIsNone(verify(full_row, ['同一位置的另一个母项', parent]))
+        self.assertIsNone(verify(full_row, amount=124700))
+        self.assertIsNone(verify(full_row, birth=reserved - timedelta(seconds=1)))
+        self.assertIsNone(verify([*full_row[:3], '02:02:00']))
+
+    def test_signed_accessible_completion_skips_screen_capture_and_preserves_exact_receipt_check(self):
+        version = 'rv_' + 'f' * 64
+        target = self.root / version / '正式母目录'
+        now = datetime.now(timezone.utc).astimezone()
+        completed = (now - timedelta(seconds=5)).strftime('%H:%M:%S')
+        ui = {'complete_selected': True,
+              'rows': [{'values': [target.name, version, '121.88 KB', completed]}]}
+        binding = {'layout': UNIFIED_INTAKE_LAYOUT}
+        with patch('dsh_baidu_client_download.windows_client', return_value=self.client) as signed, \
+                patch('dsh_baidu_client_download._read_accessible_completed_rows', return_value=ui) as accessible, \
+                patch('dsh_baidu_client_download._capture_transfer_window') as capture, \
+                patch('dsh_baidu_client_download.unified_folder_path', return_value=target), \
+                patch('dsh_baidu_client_download._staged_folder_metadata',
+                      return_value=([version], 124801, 2, now - timedelta(seconds=10))):
+            actual = signed_completed_transfer_observation(self.client, target, now - timedelta(seconds=30),
+                                                           intake_binding=binding)
+        accessible.assert_called_once_with(self.client, target)
+        capture.assert_not_called()
+        self.assertEqual(signed.call_count, 2)
+        self.assertEqual(actual['state'], 'complete')
+        self.assertEqual(actual['evidence']['method'], 'signed_client_accessible_completed_row')
+        observation = {'state': 'complete', 'observation_evidence': actual['evidence']}
+        verify_completed_staging_amount(observation, 2, 124801)
+        with self.assertRaisesRegex(ValueError, '文件数量或字节数'):
+            verify_completed_staging_amount(observation, 2, 124802)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native desktop check is a Windows API')
+    def test_completed_screen_fallback_refuses_secure_or_unavailable_input_desktop(self):
+        for handle in (0, 100):
+            with self.subTest(desktop_handle=handle):
+                user32 = Mock()
+                user32.OpenInputDesktop.return_value = handle
+
+                def name_input_desktop(desktop, selector, name, size, length):
+                    name.value = 'Winlogon'
+                    return True
+
+                user32.GetUserObjectInformationW.side_effect = name_input_desktop
+                with patch('dsh_baidu_client_download.ctypes.WinDLL', return_value=user32):
+                    with self.assertRaisesRegex(ValueError, '解锁'):
+                        _capture_transfer_window(self.client)
+                user32.PrintWindow.assert_not_called()
+                user32.SetThreadDpiAwarenessContext.assert_not_called()
 
     def test_completed_row_requires_same_exact_observed_local_amount_at_receipt(self):
         evidence = {'method': 'signed_client_completed_row', 'staging_bytes': 60616729,
@@ -345,18 +474,33 @@ class WindowsFolderDownloadTest(unittest.TestCase):
         original_identity = source.stat().st_ino
         observed = self.observation('complete', 'complete')
         parent, _ = sender.pin(observed, OBSERVATIONS, root=self.root)
+        size = source.stat().st_size
+        parent['observation_evidence'] = {'method': 'signed_client_accessible_completed_row',
+                                          'staging_files': 1, 'staging_bytes': size, 'displayed_size': f'{size} B'}
+        observed = self.record(observed['path'], parent)
         task = {'source_folder': self.output, 'staging_folder': self.staging, 'folder_budget_bytes': scope['bytes']}
         details = (task, self.auth, original, self.auth_ref, self.attempt_ref)
+        real_pin = sender.pin
+
+        def pin(ref, directory, limit, root=self.root):
+            return real_pin(ref, directory, limit, root)
+
         with patch.object(desktop, 'PROJECT', self.root), \
                 patch.object(desktop, 'official_folder_attempt', return_value=details), \
                 patch.object(desktop, 'transfer_policy', return_value=sender), \
                 patch.object(desktop, 'task_file', return_value=(None, observed, parent)), \
+                patch.object(sender, 'pin', side_effect=pin), \
                 patch.object(sender, 'Journal'), \
                 patch('dsh_download_receipt.verified_transfer', return_value=(None, None, scope, self.targets)), \
+                patch('dsh_baidu_client_download.windows_client', side_effect=AssertionError('no window needed')), \
+                patch('dsh_baidu_client_download._capture_transfer_window', side_effect=AssertionError('no screen needed')), \
                 patch('dsh_baidu_client_download.copy_closed_file') as copy:
             result = desktop.receive_download_folder(self.task, 'complete', [])
+            repeated = desktop.receive_download_folder(self.task, 'complete', [])
         self.assertTrue(result['download_complete'])
         self.assertEqual(result['received_files'], 1)
+        self.assertEqual(result['received_bytes'], size)
+        self.assertEqual(repeated, {'state': 'already_received', 'receipt_ref': result['receipt_ref']})
         self.assertEqual(source.stat().st_ino, original_identity)
         copy.assert_not_called()
 

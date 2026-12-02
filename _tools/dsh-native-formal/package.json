@@ -1,17 +1,18 @@
 {
   "name": "dsh-worldanalysis-native-formal",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Execute one accepted Worldanalysis mother-folder transfer in its original DSH task browser.",
   "type": "module",
   "exports": {
     ".": "./index-corrective.mjs",
     "./corrective": "./index-corrective.mjs",
     "./automatic": "./index-automatic.mjs",
+    "./browser-guard": "./index-browser-guard.mjs",
     "./index.mjs": "./index.mjs",
     "./index-native.mjs": "./index-native.mjs",
     "./package.json": "./package.json"
   },
-  "files": ["index.mjs", "index-native.mjs", "index-corrective.mjs", "index-automatic.mjs", "formal.mjs", "formal-automatic.mjs", "cordis.patch.yml"],
+  "files": ["index.mjs", "index-native.mjs", "index-corrective.mjs", "index-automatic.mjs", "index-browser-guard.mjs", "formal.mjs", "formal-automatic.mjs", "cordis.patch.yml"],
   "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0", "node": ">=22" },
   "peerDependencies": { "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }

@@ -335,11 +335,26 @@ def validate_ranked_request_item(workspace, request, task, decision, plan, scope
             and task["task_id"] == decision.get("batch_id") == plan.get("batch_id") == child_id
             and task.get("execution_allowed") is True
             and decision.get("user_message_reference") in channels
-            and len(requested) > 1 and len(items) == 1,
+            and len(items) == 1,
             "单件授权须对应原申请的当前顺位及其实际续核任务")
     continuation = "previous_intake_ref" if transport_first else "previous_delivery_ref"
     incompatible = "previous_delivery_ref" if transport_first else "previous_intake_ref"
     scope_inputs = scope["inputs"]
+    if len(requested) == 1:
+        group_id = request.get("acquisition_group_id")
+        request_ref = task_inputs.get("transfer_request_ref")
+        require(group_id is not None and transport_first and rank == 1 and project_folder
+                and task_inputs.get("acquisition_scope") == decision.get("acquisition_scope") == PROJECT_FOLDER
+                and request_ref == decision.get("transfer_request_ref") == scope_inputs.get("transfer_request_ref"),
+                "单件授权须对应原申请的当前顺位及其实际续核任务")
+        protocol_reference(request_ref, CONTROL_REQUESTS)
+        v4_policy_path(workspace)
+        from grouped_acquisition import bound_group
+
+        group, _ = bound_group(workspace, group_id)
+        require(any(member == request and ref == request_ref
+                    for member, ref in zip(group["requests"], group["request_refs"], strict=True)),
+                "单项原申请与冻结取得组成员不一致")
     previous_ref = scope_inputs.get(continuation)
     require(previous_ref == task_inputs.get(continuation) == decision.get(continuation)
             and all(incompatible not in document for document in (scope_inputs, task_inputs, decision))
@@ -639,6 +654,13 @@ def download_evidence(workspace, transfer_ref):
     if not directory.exists():
         return {}
     verifier, session = download_verifier(workspace, transfer_ref)
+    task = read_json(workspace_file(workspace, transfer_ref["path"]), transfer_ref)
+    request_ref = (task.get("inputs") or {}).get("transfer_request_ref")
+    complete_required = False
+    if request_ref:
+        protocol_reference(request_ref, CONTROL_REQUESTS)
+        request = read_json(workspace_file(workspace, request_ref["path"]), request_ref)
+        complete_required = request.get("acquisition_group_id") is not None
     matches = {}
     receipt_directory = workspace_file(workspace, "/".join(DOWNLOAD_RECEIPTS))
     for path in sorted(directory.glob("*.json")):
@@ -677,12 +699,15 @@ def download_evidence(workspace, transfer_ref):
             prior.update(state="needs_review", download_complete=False,
                          extra_reserved_folders=[*prior.get("extra_reserved_folders", []), result["source_folder"]])
             continue
-        matches[item_id] = {**result, "download_authorization_ref": launch, "download_receipt_ref": receipt}
+        matches[item_id] = {**result, "download_authorization_ref": launch, "download_receipt_ref": receipt,
+                            "complete_group_download_required": complete_required}
     return matches
 
 
 def stable_download_files(result):
     """The verified local scope, regardless of whether the whole source arrived."""
+    if result.get("complete_group_download_required") and result.get("download_complete") is not True:
+        return {}
     if (result.get("state") not in {"bytes_verified", "partial", "awaiting_evidence"}
             or not result.get("files") or type(result.get("download_complete")) is not bool
             or result["download_complete"] != (result["state"] == "bytes_verified")

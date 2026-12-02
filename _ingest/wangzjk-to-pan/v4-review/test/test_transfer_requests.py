@@ -358,6 +358,89 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(read_record(self.root, TASKS, same["scope_id"])[0], scope)
         self.assertEqual(len(list((self.root / REQUESTS).glob("*.json"))), 1)
 
+    def submit_grouped_selection(self, amount):
+        from workspace_paths import CLOUD_DESTINATION, UNIFIED_INTAKE_LAYOUT
+
+        if amount > 1:
+            self.stop_server()
+            cards = [resource(1101)] + [resource(1101 + n, S + str(n), title=f'项目 {n + 1}')
+                                        for n in range(1, amount)]
+            self.lib = Library([adapter(cards, [])])
+            self.lib.snapshot_id = self.input['snapshot_id']
+            self.start_server()
+            for index, row in enumerate(sorted(self.lib.by_id.values(), key=lambda item: item['article_id'])[1:], 1):
+                self.assertEqual(self.request('/api/draft', {'action': 'toggle', 'id': row['id'],
+                                                             'selected': True, 'revision': index})[0], 200)
+        self.lib.meta = {}
+        self.assertEqual(self.request('/api/meta')[1]['production_integration'], 'v4-unified-intake-20261202-024')
+        destination = self.root / 'unified'
+        destination.mkdir()
+        binding = {'version_id': 'a' * 64, 'paths': {'intake': str(destination)},
+                   'intake_layout': UNIFIED_INTAKE_LAYOUT, 'cloud_destination': CLOUD_DESTINATION}
+        choice = self.request('/api/draft?view=selection')[1]
+        body = {**self.input, 'revision': choice['revision'], 'transport_first': True, 'grouped': True}
+        with patch('workspace_paths.path_bindings', return_value=binding):
+            status, report = self.request('/api/confirm', body)
+        self.assertEqual(status, 202, report)
+        return body, report, choice
+
+    def test_grouped_browser_freezes_only_first_two_and_keeps_the_existing_draft(self):
+        body, report, choice = self.submit_grouped_selection(3)
+        self.assertEqual(report['state'], 'transfers_pending')
+        self.assertEqual(report['transferred_count'], 0)
+        self.assertEqual([item['resource_version_id'] for item in report['items']], choice['ids'][:2])
+        self.assertEqual(self.request('/api/draft?view=selection')[1], choice)
+        self.assertEqual(self.request('/api/preconfirmation')[1]['saved_group_id'], report['group_id'])
+        get_group = '/api/confirm?group_id=' + report['group_id']
+        self.assertEqual(self.request(get_group), (200, report))
+        self.assertEqual(self.request(get_group + '&extra=1')[0], 400)
+        children = [read_record(self.root, REQUESTS, row['request_id'])[0] for row in report['items']]
+        self.assertEqual(len({child['review_id'] for child in children}), 2)
+        self.assertTrue(all(child['acquisition_group_id'] == report['group_id'] and len(child['items']) == 1
+                            and child['draft_revision'] == choice['revision'] for child in children))
+        self.assertEqual(self.request('/api/confirm', body), (202, report))
+        self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 2)
+        self.assertEqual(self.request('/api/confirm', {**body, 'grouped': False})[0], 409)
+        self.assertEqual(self.request('/api/confirm', {**body, 'revision': choice['revision'] - 1})[0], 409)
+        self.assertEqual(self.request('/api/confirm', {**body, 'order_mode': 'ready_ordered'})[0], 400)
+
+    def test_grouped_browser_accepts_a_single_selection(self):
+        _, report, choice = self.submit_grouped_selection(1)
+        self.assertEqual(report['item_count'], 1)
+        self.assertEqual([row['resource_version_id'] for row in report['items']], choice['ids'])
+
+    def test_grouped_members_stay_out_of_the_generic_scanner_and_use_one_phase(self):
+        _, report, _ = self.submit_grouped_selection(2)
+        child = report['items'][0]['request_id']
+        draft = self.http.snapshot.get()[1]
+        self.http.transfer_desktop_enabled = True
+        with (patch('grouped_acquisition.recover_groups', return_value=False),
+              patch.object(self.http, 'recover_saved_request') as generic):
+            self.http.recover_transfer_dispatch()
+            generic.assert_not_called()
+        phase = {'state': 'execution_response_received', 'active_item_rank': 1,
+                 'active_task_id': ranked_task_id(child, 1)}
+        with (patch('server.transfer_status', return_value=phase),
+              patch('server.download_status', return_value={'state': 'verified'}) as download,
+              patch.object(self.http, 'refresh_course_intake', return_value=True) as intake,
+              patch.object(self.http, 'start_transfer_worker') as cloud):
+            self.assertFalse(self.http.recover_saved_request(self.root, draft, self.local, child))
+            self.assertFalse(self.http.recover_saved_request(self.root, draft, self.local, child, phase='transfer'))
+            download.assert_not_called()
+            intake.assert_not_called()
+            self.assertTrue(self.http.recover_saved_request(self.root, draft, self.local, child, phase='download'))
+            intake.assert_called_once_with()
+            cloud.assert_not_called()
+            phase['state'] = 'project_folder_authorized'
+            self.assertFalse(self.http.recover_saved_request(self.root, draft, self.local, child, phase='download'))
+            cloud.assert_not_called()
+        with (patch('grouped_acquisition.allows_group_transfer', return_value=False),
+              patch.object(self.http, 'start_transfer_worker') as cloud):
+            status, response = self.request('/api/confirm/desktop', {'request_id': child, 'action': 'project_folder_dispatch'})
+            self.assertEqual(status, 409)
+            self.assertIn('同组前序', response['error'])
+            cloud.assert_not_called()
+
     def test_formal_entry_uses_each_requests_frozen_destination(self):
         from hashlib import sha256
 

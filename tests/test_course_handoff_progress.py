@@ -91,6 +91,20 @@ class CourseHandoffProgress(unittest.TestCase):
             handoff.validate_ranked_delivery(self.root, request_ref, 1, {
                 "path": f"_exchange/codex/ranked-deliveries/{request_id}-rank-2.json", "sha256": "0" * 64})
 
+    def test_grouped_partial_download_is_reserved_until_this_project_is_complete(self):
+        self.put_partial()
+        intakes = {}
+        grouped = {**self.proof, "complete_group_download_required": True}
+        with patch.object(handoff, "download_evidence", return_value={"item-1": grouped}):
+            _, held = match_intakes(self.root, self.plans, intakes, self.pairs, {})
+            self.assertEqual(held, {self.row["id"]})
+            self.assertFalse(intakes)
+            grouped.update(state="bytes_verified", download_complete=True)
+            _, held = match_intakes(self.root, self.plans, intakes, self.pairs, {})
+            self.assertFalse(held)
+            self.assertTrue(intakes["item-1"]["analysis_ready"])
+            self.assertTrue(intakes["item-1"]["download_complete"])
+
     def test_unified_intake_preserves_original_names_and_requires_exact_version_before_claim(self):
         root = self.root / "分析目标下载地址"
         source = root / "储存"

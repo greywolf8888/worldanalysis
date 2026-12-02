@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -166,6 +167,68 @@ class DownloadAuthorizeTest(unittest.TestCase):
             self.assertEqual(transfer_requests.native_transfer_state(self.root, 'fixture-task', self.transfer_ref, task),
                              'execution_reconcile_required')
         self.assertFalse((self.root / CONFIRMATIONS).exists())
+
+    def test_grouped_download_route_reuses_only_historical_transfer_binding(self):
+        dsh = producer.dsh
+        parent = 'transfer-' + 'a' * 40
+        child = transfer_requests.ranked_task_id(parent, 1)
+        group_ref = {'path': '_exchange/control/acquisition-groups/fixture.json', 'sha256': '1' * 64}
+        request = {'record_id': parent, 'items': [{'item_rank': 1}], 'transport_first': True}
+        request_ref = self.fixture.store(transfer_requests.REQUESTS + parent + '.json', request)
+        registration = self.fixture.store(sender.DEDICATED_BINDING, {'purpose': 'read_only_preflight',
+            'project_path': self.root.as_posix(), 'session_id': self.session, 'schema_version': 1})
+        scope_proof = {'account_matches': True, 'target_readback_verified': True, 'acquisition_scope': 'project_folder',
+                       'transfer_request_ref': request_ref, 'item_results': [{'item_rank': 1}], 'browser_binding': self.tabs,
+                       'observed_at': (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()}
+        scope_ref = self.fixture.store(sender.RECEIPTS + 'historical-readback.json', {'producer': 'dsh',
+             'execution_allowed': False, 'session_id': self.session, 'result': {'dedicated_transfer_readback': scope_proof}})
+        task = {'task_id': child, 'target_session_id': self.session,
+                'inputs': {'acquisition_scope': 'project_folder', 'request_item_rank': 1,
+                           'intake_binding': self.route['intake_binding'], 'scope_receipt_ref': scope_ref,
+                           'kind': 'confirmed_transfer', 'transfer_request_ref': request_ref}}
+        task_ref = self.fixture.store(sender.TASKS + child + '.json', task)
+        pause = {'mode': 'paused', 'schema_version': 1, 'revision': 2}
+        self.fixture.store(sender.EXECUTOR_ROUTE, pause)
+        saved = {'transfer_task_ref': task_ref, 'task': task, 'request_ref': request_ref,
+                 'operation_id': self.operation, 'item': {'article_id': '900001'},
+                 'scope': {'source_sha256': 'a' * 64}, 'auth': {'acquisition_scope': 'project_folder'},
+                 'targets': {'saved-folder': 'saved-id'}}
+        policy = SimpleNamespace(BRANCH=sender.BRANCH, CrawlQueue=sender.CrawlQueue, EXECUTOR_ROUTE=sender.EXECUTOR_ROUTE,
+            DEDICATED_BINDING=sender.DEDICATED_BINDING, RECEIPTS=sender.RECEIPTS, TASKS=sender.TASKS,
+            GROUP_DOWNLOAD_PURPOSE=sender.GROUP_DOWNLOAD_PURPOSE, pin=sender.pin,
+            dedicated_execution_binding=sender.dedicated_execution_binding, execution_target=sender.execution_target,
+            execution_route=lambda *_: sender.execution_route(self.root))
+        with patch.multiple(dsh, DESKTOP_READBACK_BINDING=self.root / registration['path'],
+                            transfer_policy=Mock(return_value=policy),
+                            desktop_preflight=Mock(return_value={'session': {'read_only_ready': True}}),
+                            settled_native_saved_download=Mock(return_value=saved)), \
+                patch('grouped_acquisition.assert_group_download_ready', side_effect=ValueError('组内还缺正式转存')):
+            with self.assertRaisesRegex(ValueError, '组内还缺'):
+                dsh.enable_group_download(parent, child)
+            self.assertEqual(policy.execution_route(), pause)
+        with patch.multiple(dsh, DESKTOP_READBACK_BINDING=self.root / registration['path'],
+                            transfer_policy=Mock(return_value=policy),
+                            desktop_preflight=Mock(return_value={'session': {'read_only_ready': True}}),
+                            settled_native_saved_download=Mock(return_value=saved)), \
+                patch('grouped_acquisition.assert_group_download_ready', return_value={'group_ref': group_ref}):
+            route = dsh.enable_group_download(parent, child)
+            self.assertEqual(route['revision'], 3)
+            self.assertEqual(route['purpose'], sender.GROUP_DOWNLOAD_PURPOSE)
+            self.assertEqual(route['readback_ref'], scope_ref)
+            with self.assertRaisesRegex(ValueError, 'DEDICATED_ROUTE_IS_DOWNLOAD_ONLY'):
+                sender.execution_target(task_ref, self.root)
+            self.assertEqual(producer.reviewed_transfer(child, 1, self.operation, policy, settled=saved)[3]['session_id'],
+                             self.session)
+            with self.assertRaisesRegex(ValueError, '冻结申请'):
+                dsh.grouped_download_binding(policy, task_ref, task, {**route, 'group_ref': {'sha256': '2' * 64}})
+            with self.assertRaisesRegex(ValueError, '原专用操作'):
+                dsh.enable_group_download(parent, child)
+            self.fixture.store(sender.EXECUTOR_ROUTE, {**pause, 'revision': 4})
+            download_id = 'download-' + sha256(f'{child}:1:{self.operation}'.encode()).hexdigest()[:40]
+            self.fixture.store(CONFIRMATIONS + download_id + '.json', {'fixture_unresolved': True})
+            with self.assertRaisesRegex(ValueError, '已有下载授权或原尝试'):
+                dsh.enable_group_download(parent, child)
+            self.assertEqual(policy.execution_route()['revision'], 4)
 
     def test_direct_user_download_can_renew_without_changing_original_message_or_output(self):
         confirmed = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()

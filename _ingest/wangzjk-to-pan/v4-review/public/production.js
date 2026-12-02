@@ -123,6 +123,14 @@ function projectState(p,showTitle=true,displayedState){
  const priority=!p.display_only&&typeof analysisLocalAction==='function'?analysisLocalAction(p):null;
  if(priority)actions.append(priority);
  if(actions.children.length)section.append(actions);
+ if(p.analysis_state==='awaiting_originals'){
+  section.append(el('p','取得同版原件后继续。','status-note'));
+  for(const event of [batchEvent('领取',p.claimed_at),batchEvent('待原件登记',p.phase_updated_at)])if(event)section.append(event);
+  const open=p.resource_open;
+  if(typeof open?.request_id==='string'&&Number.isSafeInteger(open.item_rank)){
+   section.append(locationAction('打开资源说明','资源说明暂时不可用，请刷新后再试。',open,open,'resource'));
+  }
+ }
  return section;
 }
 function currentProject(summary){
@@ -206,8 +214,73 @@ function textbookReadNotice(page,retry){
  const time=collectionClock.format(Date.parse(page.observed_at));
  return retryNotice('当前读取失败，显示上次核对的教材记录（'+time+'）。恢复读取后可打开教材。',retry);
 }
+const reviewStageStatus={
+ not_run:'未执行',pending:'待处理',running:'进行中',done:'已完成',blocked:'受阻',
+ failed:'未通过',review:'待核对',unknown:'待核实',not_applicable:'不适用'
+};
+const reviewStageMethod={executed:'本次执行',reused:'同版复用',read_only:'只读核对',unverified:'未验证'};
+const reviewProgressClock=new Intl.DateTimeFormat('zh-CN',{
+ timeZone:'Asia/Singapore',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'
+});
+let lastReadReviewRun;
+function drawReviewProgress(area,run,stale){
+ const expanded=new Set(Array.from(area.querySelectorAll('details[data-review-stage][open]'),node=>node.dataset.reviewStage));
+ const state=el('p',null,'status-note');
+ state.setAttribute('role','status');
+ if(!run){
+  state.textContent='本次进度待核实。';
+  area.replaceChildren(state);
+  return;
+ }
+ const updated=reviewProgressClock.format(Date.parse(run.updated_at));
+ state.textContent=stale?'当前进度暂不可读，显示上次可靠记录，仅供查看。记录更新 '+updated:'记录更新 '+updated;
+ const name=run.title&&run.title!=='本次开发与验收'?el('h4',run.title,'project-title'):null;
+ const scope=run.scope?el('p',run.scope,'status-note'):null;
+ const list=el('div',null,'local-projects');
+ for(const stage of run.stages){
+  const details=el('details',null,'local-project');
+  details.dataset.reviewStage=stage.id;
+  details.open=expanded.has(stage.id);
+  const summary=el('summary');
+  summary.append(el('span',stage.label,'local-project-title'),
+   el('span',reviewStageStatus[stage.state],'local-project-state'));
+  const observed=Date.parse(stage.observed_at);
+  const facts=factTable([
+   ['负责',stage.owner],['范围',stage.scope],['方式',reviewStageMethod[stage.method]],['结果',stage.result],
+   ['下一步',stage.next],['核对时间',Number.isFinite(observed)?reviewProgressClock.format(observed):null]
+  ]);
+  details.append(summary,facts);
+  list.append(details);
+ }
+ area.replaceChildren(...[name,state,scope,list].filter(Boolean));
+}
+function watchReviewProgress(area,reader){
+ let timer, rendered;
+ reader.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+ async function refresh(){
+  let value;
+  try{value=await api('/api/local-status?view=run',undefined,{signal:reader.signal});}catch{}
+  if(!canRenderProduction(reader))return;
+  const seen=Date.parse(value?.updated_at);
+  const live=value?.sync_state==='live'&&Array.isArray(value.stages)&&Number.isFinite(seen)
+   &&(!lastReadReviewRun||seen>=Date.parse(lastReadReviewRun.updated_at));
+  if(live)lastReadReviewRun=value;
+  const version=JSON.stringify([Boolean(live),lastReadReviewRun]);
+  if(rendered!==version){
+   drawReviewProgress(area,lastReadReviewRun,!live);
+   rendered=version;
+  }
+  timer=setTimeout(refresh,3500);
+ }
+ return refresh();
+}
 async function localPanel(){
  const reader=readProductionPanel('处理进度'),box=$('local-body');
+ const progress=progressSection('本次开发与验收');
+ const results=el('div',null);
+ progress.append(results);
+ box.replaceChildren(progress,el('p','正在读取其他处理记录…','status-note'));
+ const firstRead=watchReviewProgress(results,reader);
  const reads=await Promise.allSettled(['/api/local-status','/api/local-projects?page=1','/api/discovery-readiness','/api/cleanup-readiness']
   .map(path=>api(path,undefined,{signal:reader.signal})));
  if(!canRenderProduction(reader))return;
@@ -222,7 +295,8 @@ async function localPanel(){
  if(preservation.children.length>1)sections.push(preservation);
  const partial=reads.some(reply=>reply.status==='rejected')||!local||!summaryReady||summary?.sync_state==='partial'||projects?.sync_state==='partial';
  if(partial)sections.unshift(retryNotice(sections.length?'部分记录暂不可核实。':'处理记录暂不可读。',()=>void localPanel()));
- box.replaceChildren(...sections);
+ box.replaceChildren(...sections,progress);
+ await firstRead;
 }
 let lastTextbookPage;
 function renderTextbookPage(box,data){
@@ -340,13 +414,19 @@ function locationAction(label,errorMessage,result,project,area){
  actions.append(open,status);
  return actions;
 }
+function batchEvent(label,value){
+ if(typeof value!=='string'||!Number.isFinite(Date.parse(value)))return null;
+ const time=el('time',label+' '+reviewProgressClock.format(Date.parse(value)),'status-note');
+ time.setAttribute('datetime',value);
+ return time;
+}
 function renderBatchItems(container,result,expanded){
  if(!Array.isArray(result.batch_items)||!result.batch_items.length)return;
  const phases={
   waiting:'等待处理',checking:'待核对',transfer:'待转存结果',transfer_review:'转存待核对',
   download:'待下载实收',partial:'部分实收',download_review:'下载待核实',files_review:'实收文件待核实',
-  intake:'已实收，待制作',analysis:'制作中',review:'待验收',archive_pending:'待归档',
-  reader_review:'交付文件待核实',delivered:'已交付',resource_archived:'已归档资源'
+  intake:'已实收，待领取',analysis:'处理中',review:'待验收',archive_pending:'待归档',
+  reader_review:'交付文件待核实',delivered:'已交付',resource_archived:'已归档资源',awaiting_originals:'待原件'
  };
  const labels={source:'原件',work:'工作稿',reader:'教材'};
  const list=el('ol',null,'queued-review');
@@ -359,6 +439,7 @@ function renderBatchItems(container,result,expanded){
   const phase=active&&project.phase==='checking'&&result.state==='scope_response_received'?'已核对，待确认':
    project.phase==='download'&&download?.state==='pending'?'已转存，待下载':
    project.phase==='delivered'&&!batchReader(project)?phases.reader_review:
+   project.phase==='analysis'&&project.claimed_at?'已领取':
    Object.hasOwn(phases,project.phase)?phases[project.phase]:'待核实';
   const details=[phase];
   if(project.scope==='core_missing')details.push('核心待补');
@@ -368,6 +449,13 @@ function renderBatchItems(container,result,expanded){
    if(facts)details.push(facts);
   }
   item.append(el('p',details.join(' · '),'status-note'));
+  const events=[batchEvent('领取',project.claimed_at)];
+  if(project.phase==='intake')events.push(batchEvent('实收登记',project.intake_at));
+  if(project.phase==='awaiting_originals'){
+   events.push(batchEvent('待原件登记',project.phase_updated_at));
+   item.append(el('p','取得同版原件后继续。','status-note'));
+  }
+  for(const event of events)if(event)item.append(event);
   if(project.phase==='waiting'&&project.source_preflight){
    const observation=project.source_preflight;
    const label=observation.state==='probe_complete'?
@@ -381,7 +469,7 @@ function renderBatchItems(container,result,expanded){
   if(project.phase==='delivered'&&batchReader(project)){
    item.append(textbookLaunch('用 Obsidian 打开教材',{request_id:result.request_id,item_rank:project.item_rank}));
   }
-  if(project.resource_entry===true&&project.phase==='resource_archived'&&result.open_folder_available===true){
+  if(project.resource_entry===true&&['resource_archived','awaiting_originals'].includes(project.phase)&&result.open_folder_available===true){
    item.append(locationAction('打开资源说明','资源说明暂时不可用，请刷新后再试。',result,project,'resource'));
   }
   const folders=Object.entries(project.folders||{}).filter(([area,folder])=>
@@ -551,6 +639,79 @@ function renderTransferRequest(container, result, reload){
  }
  container.append(actionError);
 }
+const acquisitionGroupId=/^acquisition-group-[a-f0-9]{40}$/;
+const acquisitionGroupStates={
+ prepare_pending:'本组申请待登记',transfers_pending:'本组待完成转存',downloads_pending:'本组待完成下载',
+ projects_received:'本组资料已实收',projects_delivered:'本组已交付',needs_attention:'本组待核对'
+};
+const acquisitionItemStates={
+ prepare_pending:'待登记',scope_submission_incomplete:'待核对',await_dsh_scope:'待核对',
+ scope_needs_followup:'待核对母文件夹',notification_accepted:'待核对结果',project_folder_authorized:'待转存',
+ execution_notification_accepted:'待转存结果',execution_response_received:'待核对转存回执',
+ execution_reconcile_required:'待对账',transferred:'已转存',received:'已实收',delivered:'已交付'
+};
+function renderAcquisitionGroup(report){
+ const downloadPaused=report.state==='downloads_pending'&&report.items.some(item=>item.state==='transferred'&&item.continuation_paused===true);
+ const section=progressSection(downloadPaused?'本组下载已暂停':Object.hasOwn(acquisitionGroupStates,report.state)?acquisitionGroupStates[report.state]:'本组待核实');
+ const counts=factTable([['已转存',report.transferred_count],['已实收',report.received_count],['已交付',report.delivered_count]]);
+ if(counts.children.length)section.append(counts);
+ const list=el('ol',null,'queued-review');
+ for(const [index,entry] of report.items.entries()){
+  const row=el('li');
+  const status=entry.continuation_paused===true?'接续已暂停':Object.hasOwn(acquisitionItemStates,entry.state)?acquisitionItemStates[entry.state]:'待核实';
+  row.append(el('strong',entry.title||'第 '+(index+1)+' 项'),el('p',status,'status-note'));
+  if(/^transfer-[a-f0-9]{40}$/.test(entry.request_id||'')){
+   const link=el('a','查看此项进度','detail-link');
+   link.href='/?batch='+entry.request_id;
+   row.append(link);
+  }
+  list.append(row);
+ }
+ section.append(list);
+ return section;
+}
+async function acquisitionGroupPanel(groupId, initial){
+ const k=++reviewSeq,box=$('preconfirm-body'),display=el('div');
+ const note=el('p',null,'status-note');
+ note.setAttribute('role','status');
+ const link=el('a','本组进度链接','detail-link');
+ link.href='/?group='+groupId;
+ const refresh=button('刷新本组进度','quiet-button');
+ const operations=el('div',null,'project-actions');
+ operations.append(refresh,link);
+ $('preconfirmation-title').textContent='本组进度';
+ box.replaceChildren(note,display,operations);
+ openDialog('preconfirmation');
+ let timer,last=initial;
+ const controller=new AbortController();
+ $('preconfirmation').addEventListener('close',()=>{clearTimeout(timer);controller.abort();},{once:true});
+ if(last)display.replaceChildren(renderAcquisitionGroup(last));
+ else note.textContent='正在读取本组进度…';
+ function current(){return k===reviewSeq&&!controller.signal.aborted&&$('preconfirmation').open;}
+ async function read(){
+  clearTimeout(timer);
+  if(!current())return;
+  refresh.disabled=true;
+  try{
+   const report=await api('/api/confirm?group_id='+groupId,undefined,{signal:controller.signal});
+   if(!current())return;
+   if(report.group_id!==groupId||!Array.isArray(report.items))throw new Error('Unexpected group');
+   last=report;
+   note.textContent='';
+   display.replaceChildren(renderAcquisitionGroup(report));
+  }catch{
+   if(!current())return;
+   note.textContent=last?'本组进度暂不可读，仍显示上次读回的记录。':'本组进度暂不可读，请重试。';
+  }finally{
+   if(current()){
+    refresh.disabled=false;
+    if(last?.state!=='projects_delivered')timer=setTimeout(read,4000);
+   }
+  }
+ }
+ refresh.addEventListener('click',read);
+ await read();
+}
 async function preconfirmPanel(savedRequest){
  const k=++reviewSeq,box=$('preconfirm-body');
  $('preconfirmation-title').textContent=savedRequest?'批次进度':'核对转存';
@@ -580,10 +741,17 @@ async function preconfirmPanel(savedRequest){
   const readNotice=el('p',null,'status-note notice');readNotice.setAttribute('role','status');readNotice.hidden=true;
   let checkedMode=$('mode').value;
   let recoverOrder=!savedRequest&&!locallyChosenTransferOrder;
+  const selectable=p=>!p.reasons?.includes('STALE_VERSION')&&!p.reasons?.includes('NOT_ELIGIBLE_OR_PRIOR_RESERVATION');
   const available=status.request_available&&status.ordered_items.length<=status.maximum_request_items
-    &&status.ordered_items.every(p=>!p.reasons?.includes('STALE_VERSION')&&!p.reasons?.includes('NOT_ELIGIBLE_OR_PRIOR_RESERVATION'));
+    &&status.ordered_items.every(selectable);
+  const savedGroup=acquisitionGroupId.test(status.saved_group_id||'')?status.saved_group_id:null;
+  const groupItems=status.maximum_group_items===2?status.ordered_items.slice(0,2):[];
+  const groupAvailable=savedGroup||status.request_available&&groupItems.length>0&&groupItems.every(selectable);
   const confirm=el('button','保存并制作教材','primary');confirm.type='button';confirm.disabled=!available;
   confirm.hidden=Boolean(savedRequest);
+  const group=button(savedGroup?'查看本组进度':'先转存本组，再下载','quiet-button');
+  group.disabled=!groupAvailable;
+  group.hidden=Boolean(savedRequest)||!groupItems.length;
   const refresh=el('button','刷新核对状态','quiet-button');
   refresh.type='button';refresh.hidden=!savedRequest;
   let statusTimer,statusRead=0,requestId=savedRequest,shownStatus,deliveryRank,deliveryDeadline;
@@ -656,7 +824,7 @@ async function preconfirmPanel(savedRequest){
    state.append(el('p','每次最多核对 '+fmt(status.maximum_request_items)+' 项。','status-note'));
   }
   confirm.addEventListener('click',async()=>{
-   confirm.disabled=true;
+   confirm.disabled=true;group.disabled=true;
    try{
     recoverOrder=false;
     const saved=await api('/api/confirm',{
@@ -671,9 +839,32 @@ async function preconfirmPanel(savedRequest){
     if(k===reviewSeq&&$('preconfirmation').open){
      readNotice.textContent=selectionFailure(error);readNotice.hidden=false;
     }
-   }finally{confirm.disabled=!available;}
+   }finally{confirm.disabled=!available;group.disabled=!groupAvailable;}
+  });
+  group.addEventListener('click',async()=>{
+   if(savedGroup){await acquisitionGroupPanel(savedGroup);return;}
+   confirm.disabled=true;group.disabled=true;
+   try{
+    const saved=await api('/api/confirm',{
+     revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true,grouped:true
+    });
+    if(!acquisitionGroupId.test(saved?.group_id||'')||!Array.isArray(saved.items))throw new Error('Missing group');
+    if(k===reviewSeq&&$('preconfirmation').open)await acquisitionGroupPanel(saved.group_id,saved);
+   }catch(error){
+    if(k===reviewSeq&&$('preconfirmation').open){
+     readNotice.textContent=selectionFailure(error);readNotice.hidden=false;
+    }
+   }finally{
+    confirm.disabled=!available;group.disabled=!groupAvailable;
+   }
   });
   checks.append(readNotice,state,confirm,refresh);
+  if(!group.hidden){
+   const groupSelection=el('p',
+    '本组办理清单前 '+groupItems.length+' 项。'+(status.ordered_items.length>groupItems.length?'其他资料留在清单。':''),
+    'status-note');
+   checks.append(groupSelection,group);
+  }
   if(!savedRequest)box.append(order);
   box.append(checks);
   if(status.recovery_available)await refreshStatus().catch(showReadError);
@@ -683,5 +874,7 @@ $('local-open').addEventListener('click',()=>void localPanel());$('local-close')
 $('local-status').addEventListener('close',()=>{if(!$('local-status').open)productionReader?.abort();});
 $('local-library-open').addEventListener('click',()=>void textbookPanel());
 $('preconfirm-open').addEventListener('click',()=>void preconfirmPanel());$('preconfirm-close').addEventListener('click',()=>closeDialog($('preconfirmation')));
-const savedBatchRequest=new URLSearchParams(location.search).get('batch');
-if(/^transfer-[a-f0-9]{40}$/.test(savedBatchRequest||''))void preconfirmPanel(savedBatchRequest);
+const savedAcquisition=new URLSearchParams(location.search);
+const savedBatchRequest=savedAcquisition.get('batch'),savedGroupRequest=savedAcquisition.get('group');
+if(acquisitionGroupId.test(savedGroupRequest||''))void acquisitionGroupPanel(savedGroupRequest);
+else if(/^transfer-[a-f0-9]{40}$/.test(savedBatchRequest||''))void preconfirmPanel(savedBatchRequest);

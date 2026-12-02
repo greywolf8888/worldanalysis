@@ -1,0 +1,319 @@
+"""Order the acquisition phases without changing the individual request contracts."""
+
+from pathlib import Path
+import re
+import sys
+
+from catalog_model import digest
+from transfer_requests import (
+    ACQUISITION_GROUP_ID, REQUESTS, REQUEST_ID, TASKS, base_record, batch_control_status,
+    delivery_helper, payload, prepare_request, protocol_path, publish_record,
+    publish_submitted_request, ranked_task_id, read_record, reference, release_project_folder_route,
+    request_status, require,
+)
+
+
+GROUP_ID = ACQUISITION_GROUP_ID
+GROUP_SIZE = 2
+GROUPS = "_exchange/control/acquisition-groups/"
+INTAKES = "_exchange/codex/intake/"
+PROOF_ERRORS = (OSError, ValueError, KeyError, TypeError, ImportError)
+TRANSFER_STOPS = {
+    "reconcile_required", "execution_reconcile_required", "execution_scope_blocked",
+    "execution_blocked_before_save", "authorization_expired",
+}
+
+
+def group_identity(snapshot, revision, review_ids, versions):
+    return "acquisition-group-" + digest([snapshot, revision, review_ids, versions])[:40]
+
+
+def group_paths(workspace):
+    directory = protocol_path(workspace, GROUPS, "unused").parent
+    return sorted(path.stem for path in directory.glob("acquisition-group-*.json") if GROUP_ID.fullmatch(path.stem))
+
+
+def bound_group(workspace, group_id):
+    require(isinstance(group_id, str) and GROUP_ID.fullmatch(group_id), "取得组编号无效。")
+    group, group_ref = read_record(workspace, GROUPS, group_id)
+    requests, refs = group["requests"], group["request_refs"]
+    versions = group["resource_version_ids"]
+    snapshot, revision = group["snapshot_id"], group["draft_revision"]
+    require(group.get("record_id") == group_id and group.get("schema_version") == 1
+            and group.get("record_type") == "grouped_acquisition" and group.get("producer") == "codex-control"
+            and group.get("execution_allowed") is False and group.get("state") == "prepared"
+            and isinstance(requests, list) and isinstance(refs, list) and isinstance(versions, list)
+            and 1 <= len(requests) <= GROUP_SIZE and len(requests) == len(refs) == len(versions) == len(set(versions)),
+            "取得组记录不完整。")
+    request_ids, source_items = set(), set()
+    for request, ref, version in zip(requests, refs, versions, strict=True):
+        request_id = request["record_id"]
+        items = request["items"]
+        require(isinstance(request_id, str) and REQUEST_ID.fullmatch(request_id)
+                and request_id not in request_ids and ref == reference(REQUESTS + request_id + ".json", payload(request))
+                and request.get("acquisition_group_id") == group_id and request.get("record_type") == "transfer_request"
+                and request.get("execution_allowed") is False and request.get("transport_first") is True
+                and request.get("order_mode") == "strict" and request.get("draft_revision") == revision
+                and request.get("snapshot_id") == snapshot and len(items) == 1
+                and items[0].get("item_rank") == 1 and items[0].get("resource_version_id") == version
+                and request.get("receive_target") == requests[0].get("receive_target")
+                and request.get("intake_binding") == requests[0].get("intake_binding"),
+                "取得组与原单项申请不符。")
+        request_ids.add(request_id)
+        source_items.add((items[0]["site_id"], items[0]["article_id"]))
+    require(len(source_items) == len(requests)
+            and group_id == group_identity(snapshot, revision, [r["review_id"] for r in requests], versions),
+            "取得组的顺序或来源已变化。")
+    return group, group_ref
+
+
+def saved_group(workspace, draft_revision, resource_version_ids):
+    matches = []
+    for group_id in group_paths(workspace):
+        group, _ = bound_group(workspace, group_id)
+        if (group["draft_revision"] == draft_revision
+                and group["resource_version_ids"] == list(resource_version_ids)):
+            matches.append(group_id)
+    require(len(matches) <= 1, "同一清单已有多份取得组，请核对原记录。")
+    return matches[0] if matches else None
+
+
+def active_group_for(workspace, resource_version_ids):
+    versions = set(resource_version_ids)
+    for group_id in group_paths(workspace):
+        group, _ = bound_group(workspace, group_id)
+        if versions.intersection(group["resource_version_ids"]) and group_status(workspace, group_id)["state"] != "projects_delivered":
+            return group_id
+    return None
+
+
+def submitted_member(workspace, request, expected_ref):
+    request_id = request["record_id"]
+    installed, ref = read_record(workspace, REQUESTS, request_id, missing=True)
+    if installed is None:
+        return False
+    require(installed == request and ref == expected_ref, "取得组的原申请回执与存档不符。")
+    scope, _ = read_record(workspace, TASKS, request_id + "-scope", missing=True)
+    if scope is None:
+        return False
+    require(scope.get("inputs") == {"kind": "dedicated_transfer_readback", "transfer_request_ref": ref,
+                                    "item_rank": 1, "acquisition_scope": "project_folder"}
+            and scope.get("execution_allowed") is False,
+            "取得组的原只读任务已变化。")
+    return True
+
+
+def ensure_members(workspace, group):
+    waiting = [request for request, ref in zip(group["requests"], group["request_refs"], strict=True)
+               if not submitted_member(workspace, request, ref)]
+    for request in waiting:
+        publish_submitted_request(workspace, request)
+
+
+def submit_group(workspace, reviews, snapshot_id):
+    """Persist ownership and exact child requests before either child becomes visible."""
+    require(isinstance(reviews, (tuple, list)) and 1 <= len(reviews) <= GROUP_SIZE and isinstance(snapshot_id, str)
+            and re.fullmatch(r"[a-f0-9]{64}", snapshot_id)
+            and all(review.get("order_mode") == "strict" and len(review.get("items", ())) == 1 for review in reviews),
+            "请选择一至两项按顺序整项取得的资料。")
+    revision = reviews[0]["revision"]
+    require(type(revision) is int and all(review["revision"] == revision for review in reviews),
+            "各项资料应来自同一已保存清单。")
+    items = [review["items"][0] for review in reviews]
+    versions = [item["resource_version_id"] for item in items]
+    review_ids = [review["event_id"] for review in reviews]
+    require(len(set(versions)) == len(set(review_ids)) == len(items)
+            and len({(item["site_id"], item["article_id"]) for item in items}) == len(items),
+            "取得组内的资料须来自不同项目。")
+    group_id = group_identity(snapshot_id, revision, review_ids, versions)
+    if previous := saved_group(workspace, revision, versions):
+        require(previous == group_id, "取得组已存在，请从原申请继续。")
+    else:
+        require(active_group_for(workspace, versions) is None, "所选资料已有尚未结束的取得组。")
+        requests = [prepare_request(workspace, review, snapshot_id, transport_first=True,
+                                    acquisition_group_id=group_id) for review in reviews]
+        require(all(request["receive_target"] == requests[0]["receive_target"]
+                    and request["intake_binding"] == requests[0]["intake_binding"] for request in requests),
+                "取得组的保存位置已变化，请重新核对。")
+        refs = [reference(REQUESTS + req["record_id"] + ".json", payload(req)) for req in requests]
+        record = {**base_record("grouped_acquisition", group_id, "prepared", reviews[0]["created_at"]),
+                  "snapshot_id": snapshot_id, "draft_revision": revision, "resource_version_ids": versions,
+                  "request_refs": refs, "requests": requests}
+        publish_record(workspace, GROUPS, group_id, record)
+    group, _ = bound_group(workspace, group_id)
+    ensure_members(workspace, group)
+    return group_status(workspace, group_id)
+
+
+def dsh_backend(workspace):
+    tools = str(Path(workspace) / "_tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import dsh_dedicated
+
+    return dsh_dedicated
+
+
+def member_progress(workspace, request, request_ref):
+    request_id = request["record_id"]
+    item = request["items"][0]
+    transfer_id = ranked_task_id(request_id, 1)
+    status = request_status(workspace, request_id)["state"]
+    member = {"article_id": item["article_id"], "resource_version_id": item["resource_version_id"],
+              "request_id": request_id, "transfer_id": transfer_id, "state": status,
+              "transferred": False, "received": False, "delivered": False}
+    try:
+        # A primary execution response alone can also represent a partial/failed result.
+        if status not in ("execution_response_received", "projects_delivered"):
+            return member
+        settled = dsh_backend(workspace).settled_native_saved_download(transfer_id, workspace=workspace)
+        if not settled or settled["request_ref"] != request_ref:
+            return {**member, "state": "execution_reconcile_required"}
+        member.update(transferred=True, state="transferred")
+        intake, intake_ref = read_record(workspace, INTAKES, item["queue_item_id"], missing=True,
+                                         max_bytes=8_388_608)
+        if not intake or intake.get("download_complete") is not True or intake.get("analysis_ready") is not True:
+            return member
+        verified = delivery_helper(workspace)["validate_ranked_intake"](
+            workspace, request_ref, 1, intake_ref, verify_bytes=False)
+        require(verified and verified["intake_ref"] == intake_ref
+                and verified["plan_ref"] == settled["transfer_plan_ref"], "取得组的实收与原转存不同。")
+        member.update(received=True, delivered=status == "projects_delivered",
+                      state="delivered" if status == "projects_delivered" else "received")
+    except PROOF_ERRORS:
+        member["state"] = "execution_reconcile_required"
+    return member
+
+
+def group_progress(workspace, group):
+    pairs = list(zip(group["requests"], group["request_refs"], strict=True))
+    if not all(submitted_member(workspace, request, ref) for request, ref in pairs):
+        return []
+    return [member_progress(workspace, request, ref) for request, ref in pairs]
+
+
+def group_status(workspace, group_id):
+    group, _ = bound_group(workspace, group_id)
+    item_count = len(group["requests"])
+    members = group_progress(workspace, group)
+    counts = {key + "_count": sum(member[key] for member in members)
+              for key in ("transferred", "received", "delivered")}
+    if not members:
+        state = "prepare_pending"
+        items = [{"article_id": req["items"][0]["article_id"], "resource_version_id": req["items"][0]["resource_version_id"],
+                  "request_id": req["record_id"], "state": "prepare_pending"} for req in group["requests"]]
+    else:
+        items = [
+            {**{key: member[key] for key in ("article_id", "resource_version_id", "request_id", "state")},
+             "continuation_paused": not member["delivered"]
+             and batch_control_status(workspace, member["request_id"])["paused"]}
+            for member in members
+        ]
+        if counts["delivered_count"] == item_count:
+            state = "projects_delivered"
+        elif any(member["state"] in TRANSFER_STOPS for member in members):
+            state = "needs_attention"
+        elif counts["received_count"] == item_count:
+            state = "projects_received"
+        elif counts["transferred_count"] == item_count:
+            state = "downloads_pending"
+        else:
+            state = "transfers_pending"
+    return {"group_id": group_id, "state": state, "item_count": item_count, **counts, "items": items}
+
+
+def allows_group_transfer(workspace, request_id):
+    """An owned child may go through the existing transfer actions only in its turn."""
+    request, _ = read_record(workspace, REQUESTS, request_id)
+    group_id = request.get("acquisition_group_id")
+    if group_id is None:
+        return True
+    try:
+        group, _ = bound_group(workspace, group_id)
+        members = group_progress(workspace, group)
+        pending = next((member for member in members if not member["transferred"]), None)
+        return bool(pending and pending["request_id"] == request_id
+                    and not any(member["state"] in TRANSFER_STOPS for member in members))
+    except PROOF_ERRORS:
+        return False
+
+
+def assert_group_download_ready(workspace, request_id, transfer_id):
+    """Require all independent transfer proofs and the exact first pending download."""
+    request, _ = read_record(workspace, REQUESTS, request_id)
+    group_id = request.get("acquisition_group_id")
+    group, group_ref = bound_group(workspace, group_id)
+    members = group_progress(workspace, group)
+    pending = next((member for member in members if not member["received"]), None)
+    require(members and all(member["transferred"] and member["state"] not in TRANSFER_STOPS for member in members)
+            and pending and (pending["request_id"], pending["transfer_id"]) == (request_id, transfer_id)
+            and not batch_control_status(workspace, request_id)["paused"],
+            "须先核实组内实际转存，并按原顺位开始本项下载。")
+    return {"group_id": group_id, "group_ref": group_ref}
+
+
+def assert_group_delivery_ready(workspace, group_id, request_id):
+    group, _ = bound_group(workspace, group_id)
+    members = group_progress(workspace, group)
+    require(any(member["request_id"] == request_id for member in members)
+            and all(member["received"] and member["state"] not in TRANSFER_STOPS for member in members),
+            "须先取得组内同版整目录实收，再核定正式交付。")
+
+
+def recover_group(server, workspace, draft, local, group, group_ref):
+    ensure_members(workspace, group)
+    members = group_progress(workspace, group)
+    if not members or any(member["state"] in TRANSFER_STOPS for member in members):
+        return False
+    if all(member["delivered"] for member in members):
+        return False
+    dsh = dsh_backend(workspace)
+    route = dsh.transfer_policy().execution_route(workspace)
+    active_path = (route.get("task_ref") or {}).get("path")
+    active = next((member for member in members if TASKS + member["transfer_id"] + ".json" == active_path), None)
+    download_route = route.get("purpose") == "grouped_saved_download"
+    if active and download_route:
+        require(route.get("group_ref") == group_ref, "当前下载归属与原取得组不符。")
+    # Release a successful transfer before the next transfer, or a download only after stable original intake.
+    if route["mode"] == "dedicated" and active and (active["received"] if download_route else active["transferred"]):
+        release_project_folder_route(workspace, active["transfer_id"])
+        route = dsh.transfer_policy().execution_route(workspace)
+        active = None
+    pending_transfer = next((member for member in members if not member["transferred"]), None)
+    if pending_transfer:
+        if route["mode"] != "paused" and (not active or active != pending_transfer or download_route):
+            return False
+        started = server.recover_saved_request(workspace, draft, local, pending_transfer["request_id"], phase="transfer")
+        return bool(started or active)
+    pending_download = next((member for member in members if not member["received"]), None)
+    if pending_download:
+        request_id, transfer_id = pending_download["request_id"], pending_download["transfer_id"]
+        if batch_control_status(workspace, request_id)["paused"]:
+            return False
+        if route["mode"] == "paused":
+            dsh.enable_group_download(request_id, transfer_id)
+        elif not (active == pending_download and download_route):
+            return False
+        server.recover_saved_request(workspace, draft, local, request_id, phase="download")
+        return True
+    if route["mode"] != "paused":
+        return False
+    for member, ref in zip(members, group["request_refs"], strict=True):
+        if (not member["delivered"] and not batch_control_status(workspace, member["request_id"])["paused"]
+                and delivery_helper(workspace)["ranked_delivery_ready"](workspace, ref, 1)):
+            server.start_transfer_worker(member["request_id"], "advance_project_folder")
+            return True
+    return False
+
+
+def recover_groups(server, workspace, draft, local):
+    """Use the existing serial dispatcher and durable evidence to resume one action."""
+    for group_id in group_paths(workspace):
+        try:
+            group, ref = bound_group(workspace, group_id)
+            if recover_group(server, workspace, draft, local, group, ref):
+                return True
+        except PROOF_ERRORS:
+            # The original records and any route ownership remain available for reconciliation.
+            continue
+    return False

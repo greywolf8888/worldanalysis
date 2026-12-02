@@ -1,6 +1,6 @@
 /** Strict ordinary share-page inventory: no network calls, no download, no write. */
 import {createHash} from 'node:crypto';
-const {currentAccountMatches,currentShareHasLiveAccount}=await import(
+const {currentAccountMatches,currentShareHasLiveAccount,isOfficialAccountTab,isOfficialActiveAccountTab,tabUrlUnavailable}=await import(
   new URL('./current-account-ui.mjs'+new URL(import.meta.url).search,import.meta.url));
 import {readLegacyBrowserSettings} from './browser-runtime-config.mjs';
 const ordered=(a,b)=>{const A=[...a],B=[...b];for(let i=0;i<Math.min(A.length,B.length);i++){const d=A[i].codePointAt(0)-B[i].codePointAt(0);if(d)return d;}return A.length-B.length;};
@@ -29,13 +29,46 @@ export function canonicalOpenedShare(value){
 export async function checkBoundShareTab(tools,binding,sourceSha){
  if(!binding?.browserSession||!binding.panTab||!binding.accountTab||binding.panTab===binding.accountTab||
     !/^[a-f0-9]{64}$/.test(sourceSha))throw Error('ORIGINAL_PINNED_SHARE_REQUIRED');
- const state=await tools.dsh_browser_session({});
- const active=Array.isArray(state?.tabs)?state.tabs.filter(tab=>tab.active===true):[];
- const share=active.length===1&&canonicalOpenedShare(active[0].url);
- const account=state?.tabs?.find(tab=>tab.id===binding.accountTab);
- if(state?.session!==binding.browserSession||!share||active[0].id!==binding.panTab||sha(share)!==sourceSha||
-    typeof account?.url!=='string'||!/^https:\/\/pan\.baidu\.com\/disk\/main(?:[?#]|$)/.test(account.url))
-  throw Error('BOUND_ACTIVE_SHARE_OR_ACCOUNT_TAB_CHANGED');
+ const fail=()=>{throw Error('BOUND_ACTIVE_SHARE_OR_ACCOUNT_TAB_CHANGED');};
+ const tabsFor=async activeId=>{
+  const state=await tools.dsh_browser_session({});
+  const tabs=Array.isArray(state?.tabs)?state.tabs:[];
+  const share=tabs.filter(tab=>tab.id===binding.panTab);
+  const account=tabs.filter(tab=>tab.id===binding.accountTab);
+  const active=tabs.filter(tab=>tab.active===true);
+  if(state?.session!==binding.browserSession||share.length!==1||account.length!==1||
+     active.length!==1||active[0].id!==activeId)fail();
+  return {share:share[0],account:account[0]};
+ };
+ const shareMatches=async tab=>{
+  if(!tabUrlUnavailable(tab)){
+   const share=canonicalOpenedShare(tab.url);
+   return share!==null&&sha(share)===sourceSha;
+  }
+  const script='(async()=>{const share=('+canonicalOpenedShare.toString()+')(location.href);'+
+    'if(window.top!==window||!share||!globalThis.crypto?.subtle)return false;'+
+    'const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(share));'+
+    'return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,"0")).join("")===arguments[0]})()';
+  const result=await tools.dsh_browser_execute({script,args:[sourceSha]});
+  return result?.ok===true&&(result.value===true||result.value==='true');
+ };
+ const state=await tabsFor(binding.panTab);
+ if(!await shareMatches(state.share))fail();
+ if(!tabUrlUnavailable(state.account)){
+  if(!isOfficialAccountTab(state.account))fail();
+  return;
+ }
+ const switched=await tools.dsh_browser_switch_tab({tabId:binding.accountTab});
+ if(switched?.switched!==true)fail();
+ try{
+  const {account}=await tabsFor(binding.accountTab);
+  if(!await isOfficialActiveAccountTab(tools,account))fail();
+ }finally{
+  if((await tools.dsh_browser_switch_tab({tabId:binding.panTab}))?.switched!==true)fail();
+ }
+ const restored=await tabsFor(binding.panTab);
+ if(!await shareMatches(restored.share)||
+    (!tabUrlUnavailable(restored.account)&&!isOfficialAccountTab(restored.account)))fail();
 }
 
 async function pinOpenedShareDocument(expectedSha,canonical){

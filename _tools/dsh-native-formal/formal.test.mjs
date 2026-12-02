@@ -22,10 +22,14 @@ const followupMarker = `${dispatch}.native-followup-attempt.json`;
 const correctiveMarker = `${dispatch}.native-corrective-attempt.json`;
 const sourcePath = '_ingest/wangzjk-to-pan/v4-source-ui.mjs';
 const rootPreflightStop = 'LIVE_PROJECT_FOLDER_CAPACITY_OR_ROOT_CHANGED';
+const browserGuardStop = 'ORIGINAL_BOUND_BROWSER_REQUIRED';
+const officialShare = 'https://pan.baidu.com/s/1SyntheticFixture';
+const officialAccount = 'https://pan.baidu.com/disk/main';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function fixture(t, { changedBrowser = false, missingTool = '', uncertain = false, unsafeStep = false,
-  stopAtRoot = false, rootStops = stopAtRoot ? 1 : 0, refuseFollowupWithJournal = false, engineResult, automatic } = {}) {
+  stopAtRoot = false, rootStops = stopAtRoot ? 1 : 0, refuseFollowupWithJournal = false, engineResult, automatic,
+  browserOptions = {} } = {}) {
   const storage = resolve('.runtime');
   await mkdir(storage, { recursive: true });
   const parent = await realpath(storage);
@@ -76,7 +80,8 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
         current_official_challenge_visible: false, target_readback_verified: true, target, browser_binding: browser,
         cloud_children_accessed: false, cloud_subdirectories_entered_or_listed: false, original_share_tab_restored: true,
         legacy_queue_changed: false, item_results: [{ ...article, browser_tab_id: browser.panTab, project_folder_visible: true,
-          root_count: 1, security_verification_visible: false, login_required: false, site_rejection_visible: false }],
+          root_count: 1, canonical_share_sha256: hash(officialShare), security_verification_visible: false,
+          login_required: false, site_rejection_visible: false }],
       } },
     });
   }
@@ -96,20 +101,26 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
   await put(`${dispatch}.attempt.json`, { ...attempt, owner: { protocol: 2, pid: 10 } });
   const acceptance_ref = await put(`${dispatch}.accepted.json`,
     { ...attempt, at: acceptedAt, accepted: true, requestId: '11111111-1111-4111-8111-111111111111' });
-  if (automatic === 'prior-stop' || automatic === 'unknown-effect') {
-    const native_tool_return = { state: 'stopped', reason: 'NATIVE_COMPONENT_UNAVAILABLE',
-      cloud_submissions: null, plan_published: false };
+  const originalBrowserStop = automatic?.startsWith('browser-guard');
+  if (automatic === 'prior-stop' || automatic === 'unknown-effect' || originalBrowserStop) {
+    const native_tool_return = { state: 'stopped', reason: originalBrowserStop ? browserGuardStop : 'NATIVE_COMPONENT_UNAVAILABLE',
+      cloud_submissions: null, plan_published: false,
+      ...(originalBrowserStop ? { runner_version: automatic === 'browser-guard-wrong-version' ? '1.0.4' : '1.0.5' } : {}) };
     await put(beforePath, { schema_version: 1, plan_version: 'V4', record_type: 'dsh_receipt', producer: 'dsh',
       task_id: taskId, task_sha256: taskRef.sha256, session_id: sessionId, cwd: root, execution_allowed: false, state: 'needs_followup',
+      ...(originalBrowserStop ? { authorization_ref } : {}),
       result: { confirmed_transfer: { ...native_tool_return, state: 'native_tool_stopped', acquisition_scope: 'project_folder',
         item_rank: 1, authorization_ref, acceptance_ref, native_tool_return, native_tool_call_count: 1, observed_at: acceptedAt,
         postcondition_files: { formal_plan_present: false, native_attempt_marker_present: false, native_run_receipt_present: false },
         saved_target_object_id: null, saved_target_readback_verified: false, download_started: false,
         prior_claim_or_journal_effect_verified: false, alternate_ui_submission_attempted: automatic === 'unknown-effect',
         cloud_children_accessed_by_operator: false, legacy_queue_changed_by_operator: false,
+        ...(originalBrowserStop ? { human_verification: null, scope_receipt_ref: automatic === 'browser-guard-wrong-scope'
+          ? { ...scope_receipt_ref, sha256: 'e'.repeat(64) } : scope_receipt_ref } : {}),
       } },
     });
   }
+  if (automatic === 'browser-guard-existing-plan') await put(`_exchange/dsh/plans/${taskId}.json`, { taskId });
   if (!automatic) await put(beforePath, { schema_version: 1, plan_version: 'V4', record_type: 'dsh_receipt', producer: 'dsh', task_id: taskId,
     task_sha256: taskRef.sha256, session_id: sessionId, cwd: root, state: 'needs_followup', execution_allowed: false,
     result: { confirmed_transfer: { ...bindings, state: 'blocked_before_plan_publication', acquisition_scope: 'project_folder',
@@ -119,6 +130,8 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
       saved_target_object_id: null, cloud_submissions: 0, transfers: 0, downloads: 0 } } });
   const exec = { agent: { id: sessionId }, toolSet: {}, signal: new AbortController().signal };
   const calls = [];
+  const switches = [];
+  let activeTab = browserOptions.activeTab ?? browser.panTab;
   const executor = { setExecutor() {},
     get(name, viewedAgent, toolSet) {
       assert.equal(viewedAgent, exec.agent);
@@ -136,9 +149,22 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
       let value;
       if (name === 'dsh_browser_session') {
         value = { session: changedBrowser ? 'browser-replaced' : browser.browserSession, tabs: [
-          { id: browser.panTab, active: true, url: 'https://pan.baidu.com/s/fixture' },
-          { id: browser.accountTab, active: false, url: 'https://pan.baidu.com/disk/main' },
+          { id: browser.panTab, active: activeTab === browser.panTab,
+            url: browserOptions.initialShareUrl ?? (browserOptions.changedRestoredShare && switches.at(-1) === browser.panTab
+              ? 'https://pan.baidu.com/s/1DifferentFixture' : officialShare) },
+          ...(!browserOptions.missingAccount ? [{ id: browser.accountTab, active: activeTab === browser.accountTab,
+            url: browserOptions.accountUrl ?? (browserOptions.hideAccountUrl
+              || browserOptions.hideInactiveAccountUrl && activeTab !== browser.accountTab ? undefined : officialAccount) }] : []),
         ] };
+      } else if (name === 'dsh_browser_switch_tab') {
+        assert.ok([browser.panTab, browser.accountTab].includes(args.tabId));
+        switches.push(args.tabId);
+        activeTab = args.tabId;
+        value = { switched: true };
+      } else if (name === 'dsh_browser_execute') {
+        assert.equal(activeTab, browser.accountTab);
+        assert.equal(args.script, 'window.top === window && location.origin === "https://pan.baidu.com" && location.pathname === "/disk/main"');
+        value = { ok: true, value: browserOptions.accountDomProof === false ? 'false' : 'true' };
       } else if (name === 'ops_write_file') {
         assert.equal(args.expectedRevision, 'absent');
         assert.ok([primaryMarker, afterPath, followupMarker, followupPath, correctiveMarker, correctivePath]
@@ -197,7 +223,7 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
     return put(`${dispatch}.native-corrective-admission.json`, { ...await controlAdmission(),
       followupAttemptRef: await pin(followupMarker), followupReceiptRef: await pin(followupPath), repairedSourceRef: await pin(sourcePath) });
   };
-  return { root, exec, executor, loadFast, calls, attempts, admitFollowup, admitCorrection, args: { taskId } };
+  return { root, exec, executor, loadFast, calls, switches, attempts, admitFollowup, admitCorrection, args: { taskId } };
 }
 
 test('uses the pinned batch scope for a first native run and preserves a prior pre-plan stop', async t => {
@@ -221,6 +247,71 @@ test('uses the pinned batch scope for a first native run and preserves a prior p
     }
     if (before === null) await assert.rejects(lstat(primary), { code: 'ENOENT' });
     else assert.equal(await readFile(primary, 'utf-8'), before);
+  });
+});
+
+test('proves a concealed account page by focusing only pinned tabs, then restores the exact share', async t => {
+  for (const [label, browserOptions, expectedSwitches, expectedExecute] of [
+    ['inactive account has no URL', { hideInactiveAccountUrl: true }, [browser.accountTab, browser.panTab], false],
+    ['active account also has no URL', { hideAccountUrl: true }, [browser.accountTab, browser.panTab], true],
+    ['only the exact original share needs focus', { activeTab: browser.accountTab }, [browser.panTab], false],
+  ]) await t.test(label, async sub => {
+    const setup = await fixture(sub, { automatic: 'fresh', browserOptions });
+    assert.equal((await runFormal(setup)).state, 'transferred');
+    assert.deepEqual(setup.switches, expectedSwitches);
+    assert.equal(setup.calls.includes('dsh_browser_execute'), expectedExecute);
+    assert.equal(setup.attempts.length, 1);
+  });
+});
+
+test('refuses changed identities and does not substitute a nonempty wrong account URL', async t => {
+  const cases = [
+    ['wrong explicit account', { accountUrl: officialAccount + '/wrong' }, []],
+    ['missing account tab', { missingAccount: true }, []],
+    ['private URL replaced by another official share', { initialShareUrl: 'https://pan.baidu.com/s/1SyntheticShareCase' }, []],
+    ['wrong origin in active account', { hideAccountUrl: true, accountDomProof: false }, [browser.accountTab, browser.panTab]],
+    ['share changes during account witness', { hideInactiveAccountUrl: true, changedRestoredShare: true },
+      [browser.accountTab, browser.panTab]],
+  ];
+  for (const [label, browserOptions, expectedSwitches] of cases) await t.test(label, async sub => {
+    const setup = await fixture(sub, { automatic: 'fresh', browserOptions });
+    const result = await runFormal(setup);
+    assert.equal(result.reason, browserGuardStop);
+    assert.equal(result.plan_published, false);
+    assert.deepEqual(setup.switches, expectedSwitches);
+    assert.equal(setup.attempts.length, 0);
+    await assert.rejects(lstat(join(setup.root, primaryMarker)), { code: 'ENOENT' });
+  });
+});
+
+test('only a pinned 1.0.5 original-browser stop can be recovered from the immutable wrapper', async t => {
+  for (const [mode, rejection] of [
+    ['browser-guard', null],
+    ['browser-guard-wrong-version', 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED'],
+    ['browser-guard-wrong-scope', 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED'],
+    ['browser-guard-existing-plan', 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY'],
+  ]) await t.test(mode, async sub => {
+    const setup = await fixture(sub, { automatic: mode, browserOptions: { hideAccountUrl: true } });
+    const path = join(setup.root, beforePath);
+    const wrapper = await readFile(path, 'utf8');
+    const result = await runFormal(setup);
+    if (rejection) {
+      assert.equal(result.reason, rejection);
+      assert.deepEqual(setup.calls, []);
+      assert.equal(setup.attempts.length, 0);
+    } else {
+      assert.equal(result.state, 'transferred');
+      assert.deepEqual(setup.switches, [browser.accountTab, browser.panTab]);
+      assert.equal((await runFormal(setup)).reason, 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY');
+      assert.equal(setup.attempts.length, 1);
+    }
+    assert.equal(await readFile(path, 'utf8'), wrapper);
+  });
+  await t.test('same active share is insufficient if the browser ID changed', async sub => {
+    const setup = await fixture(sub, { automatic: 'browser-guard', changedBrowser: true });
+    assert.equal((await runFormal(setup)).reason, browserGuardStop);
+    assert.deepEqual(setup.calls, ['dsh_browser_session']);
+    assert.equal(setup.attempts.length, 0);
   });
 });
 
@@ -253,7 +344,8 @@ test('the same host loads revised engine and share parser while an old plan keep
   const source = new URL('../../_ingest/wangzjk-to-pan/', import.meta.url);
   const branch = join(route.root, '_ingest/wangzjk-to-pan');
   await mkdir(branch, { recursive: true });
-  for (const name of ['fast-agent.mjs', 'target-occupancy-guard.mjs', 'browser-runtime-config.mjs']) {
+  for (const name of ['fast-agent.mjs', 'target-occupancy-guard.mjs', 'browser-runtime-config.mjs',
+    'current-account-ui.mjs', 'capacity-ui.mjs']) {
     await copyFile(new URL(name, source), join(branch, name));
   }
   const parserPath = join(branch, 'v4-source-ui.mjs');
@@ -269,6 +361,11 @@ test('the same host loads revised engine and share parser while an old plan keep
   assert.equal((await original.loadV4SourceUi()).version, 'before');
   assert.notEqual(revised, original);
   assert.equal(await loadProjectEngine(route.root), revised);
+  await writeFile(join(branch, 'current-account-ui.mjs'), '// revised account helper fixture');
+  const accountRevised = await loadProjectEngine(route.root);
+  assert.notEqual(accountRevised, revised);
+  await writeFile(join(branch, 'capacity-ui.mjs'), '// revised capacity helper fixture');
+  assert.notEqual(await loadProjectEngine(route.root), accountRevised);
 });
 
 test('continues the exact accepted attempt once and preserves the earlier receipt', async t => {

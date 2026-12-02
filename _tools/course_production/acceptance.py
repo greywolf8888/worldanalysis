@@ -9,8 +9,8 @@ from urllib.parse import unquote
 
 from course_companions import companion_hashes, verify_published_companions
 from embedded_media import DIRECTORY as EMBEDDED_MEDIA_DIR
-from independent_facts import load_independent_receipt, validate_independent_receipt
-from project import ENTRY, RECOVERY_DIR, copy_file, local_child, put, read, recovery_files, sha, write
+from independent_facts import SEMANTIC_REVIEW_SCHEMA, load_independent_receipt, validate_independent_receipt
+from project import ENTRY, FROZEN_CASES, RECOVERY_DIR, copy_file, local_child, put, read, recovery_files, sha, write
 from reader_review import IMAGE, ITEMS, chapters, markdown_segments, reader_task_template, snapshot, validate_cases
 from publish import timecode
 from scope_review import (DECLARATION, SCHEMA as LEGACY_SCOPE_SCHEMA, TEACHING_SCHEMA, declaration_from_project,
@@ -141,7 +141,9 @@ def prepare_review(project, body, ordered, receipt, *, scope_declaration=None):
         declared.update(scope_reader_notes=scope_declaration["scope_reader_notes"], reader_task=reader_task_template())
     return {
         "schema": 2, "snapshot": {**edition_snapshot(project.preview, body), "evidence": evidence,
-                                  "source_scope_sha256": source_scope_digest(source_scope)},
+                                  "source_scope_sha256": source_scope_digest(source_scope),
+                                  **({"semantic_review_schema": SEMANTIC_REVIEW_SCHEMA}
+                                     if project.frozen_quality_required else {})},
         **declared,
         "source_scope": source_scope,
         "source_coverage": coverage_review_template(source_scope, body),
@@ -524,8 +526,11 @@ def verify_publication(project, *, raw_verified=False):
         validate_source_coverage(record["body"], scope, review, allow_legacy=True)
         if edition_scope["scope_status"] is not None:
             validate_scope_review(record["body"], review)
-        elif review["source_coverage"].get("claims_version") == CLAIMS_VERSION:
+        if (inputs.get("semantic_review_schema") is not None or
+                edition_scope["scope_status"] is None and review["source_coverage"].get("claims_version") == CLAIMS_VERSION):
             validate_independent_receipt(record["body"], review, review.get("independent_fact_review"))
+        if inputs.get("semantic_review_schema") is not None:
+            validate_frozen_release(review)
     check_render(record["obsidian"], digest, companions=companions)
     return record
 
@@ -552,6 +557,8 @@ def commit(project, body, figures, review, render):
     if any(current_snapshot.get(key) != review["snapshot"].get(key)
            for key in ("text_sha256", "images", "companions")) or digest != current_snapshot["text_sha256"]:
         raise ValueError("发布前正文、配图或配套资料已变更，请重新验收")
+    if project.frozen_quality_required or review["snapshot"].get("semantic_review_schema") is not None:
+        validate_frozen_release(review, project=project)
     receipt = local_child(project.ledger, f"publications/{digest}.json")
     previous = read(receipt) if receipt.is_file() else None
     if previous is not None and previous["review"]["snapshot"].get("companions", {}) != current_snapshot.get("companions", {}):
@@ -577,3 +584,23 @@ def commit(project, body, figures, review, render):
     put(receipt, record)
     # Replacing the note is the commit point. Earlier notes keep their images and receipts.
     write(project.entry, body)
+
+
+def validate_frozen_release(review, *, project=None):
+    result = review.get("frozen_regression") or {}
+    identity = result.get("identity") or {}
+    edition = identity.get("edition") or {}
+    snapshot = review["snapshot"]
+    if (snapshot.get("semantic_review_schema") != SEMANTIC_REVIEW_SCHEMA
+            or result.get("assessment") != "candidate" or result.get("decision") != "PASS"
+            or result.get("frozen_inputs_verified") is not True
+            or edition.get("body_sha256") != snapshot["text_sha256"]
+            or edition.get("scope_sha256") != snapshot["source_scope_sha256"]):
+        raise ValueError("本版缺少同版真实候选的通过回归，暂不能发布")
+    if project is not None:
+        from frozen_regression import rule_identity, source_identity
+
+        if (identity.get("source") != source_identity(project) or identity.get("rules_sha256") != rule_identity()
+                or identity.get("cases_sha256") != source_scope_digest(read(local_child(project.work, FROZEN_CASES)))
+                or edition.get("review_sha256") != sha(local_child(project.work, REVIEW))):
+            raise ValueError("冻结回归结论的用例、规则或验收记录已变更，请按同版重新复核")

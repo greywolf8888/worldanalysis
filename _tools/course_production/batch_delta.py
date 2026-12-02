@@ -269,7 +269,8 @@ def stage(queue, row, report, output, *, same_edition_reason=None, new_edition_r
     if any(output.is_relative_to(path) or path.is_relative_to(output) for path in protected):
         raise ValueError("增量取材须使用独立的新课程包位置")
     directory = Path(report["candidate"]["directory"])
-    project = CourseProject.initialize(directory, output, source_points_required=new_edition)
+    project = CourseProject.initialize(directory, output, source_points_required=new_edition,
+                                       frozen_quality_required=new_edition)
     with project.locked():
         if project.entry.exists():
             raise ValueError("已有正式教材的课程包不能用于准备增量取材")

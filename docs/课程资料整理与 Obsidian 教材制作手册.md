@@ -233,6 +233,21 @@ PDF 的 URI 链接注释离线保存到提取结果的 `metadata.pdf_hyperlinks`
 
 逐段完成 `claims`，从正文反查原片时间与附件实际位置，并核对同一案例的条件、顺序和结果。编辑衔接、整理示例和外部核验按实际身份登记。`check-review` 与 `accept` 使用同一道内容核验。历史回执可用 `verify` 检查既有交付，新发布和更新使用新版模板。
 
+### 冻结稿的原文核对与回归
+
+原件教学要点的 `semantics` 只登记适用的语义。可用字段包括 `actor`、`object`、`direction`、`quantity_context`、`condition`、`negation`、`sequence`、`state`、`outcome`、`attribution`。其中 `values` 仍用于必须在正文同段保留的明确值。测试角色从原件独立查漏，再填写同版待查中的 `semantic_review`。每类写实际观察、可定位原证与裁决；只有标为可不适用且有依据的风险才可登记「不适用」。
+
+```powershell
+& $courseTool check-frozen-source $course
+& $courseTool frozen-regression $course --cases $cases
+& $courseTool frozen-regression $course --cases $cases --previous $savedResult
+& $courseTool frozen-regression $course --cases $historicCases --archive-manifest $frozenManifest
+```
+
+两个命令只读已经冻结的预览、已收清单、配套与具名回执，返回 JSON。退出码为 0 表示所报告对象的强制用例通过。历史比较的结论只覆盖已登记的用例。需要回查语义时，按同版测试角色结论裁决。保存输出时使用独立结果路径，保留初稿和修订记录。
+
+正式新课及新版本的默认用例位置是 `.course/work/冻结回归用例.json`。用例集登记 `schema`、`version`、`assessment`、`edition`、`source` 和 `cases`。每项有唯一标识、风险、是否强制、预期、检查条件及原证的项目相对路径、SHA-256、精确位置。`source` 使用课程包登记的来源身份与实收清单指纹。生产者根据独验确认的原件标准登记案例。`check-review` 和 `accept` 要求同版具名事实、八类适用风险及正式候选回归一起通过。
+
 | 记录 | 要填写的内容 |
 | --- | --- |
 | `snapshot` | 复制本次模板的正文、原图和证据指纹。换稿后使用新模板，对变更部分重新复核。 |

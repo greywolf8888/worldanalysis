@@ -352,6 +352,54 @@ class DshWireTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不得填入推测值"):
             handoff.validate_project_folder_range(item, {**manifest, "size_evidence": {**unknown, "bytes": 0}})
 
+    def test_ranked_singleton_requires_exact_project_folder_member_of_frozen_acquisition_group(self):
+        from grouped_acquisition import GROUPS, group_identity
+        from transfer_requests import REQUESTS, base_record, payload, publish_record, reference
+
+        task, decision, plan, _, _ = self.dedicated(ranked=True, project_folder=True)
+        request_path = task["inputs"]["transfer_request_ref"]["path"]
+        original = read(self.root / request_path)
+        receipt = read(self.root / task["inputs"]["scope_receipt_ref"]["path"])
+        proof = receipt["result"]["dedicated_transfer_readback"]
+        scope = read(self.root / "_exchange/control/tasks" / (receipt["task_id"] + ".json"))
+        items = original["items"]
+        versions = [item["resource_version_id"] for item in items]
+        review_ids = ["review-first", "review-second"]
+        snapshot, revision = "snapshot-group", 4
+        group_id = group_identity(snapshot, revision, review_ids, versions)
+        shared = {**original, "producer": "codex-control", "transport_first": True, "snapshot_id": snapshot,
+                  "draft_revision": revision, "acquisition_group_id": group_id}
+        first = {**shared, "review_id": review_ids[0], "items": [items[0]]}
+        second_id = "transfer-" + "b" * 40
+        second = {**shared, "record_id": second_id, "review_id": review_ids[1],
+                  "items": [{**items[1], "item_rank": 1}]}
+        first_ref = reference(request_path, payload(first))
+        second_ref = reference(REQUESTS + second_id + ".json", payload(second))
+        (self.root / request_path).write_bytes(payload(first))
+        for record in (task["inputs"], decision, scope["inputs"], proof):
+            record["transfer_request_ref"] = first_ref
+
+        def verify(request=first, *, successor=False):
+            handoff.validate_ranked_request_item(self.root, request, task, decision, plan, scope, proof,
+                                                 successor=successor)
+
+        with self.assertRaisesRegex(ValueError, "原申请的当前顺位"):
+            verify({**first, "acquisition_group_id": None}, successor=True)
+        with self.assertRaisesRegex(ValueError, "交接回执还未到"):
+            verify()
+        publish_record(self.root, GROUPS, group_id, {
+            **base_record("grouped_acquisition", group_id, "prepared", self.when),
+            "snapshot_id": snapshot, "draft_revision": revision, "resource_version_ids": versions,
+            "requests": [first, second], "request_refs": [first_ref, second_ref],
+        })
+        verify()
+        with self.assertRaisesRegex(ValueError, "冻结取得组成员不一致"):
+            verify({**first, "review_id": "review-changed"})
+        for record in (task["inputs"], decision, scope["inputs"], proof):
+            record["transfer_request_ref"] = {**first_ref, "sha256": second_ref["sha256"]}
+        with self.assertRaisesRegex(ValueError, "冻结取得组成员不一致"):
+            verify()
+
     def test_ranked_elastic_capacity_and_batch_work_order_require_the_same_user_bound_request(self):
         from transfer_requests import CAPACITY_WARNING_BYTES, DECISIONS
 
