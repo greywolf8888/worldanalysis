@@ -224,7 +224,7 @@ function preservationStatus(preservation,cleanup){
  appendObjects(copies,'redundant_copies');
  const cloud=progressSection('百度网盘副本');
  cloud.append(factTable([
-  ['待确认的副本',known(cleanup?.sync_state==='live'?cleanup.new_delete_candidates:null)],
+  ['新增可清理候选',known(cleanup?.sync_state==='live'?cleanup.new_delete_candidates:null)],
   ['已核实的历史回收',known(cleanup?.historic_exact_recycled)],
   ['本轮实际回收',bytes(cleanup?.actual_cloud_recycle_bytes)]
  ]));
