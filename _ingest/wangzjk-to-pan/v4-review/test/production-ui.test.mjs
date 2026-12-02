@@ -211,18 +211,21 @@ test('review progress keeps the last result read-only across failure and rejects
   assert.ok(calls.every(([, body]) => body === undefined));
 });
 
+const transferDestination = {cloud_parent:'/apps/confirmed',local_root:'G:/收件',proof:'0'.repeat(64)};
+
 test('one grouped confirmation uses the existing draft and follows the group by a read-only link', async () => {
   const groupId = 'acquisition-group-' + 'a'.repeat(40);
   const report = {group_id:groupId,state:'projects_received',item_count:2,transferred_count:2,received_count:2,delivered_count:0,
     items:[{title:'项目甲',state:'received',request_id:'transfer-'+'b'.repeat(40)},
       {title:'项目乙',state:'received',request_id:'transfer-'+'c'.repeat(40)}]};
-  const input = {revision:42,snapshot_id:'d'.repeat(64),order_mode:'strict',transport_first:true,grouped:true};
+  const input = {revision:42,snapshot_id:'d'.repeat(64),order_mode:'strict',transport_first:true,
+    expected_destination:transferDestination.proof,grouped:true};
   const calls = [];
   const timers = {setTimeout() { return 1; }, clearTimeout() {}};
   const {get,view} = harness(async (path,body) => {
     calls.push([path,body]);
     if (path === '/api/preconfirmation') return {draft_revision:42,snapshot_id:input.snapshot_id,
-      request_available:true,maximum_request_items:4,maximum_group_items:2,
+      request_available:true,maximum_request_items:4,maximum_group_items:2,destination:transferDestination,
       ordered_items:[{title:'项目甲'},{title:'项目乙'},{title:'项目丙'}]};
     if (path === '/api/confirm' || path === '/api/confirm?group_id=' + groupId) return report;
     throw new Error('unexpected request');
@@ -249,7 +252,7 @@ test('the selected full scope matches the saved POST and the original request is
   const {get,view} = harness(async (path,body) => {
     calls.push([path,body]);
     if (path === '/api/preconfirmation') return {draft_revision:9,snapshot_id:snapshot,request_available:true,
-      recovery_available:true,maximum_request_items:4,maximum_group_items:2,
+      recovery_available:true,maximum_request_items:4,maximum_group_items:2,destination:transferDestination,
       ordered_items:[{title:'项目甲'},{title:'项目乙'},{title:'项目丙'}]};
     if (path === '/api/confirm?order_mode=recover') return {request_id:null};
     if (path === '/api/confirm') return {request_id:requestId};
@@ -265,7 +268,8 @@ test('the selected full scope matches the saved POST and the original request is
   await flatten(area).find(node => node.textContent==='保存并制作教材').handlers.click();
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
     ['/api/preconfirmation',null],['/api/confirm?order_mode=recover',null],
-    ['/api/confirm',{revision:9,snapshot_id:snapshot,order_mode:'strict',transport_first:true}],
+    ['/api/confirm',{revision:9,snapshot_id:snapshot,order_mode:'strict',transport_first:true,
+      expected_destination:transferDestination.proof}],
     ['/api/confirm?request_id='+requestId,null],
   ]);
 });
@@ -275,7 +279,8 @@ test('unknown confirmation result exposes a read-only check and never replays th
   const {get,view} = harness(async (path,body) => {
     calls.push([path,body]);
     if(path==='/api/preconfirmation')return {draft_revision:1,snapshot_id:'a'.repeat(64),
-      ordered_items:[{title:'项目甲'}],maximum_request_items:4,maximum_group_items:2,request_available:true};
+      ordered_items:[{title:'项目甲'}],maximum_request_items:4,maximum_group_items:2,request_available:true,
+      destination:transferDestination};
     if(path==='/api/confirm?order_mode=recover')return {request_id:null};
     throw new Error('unknown write outcome');
   });
@@ -289,6 +294,30 @@ test('unknown confirmation result exposes a read-only check and never replays th
   assert.ok(texts(area).includes('尚未查到此次提交结果。请继续检查原申请。'));
   await action.handlers.click();
   assert.equal(calls.filter(([,body])=>body!==undefined).length,1);
+});
+
+test('the destination conflict requires an explicit fresh check and leaves the old form disabled', async () => {
+  const requests=[];
+  let reads=0;
+  const nextDestination={...transferDestination, local_root:'G:/新收件',proof:'1'.repeat(64)};
+  const {get,view}=harness(async (path,body)=>{
+    requests.push([path,body]);
+    if(path==='/api/preconfirmation')return {draft_revision:1,snapshot_id:'b'.repeat(64),
+      ordered_items:[{title:'项目甲'}],maximum_request_items:4,maximum_group_items:2,request_available:true,
+      destination:reads++===0?transferDestination:nextDestination};
+    throw Object.assign(new Error('changed'),{status:409,reason:'destination_changed'});
+  });
+  await view.preconfirmPanel();
+  const area=get('preconfirm-body');
+  assert.ok(texts(area).includes('G:/收件'));
+  const submit=flatten(area).find(node=>node.textContent==='保存并制作教材');
+  await submit.handlers.click();
+  assert.equal(submit.disabled,true);
+  assert.ok(texts(area).includes('保存位置已变化或暂不可用，请重新核对。'));
+  await flatten(area).find(node=>node.textContent==='重新核对保存位置').handlers.click();
+  assert.ok(texts(area).includes('G:/新收件'));
+  assert.equal(requests.filter(([,body])=>body!==undefined).length,1);
+  assert.equal(requests[1][1].expected_destination,transferDestination.proof);
 });
 
 test('group page distinguishes processing outcome, source limits and authoritative eligibility', () => {

@@ -117,7 +117,7 @@ def ensure_members(workspace, group):
         publish_submitted_request(workspace, request)
 
 
-def submit_group(workspace, reviews, snapshot_id):
+def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None):
     """Persist ownership and exact child requests before either child becomes visible."""
     require(isinstance(reviews, (tuple, list)) and 1 <= len(reviews) <= GROUP_SIZE and isinstance(snapshot_id, str)
             and re.fullmatch(r"[a-f0-9]{64}", snapshot_id)
@@ -140,7 +140,8 @@ def submit_group(workspace, reviews, snapshot_id):
         require(groups_allow_submission(workspace),
                 "请先完成前一组已收到的资料、独立验收和正式阅读核对。")
         requests = [prepare_request(workspace, review, snapshot_id, transport_first=True,
-                                    acquisition_group_id=group_id) for review in reviews]
+                                    acquisition_group_id=group_id, confirmed_destination=confirmed_destination)
+                    for review in reviews]
         require(all(request["receive_target"] == requests[0]["receive_target"]
                     and request["intake_binding"] == requests[0]["intake_binding"] for request in requests),
                 "取得组的保存位置已变化，请重新核对。")

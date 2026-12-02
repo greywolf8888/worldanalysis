@@ -42,7 +42,7 @@ from transfer_requests import (DECISIONS, DESKTOP_ACTIONS, MAX_BATCH, ORDER_MODE
                                project_folder_advance_ready, ranked_task_id, read_record, saved_request,
                                request_status as transfer_status,
                                scoped_project_folder_available, source_preflight_status,
-                               submit_request as submit_transfer, verified_previous_step)
+                               submit_request as submit_transfer, transfer_destination_snapshot, verified_previous_step)
 
 sys.path.append(str(ROOT.parent))
 from lib.manual_verification import read_status as read_verification_status
@@ -59,13 +59,13 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261202-027'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261202-028'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
 
 class RequestError(Exception):
-    def __init__(self, code, msg): self.code=code; self.msg=msg
+    def __init__(self, code, msg, *, reason=None): self.code=code; self.msg=msg; self.reason=reason
 
 
 def filters(a, library):
@@ -543,17 +543,33 @@ class Handler(BaseHTTPRequestHandler):
         return body
     def request_transfer_confirmation(self):
         body = self.transfer_body()
-        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped'}
+        expected_destination = body.get('expected_destination')
+        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped', 'expected_destination'}
                 or type(body.get('transport_first', False)) is not bool
                 or type(body.get('grouped', False)) is not bool
                 or type(body.get('revision')) is not int
                 or not isinstance(body.get('snapshot_id'), str)
                 or body.get('order_mode') not in ORDER_MODES):
             raise RequestError(400, '请重新核对当前资料和顺序。')
+        if 'expected_destination' in body and (
+                body.get('transport_first') is not True or not isinstance(expected_destination, str)
+                or not re.fullmatch(r'[a-f0-9]{64}', expected_destination)):
+            raise RequestError(400, '请重新核对保存位置。')
         grouped = body.get('grouped', False)
         if grouped and (body['order_mode'] != 'strict' or body.get('transport_first') is not True):
             raise RequestError(400, '本组资料需要按转存清单的顺位办理。')
         from grouped_acquisition import GROUP_SIZE, active_group_for, group_status, saved_group, submit_group
+
+        def current_destination(workspace):
+            if expected_destination is None:
+                return None
+            try:
+                preview, frozen = transfer_destination_snapshot(workspace)
+                if preview['proof'] == expected_destination:
+                    return frozen
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            raise RequestError(409, '保存位置已变化或暂不可用，请重新核对。', reason='destination_changed')
 
         with self.server.snapshot.lock:
             lib, draft, _, pending = self.server.snapshot.get()
@@ -576,8 +592,9 @@ class Handler(BaseHTTPRequestHandler):
                     if group_id is not None:
                         result = group_status(workspace, group_id)
                     else:
+                        destination = current_destination(workspace)
                         reviews = [draft.freeze(selection, single_resource=key) for key in ids]
-                        result = submit_group(workspace, reviews, lib.snapshot_id)
+                        result = submit_group(workspace, reviews, lib.snapshot_id, confirmed_destination=destination)
                     return self.send(202, self.group_view(lib, result))
                 existing = saved_request(workspace, choice['revision'], body['order_mode'], ids,
                                          transport_first=transport_first)
@@ -592,8 +609,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     if active_group_for(workspace, ids) is not None:
                         raise RequestError(409, '清单中有资料正在按组办理，请先查看原组进度。')
+                    destination = current_destination(workspace)
                     frozen = draft.freeze(selection)
-                    result = submit_transfer(workspace, frozen, lib.snapshot_id, transport_first=transport_first)
+                    result = submit_transfer(workspace, frozen, lib.snapshot_id, transport_first=transport_first,
+                                             confirmed_destination=destination)
             except ValueError as error:
                 raise RequestError(422, str(error)) from None
             return self.send(202, result)
@@ -815,10 +834,17 @@ class Handler(BaseHTTPRequestHandler):
                 grouped_ids = choice['ids'][:GROUP_SIZE]
                 group_id = (saved_group(self.server.path_workspace, choice['revision'], grouped_ids)
                             if self.server.confirmation_enabled and grouped_ids else None)
+                destination = None
+                if self.server.confirmation_enabled and grouped_ids and group_id is None:
+                    try:
+                        destination, _ = transfer_destination_snapshot(self.server.path_workspace)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
                 return self.send(200, {**readiness(lib, local, choice),
                                        'request_available': self.server.confirmation_enabled and not pending,
                                        'recovery_available': self.server.confirmation_enabled,
                                        'maximum_group_items': GROUP_SIZE,
+                                       'destination': destination,
                                        **({'saved_group_id': group_id} if group_id else {}),
                                        'maximum_request_items': MAX_BATCH})
             if p == '/api/acquisition-groups' and not u.query and self.server.confirmation_enabled:
@@ -1012,6 +1038,8 @@ class Handler(BaseHTTPRequestHandler):
         try:self.route(method)
         except (RequestError,AnalysisPriorityError) as e:
             detail={'error':e.msg};
+            if getattr(e, 'reason', None):
+                detail['reason'] = e.reason
             if e.code==409 and urlsplit(self.path).path in ('/api/draft','/api/review'):
                 _,draft,_,_=self.server.snapshot.get()
                 detail['draft']=draft.show(draft.read(),not getattr(self,'compact_draft_response',False))

@@ -1273,7 +1273,28 @@ def verified_final_deliveries(workspace, request, request_ref, rank, final):
             and all(check(workspace, request_ref, item_rank, ref) for item_rank, ref in enumerate(refs, 1)))
 
 
-def prepare_request(workspace, review, snapshot_id, *, transport_first=False, acquisition_group_id=None):
+def transfer_destination_snapshot(workspace):
+    """Return the displayed destination and exact request fields from one path binding."""
+    from workspace_paths import (UNIFIED_INTAKE_LAYOUT, inspect_path, normalize_path, path_bindings,
+                                 validate_cloud_destination)
+
+    binding = path_bindings(workspace=workspace)
+    version = binding["version_id"]
+    require(isinstance(version, str) and bool(version) and binding.get("intake_layout") == UNIFIED_INTAKE_LAYOUT,
+            "请先在设置中启用统一收件位置。")
+    root = normalize_path(workspace, binding["paths"].get("intake"))
+    require(root.is_absolute() and inspect_path(root, "directory")[0] == "observed"
+            and root.resolve(strict=True) == root, "统一收件位置暂不可用。")
+    target = validate_cloud_destination(binding["cloud_destination"])
+    frozen = {"receive_target": target, "intake_binding": {
+        "version_id": version, "root": root.relative_to(workspace).as_posix(), "layout": UNIFIED_INTAKE_LAYOUT}}
+    display = {"local_root": root.as_posix(), "cloud_parent": target,
+               "proof": digest(["transfer_destination_v1", frozen, root.as_posix()])}
+    return display, frozen
+
+
+def prepare_request(workspace, review, snapshot_id, *, transport_first=False, acquisition_group_id=None,
+                    confirmed_destination=None):
     """Freeze the exact request bytes before installing a request or its scope task."""
     items = review["items"]
     require(1 <= len(items) <= MAX_BATCH, "每次最多核对 4 项转存资料。")
@@ -1290,8 +1311,16 @@ def prepare_request(workspace, review, snapshot_id, *, transport_first=False, ac
                                 [item["resource_version_id"] for item in items], transport_first=transport_first,
                                 acquisition_group_id=acquisition_group_id)
     previous, _ = read_record(workspace, REQUESTS, existing_id) if existing_id else (None, None)
-    binding = path_bindings(workspace=workspace) if previous is None else None
-    receive_target = validate_cloud_destination(previous["receive_target"] if previous else binding["cloud_destination"])
+    binding = None
+    if previous is not None:
+        receive_target = previous["receive_target"]
+    elif confirmed_destination is not None:
+        require(transport_first, "当前申请不使用统一收件位置。")
+        receive_target = confirmed_destination["receive_target"]
+    else:
+        binding = path_bindings(workspace=workspace)
+        receive_target = binding["cloud_destination"]
+    receive_target = validate_cloud_destination(receive_target)
     identity = [review["event_id"], review["selection_sha256"], snapshot_id, receive_target]
     if transport_first:
         require(review["order_mode"] == "strict", "连续制作按清单顺位取得资料。")
@@ -1305,6 +1334,8 @@ def prepare_request(workspace, review, snapshot_id, *, transport_first=False, ac
     if transport_first:
         if previous is not None:
             fixed_intake = {"intake_binding": previous["intake_binding"]}
+        elif confirmed_destination is not None:
+            fixed_intake = {"intake_binding": confirmed_destination["intake_binding"]}
         else:
             path = binding["paths"].get("intake")
             require(path and binding.get("intake_layout") == UNIFIED_INTAKE_LAYOUT,
@@ -1336,10 +1367,12 @@ def publish_submitted_request(workspace, request):
     publish_record(workspace, TASKS, scope_id, poll)
 
 
-def submit_request(workspace, review, snapshot_id, *, transport_first=False, acquisition_group_id=None):
+def submit_request(workspace, review, snapshot_id, *, transport_first=False, acquisition_group_id=None,
+                   confirmed_destination=None):
     """The website can freeze intent and ask for evidence. It cannot attest a user."""
     request = prepare_request(workspace, review, snapshot_id, transport_first=transport_first,
-                              acquisition_group_id=acquisition_group_id)
+                              acquisition_group_id=acquisition_group_id,
+                              confirmed_destination=confirmed_destination)
     publish_submitted_request(workspace, request)
     request_id = request["record_id"]
     return request_status(workspace, request_id)

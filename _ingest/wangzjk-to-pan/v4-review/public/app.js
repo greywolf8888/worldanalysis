@@ -59,6 +59,7 @@ async function api(path, body, {signal} = {}) {
   error.status = response.status;
   error.current = data.draft;
   error.userMessage = typeof data.error === 'string' ? data.error : '';
+  error.reason = typeof data.reason === 'string' ? data.reason : '';
   throw error;
 }
 function shortDate(value) {

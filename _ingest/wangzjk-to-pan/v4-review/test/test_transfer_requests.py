@@ -358,7 +358,43 @@ class TransferRequestsTests(unittest.TestCase):
         self.assertEqual(read_record(self.root, TASKS, same["scope_id"])[0], scope)
         self.assertEqual(len(list((self.root / REQUESTS).glob("*.json"))), 1)
 
-    def submit_grouped_selection(self, amount):
+    def test_displayed_destination_refuses_stale_binding_then_freezes_the_reconfirmed_paths(self):
+        from workspace_paths import UNIFIED_INTAKE_LAYOUT
+
+        first = self.root / "first-intake"
+        moved = self.root / "new-intake"
+        first.mkdir()
+        moved.mkdir()
+        original = {"version_id": "a" * 64, "paths": {"intake": str(first)},
+                    "intake_layout": UNIFIED_INTAKE_LAYOUT, "cloud_destination": "/apps/first-target"}
+        newest = {**original, "version_id": "b" * 64, "paths": {"intake": str(moved)},
+                  "cloud_destination": "/apps/new-target"}
+        with patch("workspace_paths.path_bindings", return_value=original):
+            code, status = self.request("/api/preconfirmation")
+        self.assertEqual(code, 200)
+        preview = status["destination"]
+        self.assertEqual((preview["local_root"], preview["cloud_parent"]), (first.as_posix(), "/apps/first-target"))
+        body = {**self.input, "order_mode": "strict", "transport_first": True,
+                "expected_destination": preview["proof"]}
+        draft = self.http.snapshot.get()[1]
+        with (patch("workspace_paths.path_bindings", return_value=newest),
+              patch.object(draft, "freeze", wraps=draft.freeze) as freeze):
+            self.assertEqual(self.request("/api/confirm", body)[1]["reason"], "destination_changed")
+            freeze.assert_not_called()
+            _, check = self.request("/api/preconfirmation")
+            current = check["destination"]
+            code, report = self.request("/api/confirm", {**body, "expected_destination": current["proof"]})
+        self.assertEqual(code, 202)
+        request, ref = read_record(self.root, REQUESTS, report["request_id"])
+        self.assertEqual(request["receive_target"], "/apps/new-target")
+        self.assertEqual(request["intake_binding"], {"root": "new-intake", "version_id": "b" * 64,
+                                                    "layout": UNIFIED_INTAKE_LAYOUT})
+        with patch("workspace_paths.path_bindings", side_effect=AssertionError("existing request must use its own paths")):
+            code, restored = self.request("/api/confirm", body)
+        self.assertEqual((code, restored["request_id"]), (202, report["request_id"]))
+        self.assertEqual(read_record(self.root, REQUESTS, restored["request_id"]), (request, ref))
+
+    def submit_grouped_selection(self, amount, *, verified_destination=False):
         from workspace_paths import CLOUD_DESTINATION, UNIFIED_INTAKE_LAYOUT
 
         if amount > 1:
@@ -380,6 +416,9 @@ class TransferRequestsTests(unittest.TestCase):
         choice = self.request('/api/draft?view=selection')[1]
         body = {**self.input, 'revision': choice['revision'], 'transport_first': True, 'grouped': True}
         with patch('workspace_paths.path_bindings', return_value=binding):
+            if verified_destination:
+                preview = self.request('/api/preconfirmation')[1]['destination']
+                body['expected_destination'] = preview['proof']
             status, report = self.request('/api/confirm', body)
         self.assertEqual(status, 202, report)
         return body, report, choice
@@ -408,6 +447,14 @@ class TransferRequestsTests(unittest.TestCase):
         _, report, choice = self.submit_grouped_selection(1)
         self.assertEqual(report['item_count'], 1)
         self.assertEqual([row['resource_version_id'] for row in report['items']], choice['ids'])
+
+    def test_grouped_confirmation_freezes_one_destination_in_each_exact_child(self):
+        _, report, _ = self.submit_grouped_selection(2, verified_destination=True)
+        children = [read_record(self.root, REQUESTS, child["request_id"])[0] for child in report["items"]]
+        self.assertEqual(len(children), 2)
+        self.assertTrue(all(child["intake_binding"]["root"] == "unified" for child in children))
+        self.assertEqual({child["intake_binding"]["version_id"] for child in children}, {"a" * 64})
+        self.assertEqual(len({child["receive_target"] for child in children}), 1)
 
     def test_grouped_members_stay_out_of_the_generic_scanner_and_use_one_phase(self):
         _, report, _ = self.submit_grouped_selection(2)
