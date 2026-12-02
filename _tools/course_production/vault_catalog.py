@@ -5,10 +5,10 @@ from collections import Counter
 import re
 from urllib.parse import quote
 
-from project import file_lock, local_child, named_entry, put, read, sha, write
+from project import WORKSPACE, file_lock, local_child, named_entry, put, read, sha, write
 from vault_dates import (ACCEPTED_BATCH_STATES, DATE_INDEX, HISTORICAL_STATUS, UNBOUND_STATUS,
                          UNCONFIRMED_STATUS, current_scope, from_batch, from_current_delivery,
-                         load_dates, merge_dates, production_updates)
+                         load_dates, merge_dates, production_updates, same_edition)
 
 
 LEGACY_CATALOG = "00 项目总览.md"
@@ -20,30 +20,116 @@ CATALOG_SOURCES = Path(".obsidian/worldanalysis-catalog-sources.json")
 SCOPE_STATUSES = ("完整验收", "配套待补", "核心待补")
 READING_STATUSES = (*SCOPE_STATUSES, HISTORICAL_STATUS, UNCONFIRMED_STATUS, UNBOUND_STATUS)
 COURSE_REDIRECT = "<!-- Worldanalysis:course-entry-redirect -->"
+VERSION_FOLDER = re.compile(r"rv_[a-f0-9]{64}")
 
 
-def published_notes(vault):
+def readable_note(folder):
+    try:
+        entry = named_entry(folder)
+        if not entry.is_file() or set(entry.parent.rglob("*.md")) - {entry}:
+            return None
+        with entry.open("rb") as note:
+            if note.readline().removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n") == COURSE_REDIRECT.encode():
+                return None
+        return entry, sha(entry)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def exact_custom_notes(vault, categories, configured):
+    def custom_entry(path):
+        if not isinstance(path, str):
+            return None
+        entry = Path(path)
+        if not entry.is_relative_to(vault):
+            return None
+        parts = entry.relative_to(vault).parts
+        if (not (len(parts) == 4 or len(parts) == 5 and VERSION_FOLDER.fullmatch(parts[1]))
+                or parts[0] in categories or any(part.startswith(".") for part in parts[:-2])):
+            return None
+        return entry
+
+    checked = set()
+
+    def verified_note(entry, digest):
+        if entry in checked or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            return None
+        try:
+            folder = local_child(vault, entry.parent.parent.relative_to(vault))
+            note = readable_note(folder)
+        except (OSError, ValueError):
+            return None
+        return note if note == (entry, digest) else None
+
+    for row in batch_rows(vault, configured):
+        if row.get("same_source_primary") or row.get("status") not in (*ACCEPTED_BATCH_STATES, "历史验收待复验"):
+            continue
+        publication = row.get("publication") or {}
+        entry = custom_entry(publication.get("entry"))
+        if entry and (note := verified_note(entry, publication.get("sha256"))):
+            checked.add(entry)
+            yield note
+
+    for package in configured["packages"]:
+        try:
+            installed = read(local_child(Path(package), ".course/ledger/obsidian-delivery.json"))
+            entry = custom_entry(installed["entry"])
+            if entry is None or entry in checked:
+                continue
+            rel = entry.relative_to(vault).as_posix()
+            folder = local_child(vault, entry.parent.parent.relative_to(vault))
+            note = readable_note(folder)
+            if (note and note[0] == entry and (edition := same_edition(package, vault, {rel: note[1]}))
+                    and edition["entry"] == rel):
+                checked.add(entry)
+                yield note
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+    if not vault.is_relative_to(WORKSPACE):
+        return
+    from history_inventory import HISTORICAL_BINDINGS, read_historical_bindings
+
+    try:
+        index = read(local_child(WORKSPACE, HISTORICAL_BINDINGS))
+    except (OSError, ValueError):
+        return
+    registrations = index.get("entries") if isinstance(index, dict) else None
+    if not isinstance(registrations, list):
+        return
+    # Read the verified source only when its index contains an otherwise undiscoverable local entry.
+    if not any(isinstance(row, dict) and isinstance(row.get("entry"), str)
+               and custom_entry(str(WORKSPACE / row["entry"])) for row in registrations):
+        return
+    try:
+        verified = read_historical_bindings(WORKSPACE)["entries"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return
+    for row in verified:
+        entry = custom_entry(str(WORKSPACE / row["entry"]))
+        if entry and (note := verified_note(entry, row["edition_sha256"])):
+            checked.add(entry)
+            yield note
+
+
+def published_notes(vault, *, configured=None):
+    from vault_relocation import business_categories
+
+    categories = set(business_categories(WORKSPACE).values())
+
     def candidates(root, depth=0):
         for folder in root.iterdir():
             if (folder.name.startswith(".") or not folder.is_dir()
                     or folder.is_symlink() or folder.is_junction()):
                 continue
-            try:
-                entry = named_entry(folder)
-            except ValueError:
-                continue
-            if entry.is_file() and not set(entry.parent.rglob("*.md")) - {entry}:
-                try:
-                    with entry.open("rb") as note:
-                        if note.readline().removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n") == COURSE_REDIRECT.encode():
-                            continue
-                    yield entry, sha(entry)
-                except FileNotFoundError:
-                    continue
-            elif depth == 0 or depth == 1 and re.fullmatch(r"rv_[a-f0-9]{64}", folder.name):
+            if note := readable_note(folder):
+                yield note
+            elif (depth == 0 and folder.name in categories
+                  or depth == 1 and VERSION_FOLDER.fullmatch(folder.name)):
                 yield from candidates(folder, depth + 1)
 
     yield from candidates(vault)
+    yield from exact_custom_notes(vault, categories, configured or configured_sources(vault, (), ()))
 
 
 def configured_sources(vault, packages, manifests):
@@ -251,7 +337,7 @@ def refresh_catalog(vault, *, packages=(), manifests=(), production_evidence=())
             updates.extend(production_updates(evidence, vault))
         merge_dates(dates, updates)
         configured = configured_sources(vault, packages, manifests)
-        notes = list(published_notes(vault))
+        notes = list(published_notes(vault, configured=configured))
         statuses, pending = scope_and_queue(vault, notes, configured)
         if dates["entries"]:
             put(local_child(vault, DATE_INDEX), dates)

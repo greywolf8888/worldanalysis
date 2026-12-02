@@ -9,7 +9,7 @@ from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools/course_production"))
 
-from project import ENTRY, CourseProject, named_entry, sha, write
+from project import ENTRY, CourseProject, named_entry, put, sha, write
 import vault_delivery
 from vault_catalog import CATALOG, END, LEGACY_CATALOG, START, refresh_catalog
 
@@ -292,6 +292,49 @@ class CourseVaultSyncTest(unittest.TestCase):
         self.assertFalse(old_entry.exists())
         self.assertEqual(sha(project.ledger / "obsidian-previous" / old_sha / ENTRY.name), old_sha)
         self.assert_present_in_catalog(name)
+
+    def test_catalog_accepts_only_the_exact_registered_historical_note_in_a_custom_folder(self):
+        from vault_catalog import published_notes
+
+        folder = "原历史分类/旧课程"
+        entry = named_entry(self.vault / folder)
+        other = named_entry(self.vault / "原历史分类/同结构但未登记")
+        write(entry, "# 原已签历史课程\n")
+        write(other, "# 同结构，未登记\n")
+        manifest = self.root / "旧批次状态.json"
+        put(manifest, {"vault": str(self.vault), "projects": [
+            {"id": "historical-record", "status": "历史验收待复验", "name": "旧课程",
+             "publication": {"entry": str(entry), "sha256": sha(entry)}}]})
+        self.assertEqual(list(published_notes(self.vault)), [])
+        refresh_catalog(self.vault, manifests=(manifest,))
+        self.assertEqual(list(published_notes(self.vault)), [(entry, sha(entry))])
+        self.assert_present_in_catalog(folder)
+        self.assertNotIn(other.stem, unquote(self.catalog.read_text(encoding="utf-8")))
+
+        write(entry, "# 当前正文已改变，旧回执不再绑定\n")
+        refresh_catalog(self.vault)
+        self.assertEqual(list(published_notes(self.vault)), [])
+
+    def test_catalog_checks_a_custom_historical_registration_before_adding_it(self):
+        from history_inventory import HISTORICAL_BINDINGS
+        from vault_catalog import published_notes
+
+        entry = named_entry(self.vault / "旧类名/原签教材")
+        other = named_entry(self.vault / "旧类名/仅有条目")
+        direct = named_entry(self.vault / "直属旧教材")
+        for note in (entry, other, direct):
+            write(note, f"# {note.stem}\n")
+        relative = entry.relative_to(self.root).as_posix()
+        put(self.root / HISTORICAL_BINDINGS, {"entries": [
+            {"entry": relative}, {"entry": other.relative_to(self.root).as_posix()}]})
+
+        with (patch("vault_catalog.WORKSPACE", self.root), patch("vault_relocation.business_categories", return_value={}),
+              patch("history_inventory.read_historical_bindings", return_value={"entries": [
+                  {"entry": relative, "edition_sha256": sha(entry)}]}) as verify):
+            self.assertCountEqual(published_notes(self.vault), [(entry, sha(entry)), (direct, sha(direct))])
+            verify.assert_called_once_with(self.root)
+            verify.side_effect = PermissionError("历史索引暂不可读")
+            self.assertEqual(list(published_notes(self.vault)), [(direct, sha(direct))])
 
 
 if __name__ == "__main__":
