@@ -172,6 +172,30 @@ test('one unavailable progress projection leaves current and local results visib
   assert.equal(labels.filter(label => label === '配套待补').length, 1);
 });
 
+test('the current project shows archive pending only after the edition-bound review and keeps its reader closed', async () => {
+  const timers = followProgressTimers();
+  let reviewStage;
+  const {get, view} = harness(async path => {
+    if (path === '/api/local-status') return {sync_state:'live', current_production:{
+      title:'同版项目', analysis_state:'awaiting_acceptance', phase:'archive_pending', review_stage:reviewStage,
+      receipt_status:'处理中', acceptance_state:'scope_accepted',
+      course_completion:{received_analysis:'awaiting_acceptance'}, web_book_id:'3'.repeat(64),
+      obsidian_href:'obsidian://open?path=G%3A%2F旧版',
+    }};
+    if (path === '/api/local-projects?page=1') return {sync_state:'live', count:0, items:[]};
+    return {sync_state:'live', items:[]};
+  }, timers);
+  await view.localPanel();
+  const panel = get('workspace-body');
+  assert.ok(texts(panel).includes('待验收'));
+  assert.ok(!texts(panel).includes('待归档'));
+  reviewStage = 'archive_pending';
+  await timers.advance(3500);
+  const labels = texts(panel);
+  assert.ok(labels.includes('待归档'));
+  for (const value of ['待验收','已交付','在网页阅读','在 Obsidian 打开教材']) assert.ok(!labels.includes(value));
+});
+
 test('visible progress recovers active summaries without resetting the local list and stops on terminal or navigation', async () => {
   const timers = followProgressTimers();
   const groupId = 'acquisition-group-' + 'a'.repeat(40);

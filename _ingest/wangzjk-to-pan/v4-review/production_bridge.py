@@ -20,18 +20,23 @@ from cleanup_projection import cleanup_objects
 from catalog_model import ROOT, SITE, digest, exact_root_fact, now, read_bound, safe_text, source_key
 from catalog_topics import BUSINESS_CATEGORIES
 from native_reader import OBSIDIAN_OPEN, obsidian_href
-from workspace_paths import INPUT, RESULTS, inspect_path, normalize_path, path_bindings, read_bindings, read_object, reader_roots
+from workspace_paths import (INPUT, REGISTRY, RESULTS, UNIFIED_INTAKE_LAYOUT, inspect_path, normalize_path,
+                             overlaps, path_bindings, read_bindings, read_object, reader_roots)
 
 BASE=ROOT.parents[2]
 CONTRACT=BASE/'_exchange/control/decisions/v4-local-integration-classified-r4.json'
 SCRIPT=BASE/'_tools/v4-local-status-preservation.py'
-SCRIPT_SHA='74233b266ef0bcd3d5d53566786e0169b33cceab3d015e2306582a4290c05485'
+SCRIPT_SHA='64d10e14e801d67e826e96673d612f6195189d48d30137383495ae0342577def'
 PREVIOUS_SCRIPT=BASE/'.runtime/formal-projection-v2/v4-local-status-preservation.py'
 PREVIOUS_SCRIPT_SHA='7d158324f54a9401fc20aab241a5f8f50c1a9dac1b5ce95bf3737ae5892c0f96'
 HISTORICAL_SCRIPT = BASE / '.runtime/course-production-worktree/_tools/course_production/history_inventory.py'
 HISTORICAL_REGISTER = BASE / RESULTS / '.course-dispatch/历史教材关联.json'
 HEX=re.compile(r'[a-f0-9]{64}\Z')
 PROJECTION_CACHE_SECONDS = 25
+PRODUCTION_STATUS = RESULTS / '生产控制/上线状态.json'
+INACTIVE_PROJECT_STATES = {
+    '待处理', '待补原件', '已验收', '已验收（配套待补）', '已分析（核心待补）', '历史验收待复验', '同源复用', '留档',
+}
 MAX_DOWNLOAD_METADATA_BYTES = 8_388_608
 OVERVIEW_LINK = re.compile(r'^- \[.*\]\(\.\./([^()]+)\) · 分析 ')
 READER_UNAVAILABLE = '教材尚未核实或已经变化，请刷新后重试。'
@@ -219,7 +224,12 @@ def formal_review_stage(project, data, *, package_pending=None):
     return {**project, 'analysis': {**analysis, 'state': 'awaiting_acceptance'}}
 
 
-def bound_course_review_stage(workspace, project, registration, source, package):
+class CourseReviewStage(NamedTuple):
+    phase: str
+    observed_at: datetime
+
+
+def bound_course_review_stage(workspace, project, registration, source, package, *, current_status=None):
     """Recognize the current review stage without implying a formal delivery."""
     if (package is None or package == source or registration.get('status') != '处理中'
             or registration.get('package_ready') is not True or current_received_issue(project, workspace)):
@@ -228,11 +238,17 @@ def bound_course_review_stage(workspace, project, registration, source, package)
     work = state / 'work'
     try:
         marker, _ = read_bound(state / 'project.json', 16_000)
-        if marker.get('schema') != 1 or Path(marker['origin']) != source:
+        origin = source
+        supplement = current_status is not None and registration.get('supplemented_origin')
+        if supplement:
+            if registration.get('supplemented_confirmed') is not True:
+                return None
+            origin = batch_directory(workspace, supplement, [workspace])
+        if marker.get('schema') != 1 or Path(marker['origin']) != origin:
             return None
         request_path = work / '独立事实核验待查.json'
         request, request_hash = read_bound(request_path, 16_000_000)
-        roles, _ = read_bound(workspace / '整理结果/生产控制/上线状态.json', 1_000_000)
+        roles = current_status if current_status is not None else read_bound(workspace / PRODUCTION_STATUS, 1_000_000)[0]
         reviewer, analyst = roles.get('test_thread'), roles.get('analysis_thread')
         if (request.get('schema') != 1 or request.get('decision') != '' or not reviewer or not analyst
                 or reviewer == analyst or request.get('expected_reviewer_thread_id') != reviewer):
@@ -243,13 +259,24 @@ def bound_course_review_stage(workspace, project, registration, source, package)
         preview = work / '阅读预览/课件/00 开始学习.md'
         body_sha = sha256(checked_file(preview, work, 4_000_000)).hexdigest()
         received_fields = ('snapshot', 'source_coverage', 'episodes', 'documents', 'supplements', 'follow_along')
+        expected_body = (current_status or {}).get('next_production', {}).get('candidate_sha256')
         if (review.get('snapshot') != snapshot or review.get('source_scope') != template['source_scope']
                 or body_sha != snapshot.get('text_sha256') or body_sha != request.get('body_sha256')
+                or expected_body not in (None, '', body_sha)
                 or request.get('companions') != snapshot.get('companions')
                 or request.get('scope_sha256') != digest(review['source_scope'])
                 or request.get('received_review_sha256') != digest({key: review.get(key) for key in received_fields})
                 or review.get('reader_task') and request.get('reader_task_sha256') != digest(review['reader_task'])):
             return None
+        if current_status is not None:
+            intake, intake_sha = read_bound(state / 'ledger/intake.json', 16_000_000)
+            sources = [(record['file'], record['bytes'], record['sha256']) for record in intake['sources']]
+            source_field = 'supplemented_sha256' if supplement else 'source_sha256'
+            if (not sources or intake_sha != review['source_scope'].get('intake_sha256')
+                    or digest(sources) != registration.get(source_field)
+                    or (not supplement and digest(sorted((size, sha) for _, size, sha in sources))
+                        != registration.get('content_sha256'))):
+                return None
         identity = {key: request[key] for key in ('schema', 'body_sha256', 'scope_sha256', 'facts_sha256')}
         for key in ('companions', 'scope_review_sha256', 'received_review_sha256', 'reader_task_sha256'):
             if key in request:
@@ -258,12 +285,17 @@ def bound_course_review_stage(workspace, project, registration, source, package)
         receipt = receipts / f'{digest(identity)}.json'
         if Path(request['receipt_path']) != receipt or receipts.resolve(strict=True) != receipts:
             return None
-        stage = 'review'
+        stage, reviewed_at = 'review', None
         if receipt.exists() or receipt.is_symlink():
             resolution, _ = read_bound(receipt, 16_000_000)
-            if (resolution.get('decision') != '通过' or (resolution.get('reviewer') or {}).get('thread_id') != reviewer
+            signer = resolution.get('reviewer') or {}
+            if (resolution.get('decision') != '通过' or signer.get('thread_id') != reviewer
                     or any(resolution.get(key) != value for key, value in identity.items())):
                 return None
+            reviewed_at = stamp(signer.get('reviewed_at'))
+            if current_status is not None:
+                if signer.get('role') != '测试agent' or not reviewed_at or reviewed_at > datetime.now(timezone.utc):
+                    return None
             stage = 'archive_pending'
         requested_at = request_path.stat().st_mtime_ns
         draft = work / '教材.md'
@@ -272,7 +304,7 @@ def bound_course_review_stage(workspace, project, registration, source, package)
                 for path in (draft, declaration, work / '验收记录.json', preview))
                 and read_bound(request_path, 16_000_000)[1] == request_hash
                 and read_bound(work / '验收记录.json', 16_000_000)[1] == review_hash):
-            return stage
+            return CourseReviewStage(stage, reviewed_at or datetime.fromtimestamp(requested_at / 1_000_000_000, timezone.utc))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         pass
     return None
@@ -391,6 +423,76 @@ def batch_directory(workspace, value, roots):
     except (OSError, ValueError, TypeError):
         pass
     return None
+
+
+def current_registration(workspace, status):
+    """Resolve the current pointer through exactly one registered batch."""
+    progress = status.get('next_production')
+    sequence = status.get('current_sequence')
+    if type(status.get('schema')) is not int or status['schema'] != 1:
+        raise ValueError('正式进度格式无效')
+    if sequence is None and progress in (None, {}):
+        return None
+    if not isinstance(progress, dict):
+        raise ValueError('正式当前项目待核实')
+    if progress.get('sequence') is None and progress.get('status') in INACTIVE_PROJECT_STATES:
+        return None
+    category = status.get('category')
+    if type(sequence) is not int or sequence < 1 or progress.get('sequence') != sequence or not isinstance(category, str):
+        raise ValueError('正式当前项目待核实')
+
+    registry = workspace / REGISTRY
+    index, _ = read_bound(registry, 32_000_000)
+    binding = index['bindings'][category]
+    if (type(index.get('schema')) is not int or index['schema'] != 1
+            or Path(index['root']) != workspace / INPUT or binding.get('category') != category):
+        raise ValueError('当前项目的分类登记已变化')
+    source_root = normalize_path(workspace, binding['source'])
+    vault = normalize_path(workspace, binding['vault'])
+    manifest = normalize_path(workspace, binding['manifest'])
+    if (not source_root.is_relative_to(workspace / INPUT) or not vault.is_relative_to(workspace / INPUT)
+            or overlaps(source_root, vault) or not manifest.is_relative_to(workspace / RESULTS)):
+        raise ValueError('当前项目的登记路径无效')
+    batch, _ = read_bound(manifest, 32_000_000)
+    if tuple(Path(batch[key]) for key in ('source', 'vault', 'dispatch_registry')) != (source_root, vault, registry):
+        raise ValueError('当前项目的批次登记已变化')
+    rows = batch['projects']
+    if not isinstance(rows, list) or len(rows) > 10_000:
+        raise ValueError('当前项目的批次格式无效')
+    matches = [row for row in rows if row.get('sequence') == sequence]
+    if len(matches) != 1:
+        raise ValueError('当前项目的顺位不能唯一核实')
+    row = matches[0]
+    project_id = row['id']
+    reported_ids = [progress[key] for key in ('id', 'local_project_id', 'project_id') if progress.get(key) is not None]
+    if (not isinstance(project_id, str) or not HEX.fullmatch(project_id)
+            or any(value != project_id for value in reported_ids)
+            or sum(block.get('id') == project_id for block in rows) != 1
+            or any(not isinstance(row.get(key), str) or not HEX.fullmatch(row[key])
+                   or row[key] != progress.get(key) for key in ('source_sha256', 'content_sha256'))):
+        raise ValueError('当前项目身份或原件版本已变化')
+    if row.get('status') in INACTIVE_PROJECT_STATES:
+        return None
+    if row.get('status') != '处理中':
+        raise ValueError('当前项目状态待核实')
+
+    unified = binding.get('layout') == UNIFIED_INTAKE_LAYOUT
+    if unified != (batch.get('dispatch_layout') == UNIFIED_INTAKE_LAYOUT):
+        raise ValueError('当前项目的原件结构已变化')
+    name = row.get('name')
+    if not isinstance(name, str) or not name or '\\' in name:
+        raise ValueError('当前项目的原件目录无效')
+    parts = name.split('/')
+    if ((unified and (len(parts) != 2 or not re.fullmatch(r'rv_[a-f0-9]{64}', parts[0])
+                      or parts[1] != row.get('project_name')))
+            or (not unified and len(parts) != 1)
+            or any(part in ('', '.', '..') for part in parts)):
+        raise ValueError('当前项目的原件目录无效')
+    source = batch_directory(workspace, source_root.joinpath(*parts), [source_root])
+    if source is None:
+        raise ValueError('当前项目的原件目录待核实')
+    package = batch_directory(workspace, row.get('package'), [workspace / RESULTS, vault.parent / '正在分析'])
+    return row, manifest, source, package, None if unified else category
 
 
 def batch_reference(workspace, prefix, reference, *, max_bytes=65_536):
@@ -789,9 +891,9 @@ class LocalProjection:
                 result.update(phase='resource_archived', resource_entry=True)
                 return result
         unified = manifest.get('dispatch_layout') == 'unified_version_container'
-        package_stage = bound_course_review_stage(workspace, project, registration, source, package) if unified and facts is not None else None
+        package_review = bound_course_review_stage(workspace, project, registration, source, package) if unified and facts is not None else None
         view = self.project_view(project, data, 'exact_request_version_and_intake',
-                                 package_pending=package_stage is not None if unified else None)
+                                 package_pending=package_review is not None if unified else None)
         course = view.get('course_completion') or {}
         if (view.get('obsidian_href') and course.get('received_analysis') == 'accepted_for_edition'
                 and course.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')):
@@ -812,7 +914,7 @@ class LocalProjection:
         elif facts is not None and view.get('analysis_state') == 'in_progress':
             result['phase'] = 'analysis'
         elif facts is not None and view.get('analysis_state') == 'awaiting_acceptance':
-            result['phase'] = package_stage or 'review'
+            result['phase'] = package_review.phase if package_review else 'review'
         return result
 
     @staticmethod
@@ -928,7 +1030,7 @@ class LocalProjection:
                 'scope_download_complete':None,'scope_local_ready':None,'current_cloud_presence':None}
     def overview(self):
         s=self.get();d=s['data'] or {};l=exact_map(d.get('legacy_links') or []); counts=d.get('counts') or {}
-        rows=d.get('projects') or []; ids={p['local_project_id'] for p in rows}; active=d.get('current_production') or {}; selected=next((p for p in rows if p['local_project_id']==active.get('local_project_id')),None)
+        rows=d.get('projects') or []; ids={p['local_project_id'] for p in rows}
         exact={p for p in l.values() if p in ids}
         fresh=s['sync_state'] in ('live','partial')
         statuses=[preservation_view(p.get('textbook') or {},p.get('cleanup') or {}) for p in rows] if fresh else []
@@ -936,12 +1038,42 @@ class LocalProjection:
                 'cleanup_states':dict(Counter(t['local_cleanup_state'] for t in statuses)),
                 'verified_post_cleanup_reopens':sum(t['local_cleanup_reader_state']=='verified' for t in statuses),
                 'observed_at':s['observed_at'],'released_bytes':None}
-        return {'sync_state':s['sync_state'],'observed_at':s['observed_at'],'counts':counts,'legacy_exact_identity_links':len([k for k,p in l.items() if p in ids]),
+        sync_state = s['sync_state']
+        try:
+            current = self.current_project()
+            if current and not fresh:
+                sync_state = 'partial'
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            current = None
+            sync_state = 'pending_sync'
+        return {'sync_state':sync_state,'observed_at':s['observed_at'],'counts':counts,'legacy_exact_identity_links':len([k for k,p in l.items() if p in ids]),
                 'linked_local_projects':len(exact),'independent_local_projects':len(ids-exact),
                 'projection_contract_revision':3,'local_preservation':stages,
-                'current_production':{**self.project_view(selected,d,'registered_current_production'),'phase':active.get('phase'),'updated_at':active.get('updated_at')} if fresh and selected else None,
+                'current_production':current,
                 'scope_note':'本地目录已见、完整下载、分析、验收、教材、清理分别读取；历史双键只连接过去确证身份。',
                 'cloud_live_confirmation_for_cleanup':False,'cloud_deletion_allowed':False,'current_site_total_unknown':True}
+
+    def current_project(self):
+        status, _ = read_bound(BASE / PRODUCTION_STATUS, 1_000_000)
+        registration = current_registration(BASE, status)
+        if registration is None:
+            return None
+        row, manifest, source, package, category = registration
+        files = row.get('metadata')
+        title = row.get('project_name') or Path(row.get('course_folder') or row['name']).name
+        project = {'local_project_id': row['id'], 'title': title, 'category': category, 'sequence': row['sequence'],
+                   'batch_status': '处理中', 'analysis': {'state': 'in_progress'},
+                   'download': {'directory_present': True, 'registered_file_count': len(files) if isinstance(files, list) else None},
+                   'evidence': {'manifest': manifest.as_posix()}}
+        review = bound_course_review_stage(BASE, project, row, source, package, current_status=status)
+        view = self.project_view(project, {}, 'registered_current_production', package_pending=review is not None)
+        if review:
+            return {**view, 'phase': review.phase, 'review_stage': review.phase,
+                    'updated_at': review.observed_at.isoformat()}
+        updated = stamp(status['next_production'].get('updated_at'))
+        return {**view, 'phase': 'analysis',
+                'updated_at': updated.isoformat() if updated else formal_claim_time(row)}
+
     def local_rows(self,page):
         observation = self.get()
         data = observation['data'] or {}

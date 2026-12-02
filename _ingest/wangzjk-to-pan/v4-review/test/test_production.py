@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 from catalog_model import open_index, compact, digest, SITE
 from course_completion import verified_companion_install
+import production_bridge
 from production_bridge import LocalProjection, exact_map, batch_directory, historical_textbooks, received_file_facts, signed_reader_files
 from confirm_gate import inspect_for_original_executor,receipt_binds,readiness,ordered_items_sha256
 from v4_exchange import selection_sha256
@@ -270,6 +271,134 @@ class ProductionProjection(unittest.TestCase):
             self.assertEqual(display()['phase'], 'analysis')
             original.write_bytes(b'partial')
             self.assertEqual(display()['phase'], 'files_review')
+
+    def test_current_project_reads_the_bound_stage_without_refreshing_the_catalog(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            base = Path(scratch).resolve()
+            results = base / '整理结果'
+            registry = results / '.course-dispatch/分类索引.json'
+            pointer = results / '生产控制/上线状态.json'
+            manifest = results / 'formal-batch.json'
+            intake = base / '分析目标下载地址'
+            source_root = intake / '储存'
+            vault = intake / '分析结果'
+            source = source_root / '课程原目录'
+            package = results / '课程教材/原课程'
+            work = package / '.course/work'
+            preview = work / '阅读预览/课件/00 开始学习.md'
+            current_request = work / '独立事实核验待查.json'
+            receipts = base / '.runtime/independent-fact-reviews'
+            for directory in (registry.parent, pointer.parent, source, vault, preview.parent, receipts):
+                directory.mkdir(parents=True, exist_ok=True)
+
+            def write(path, value):
+                path.write_bytes(compact(value))
+
+            category = '02_短视频与自媒体'
+            file_sha = digest('original file')
+            matched = {'id': digest('course'), 'source_sha256': digest([('course.txt', 12, file_sha)]),
+                       'content_sha256': digest([(12, file_sha)]), 'sequence': 2}
+            row = {**matched, 'name': source.name, 'course_folder': '原课程',
+                   'status': '处理中', 'package_ready': True, 'package': str(package)}
+            batch = {'source': str(source_root), 'vault': str(vault), 'dispatch_registry': str(registry)}
+            status = {'schema': 1, 'category': category, 'current_sequence': 2,
+                      'next_production': {**matched, 'phase': 'archive_pending'},
+                      'test_thread': 'independent-role', 'analysis_thread': 'analysis-role'}
+            write(registry, {'schema': 1, 'root': str(intake), 'bindings': {
+                category: {'category': category, 'manifest': str(manifest), 'source': str(source_root),
+                           'vault': str(vault), 'layout': 'container'},
+                '其它登记分类': {'category': '其它登记分类', 'manifest': str(results / 'unreadable.json')},
+            }})
+            write(manifest, {**batch, 'projects': [row]})
+            write(pointer, status)
+            write(package / '.course/project.json', {'schema': 1, 'origin': str(source)})
+            course_intake = package / '.course/ledger/intake.json'
+            course_intake.parent.mkdir()
+            write(course_intake, {'sources': [{'file': 'course.txt', 'bytes': 12, 'sha256': file_sha}]})
+            body = b'current candidate'
+            preview.write_bytes(body)
+            (work / '教材.md').write_bytes(b'author draft')
+            write(work / '范围验收.json', {})
+            review = {'snapshot': {'text_sha256': sha256(body).hexdigest()},
+                      'source_scope': {'intake_sha256': sha256(course_intake.read_bytes()).hexdigest()}}
+            write(work / '验收记录.json', review)
+            write(work / '验收填写模板.json', review)
+            facts = ('snapshot', 'source_coverage', 'episodes', 'documents', 'supplements', 'follow_along')
+            identity = {'schema': 1, 'body_sha256': review['snapshot']['text_sha256'],
+                        'scope_sha256': digest(review['source_scope']), 'facts_sha256': digest([]),
+                        'received_review_sha256': digest({k: review.get(k) for k in facts})}
+            receipt = receipts / f'{digest(identity)}.json'
+            request = {**identity, 'decision': '', 'expected_reviewer_thread_id': 'independent-role',
+                       'receipt_path': str(receipt)}
+            accepted = {**identity, 'decision': '通过', 'reviewer': {
+                'role': '测试agent', 'thread_id': 'independent-role', 'reviewed_at': '2026-11-29T12:00:00+08:00',
+            }}
+
+            read_count = []
+            def directory_snapshot():
+                read_count.append(True)
+                return {'projection_status': 'available', 'observed_at': '2026-11-29T01:00:00Z',
+                        'counts': {'registered_projects': 167}, 'projects': []}
+
+            local = LocalProjection(SimpleNamespace(), load=directory_snapshot)
+            with patch('production_bridge.BASE', base):
+                first = local.overview()
+                self.assertEqual(first['current_production']['phase'], 'analysis')
+                self.assertEqual(first['current_production']['project_id'], matched['id'])
+                self.assertNotIn('review_stage', first['current_production'])
+                write(current_request, request)
+                self.assertEqual(local.overview()['current_production']['review_stage'], 'review')
+                write(receipt, {**accepted, 'scope_sha256': digest('wrong source scope')})
+                self.assertNotIn('review_stage', local.overview()['current_production'])
+                write(receipt, {**accepted, 'reviewer': {**accepted['reviewer'], 'thread_id': 'stale-role'}})
+                self.assertNotIn('review_stage', local.overview()['current_production'])
+                write(receipt, accepted)
+                current = local.overview()['current_production']
+                self.assertEqual(current['phase'], 'archive_pending')
+                self.assertEqual(current['review_stage'], 'archive_pending')
+                self.assertEqual(current['updated_at'], accepted['reviewer']['reviewed_at'])
+                self.assertIsNone(current.get('obsidian_href'))
+                self.assertIsNone(current.get('web_book_id'))
+                write(pointer, {**status, 'next_production': {**matched, 'candidate_sha256': digest('old candidate')}})
+                self.assertNotIn('review_stage', local.overview()['current_production'])
+                write(pointer, {**status, 'next_production': {**matched, 'content_sha256': digest('stale content')}})
+                failed = local.overview()
+                self.assertEqual(failed['sync_state'], 'pending_sync')
+                self.assertIsNone(failed['current_production'])
+                self.assertEqual(failed['counts'], first['counts'])
+                self.assertEqual(failed['observed_at'], first['observed_at'])
+                write(pointer, status)
+                self.assertEqual(local.overview()['current_production']['phase'], 'archive_pending')
+                newer = {**matched, 'content_sha256': digest('newly received material')}
+                write(manifest, {**batch, 'projects': [{**row, **newer}]})
+                write(pointer, {**status, 'next_production': newer})
+                self.assertEqual(local.overview()['current_production']['phase'], 'analysis')
+                self.assertTrue(receipt.is_file())
+                write(pointer, status)
+                write(manifest, {**batch, 'projects': [{**row, 'status': '已验收'}]})
+                ended = local.overview()
+                self.assertEqual(ended['sync_state'], 'live')
+                self.assertIsNone(ended['current_production'])
+            self.assertEqual(len(read_count), 1)
+
+    def test_projection_runs_the_pinned_release_script_under_the_previous_contract(self):
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:
+            contract = Path(scratch).resolve() / 'projection.json'
+            previous = production_bridge.PREVIOUS_SCRIPT
+            expected = {'schema_version': 1, 'observed_at': datetime.now(timezone.utc).isoformat(),
+                        'projection_status': 'available'}
+            spec = {'path': previous.as_posix(), 'sha256': production_bridge.PREVIOUS_SCRIPT_SHA,
+                    'read_only': True, 'command': ['python', '-B', '-X', 'utf8', previous.as_posix()]}
+            contract.write_bytes(compact({'revision': 4, 'projection': spec}))
+            with (patch('production_bridge.CONTRACT', contract),
+                  patch('production_bridge.subprocess.run',
+                        return_value=SimpleNamespace(returncode=0, stdout=compact(expected))) as launch):
+                self.assertEqual(production_bridge.projection_snapshot(), expected)
+                self.assertIn(str(production_bridge.SCRIPT), launch.call_args.args[0])
+                contract.write_bytes(compact({'revision': 4, 'projection': {**spec, 'sha256': digest('unknown')}}))
+                with self.assertRaisesRegex(ValueError, 'invalid pinned local projection contract'):
+                    production_bridge.projection_snapshot()
+                launch.assert_called_once()
 
     def test_signed_reader_metadata_counts_only_this_versions_installed_files(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parent) as scratch:

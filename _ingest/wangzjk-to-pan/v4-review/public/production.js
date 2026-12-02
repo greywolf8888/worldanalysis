@@ -1,6 +1,6 @@
 'use strict';
 const progressLabels={
- analysis:{queued:'待分析',in_progress:'分析中',awaiting_acceptance:'待验收',awaiting_originals:'待原件',same_source_reuse:'同源复用',archive_only:'留档',completed:'已分析',completed_received_scope:'已分析实收资料',awaiting_re_review:'待复验'},
+ analysis:{queued:'待分析',in_progress:'分析中',awaiting_acceptance:'待验收',archive_pending:'待归档',awaiting_originals:'待原件',same_source_reuse:'同源复用',archive_only:'留档',completed:'已分析',completed_received_scope:'已分析实收资料',awaiting_re_review:'待复验'},
  acceptance:{historical_same_edition:'已验收',scope_accepted:'实收资料已验收',same_source_reuse:'同源复用'},
  cleanup:{candidate_present:'指定副本待清理',candidate_identity_unverified:'待核对副本',candidate_missing_unverified:'副本待核实',cleanup_pending_reconciliation:'清理结果待核实',removed:'指定副本已清理'},
  reopened:{verified:'已确认可读',awaiting_reopen:'待检查'},
@@ -96,7 +96,7 @@ function courseCompletionRows(record, displayedState){
  });
 }
 function projectStatus(p){
- const active=['in_progress','awaiting_acceptance','awaiting_re_review'].includes(p.analysis_state)?progressLabels.analysis[p.analysis_state]:'';
+ const active=['in_progress','awaiting_acceptance','archive_pending','awaiting_re_review'].includes(p.analysis_state)?progressLabels.analysis[p.analysis_state]:'';
  return active||progressLabels.receipt[p.receipt_status]||progressLabels.analysis[p.analysis_state]||
   (p.course_completion?.textbook==='historical_readable'?'历史教材':'');
 }
@@ -144,7 +144,11 @@ function projectState(p,showTitle=true,displayedState){
 }
 function currentProject(summary){
  const section=progressSection('当前项目');
- if(summary.current_production)section.append(projectState(summary.current_production));
+ const project=summary.current_production;
+ if(project?.analysis_state==='awaiting_acceptance'&&project.review_stage==='archive_pending'){
+  section.append(projectState({...project,analysis_state:'archive_pending',acceptance_state:null,display_only:true,
+   course_completion:{...project.course_completion,received_analysis:null}}));
+ }else if(project)section.append(projectState(project));
  else section.append(el('p',summary.sync_state==='live'?'暂无已核实的在办项目。':'当前项目待核实。','status-note'));
  return section;
 }
