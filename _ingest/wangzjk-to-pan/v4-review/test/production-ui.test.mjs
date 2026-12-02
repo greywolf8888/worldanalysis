@@ -36,13 +36,14 @@ function harness(api, extra = {}) {
   };
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
-  const view = runInNewContext(`${script}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
+  const document = Object.assign(new EventTarget(), {hidden: false});
+  const view = runInNewContext(`${script}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
-    location: {pathname: '/', search: ''}, history: {replaceState(){}}, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    location: {pathname: '/', search: ''}, history: {replaceState(){}}, URLSearchParams, AbortController, setTimeout, clearTimeout, document,
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
     ...extra,
   });
-  return {get, el, view};
+  return {get, el, view, document};
 }
 
 const delivered = (overrides = {}) => ({
@@ -58,6 +59,20 @@ const delivered = (overrides = {}) => ({
 });
 
 function texts(node) { return flatten(node).map(item => item.textContent); }
+
+function followProgressTimers() {
+  let nextId = 0;
+  const pending = new Map();
+  return {pending, setTimeout(run, delay) {const id = ++nextId; pending.set(id, {run, delay}); return id;},
+    clearTimeout(id) {pending.delete(id);},
+    async advance(delay) {
+      assert.equal(pending.size, 1);
+      const [id, next] = [...pending][0];
+      assert.equal(next.delay, delay);
+      pending.delete(id);
+      await next.run();
+    }};
+}
 
 test('signed batch shows verified receipt, scope and reader actions without stale operation notices', () => {
   const {el, view} = harness();
@@ -147,7 +162,7 @@ test('one unavailable progress projection leaves current and local results visib
     if (path === '/api/local-status') return {sync_state: 'live', current_production: {title: '项目甲', analysis_state: 'awaiting_acceptance'}, counts: {own_textbook_entries: 1}};
     if (path === '/api/local-projects?page=1') return {sync_state: 'live', count: 1, items: [{title: '项目乙', receipt_status: '已验收（配套待补）', course_completion: {originals: 'support_missing'}}]};
     throw new Error('offline');
-  });
+  }, followProgressTimers());
   await view.localPanel();
   const labels = texts(get('workspace-body'));
   assert.ok(labels.includes('部分记录暂不可核实。'));
@@ -155,6 +170,115 @@ test('one unavailable progress projection leaves current and local results visib
   assert.ok(labels.includes('项目乙'));
   assert.ok(labels.includes('维护详情'));
   assert.equal(labels.filter(label => label === '配套待补').length, 1);
+});
+
+test('visible progress recovers active summaries without resetting the local list and stops on terminal or navigation', async () => {
+  const timers = followProgressTimers();
+  const groupId = 'acquisition-group-' + 'a'.repeat(40);
+  const reads = [];
+  let phase = 'active';
+  const {get, view, document} = harness(async (path, body, {signal}) => {
+    reads.push([path, body, signal]);
+    if (path === '/api/local-projects?page=1') return {sync_state: 'live', count: 1, items: [{title: '目录条目'}]};
+    if (phase === 'offline') throw new Error('offline');
+    const finished = phase === 'finished';
+    if (path === '/api/local-status') return {sync_state: 'live', current_production: finished ? null : {
+      title:'当前课程', analysis_state:'in_progress', web_book_id:'2'.repeat(64), obsidian_href:'obsidian://open?path=G%3A%2F教材',
+    }};
+    const group = {group_id:groupId,
+      state:finished?'projects_received':'downloads_pending', processing_round_status:finished?'finished':'in_progress',
+      items:[{title:'本组课程', state:finished?'received':'transferred', processing_round_status:finished?'finished':'waiting_transport',
+        outcome_type:finished?'resource_note':null}]};
+    if (path === '/api/acquisition-groups') return {sync_state:'live', items:[group]};
+    if (path === '/api/confirm?group_id='+groupId) return group;
+    return {sync_state:'live'};
+  }, timers);
+  await view.localPanel();
+  const container = get('workspace-body');
+  const directory = flatten(container).find(node => node.textContent === '目录条目');
+  const maintenance = flatten(container).find(node => node.className.includes('maintenance-details'));
+  assert.ok(texts(container).includes('本组课程'));
+  assert.ok(texts(container).includes('在网页阅读'));
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(timers.pending.size, 0);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  phase = 'offline';
+  await timers.advance(0);
+  assert.ok(texts(container).some(label => label.startsWith('上次核对时间 ')));
+  assert.ok(texts(container).includes('本组课程'));
+  assert.ok(!texts(container).includes('在网页阅读'));
+  phase = 'finished';
+  await timers.advance(3500);
+  assert.ok(texts(container).includes('本轮已处理 1 项'));
+  assert.ok(!texts(container).some(label => label.startsWith('上次核对时间 ')));
+  assert.ok(flatten(container).includes(directory));
+  assert.ok(flatten(container).includes(maintenance));
+  assert.equal(reads.filter(([path]) => path === '/api/local-projects?page=1').length, 1);
+  assert.equal(reads.filter(([path]) => path === '/api/acquisition-groups').length, 1);
+  assert.equal(reads.filter(([path]) => path === '/api/confirm?group_id='+groupId).length, 2);
+  assert.equal(timers.pending.size, 0);
+
+  phase = 'active';
+  await view.localPanel();
+  const activeSignal = reads.at(-1)[2];
+  assert.equal(timers.pending.size, 1);
+  await view.cleanupPanel();
+  assert.equal(activeSignal.aborted, true);
+  assert.equal(timers.pending.size, 0);
+  assert.ok(reads.every(([,body]) => body === undefined));
+});
+
+test('original strict request polls known delivery waiting, recovers failed reads and stops once delivered', async () => {
+  const timers = followProgressTimers();
+  const calls = [];
+  const waiting = delivered({state:'execution_response_received', order_mode:'strict', active_item_rank:2,
+    download:{state:'verified', verified_files:2}, batch_items:[{item_rank:2,title:'教材乙',phase:'analysis'}]});
+  const replies = [waiting, new Error('offline'), delivered()];
+  const {get, view} = harness(async (path, body) => {
+    calls.push([path, body]);
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply;
+  }, timers);
+  await view.preconfirmPanel('request');
+  const body = get('preconfirm-body');
+  assert.ok(texts(body).includes('等待本项正式交付。'));
+  await timers.advance(3500);
+  assert.ok(texts(body).includes('当前状态暂不可读，仍显示上次读回的记录。'));
+  await timers.advance(3500);
+  assert.ok(texts(body).includes('已交付 · 核心待补'));
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(calls, Array.from({length:3}, () => ['/api/confirm?request_id=request', undefined]));
+});
+
+test('the original group follows only while open and stops on the reported round outcome', async () => {
+  const timers = followProgressTimers();
+  const groupId = 'acquisition-group-' + 'a'.repeat(40);
+  const calls = [];
+  let finished = false;
+  const {get, view} = harness(async (path, body, {signal}) => {
+    calls.push([path,body,signal]);
+    return {group_id:groupId, state: finished ? 'projects_received' : 'downloads_pending',
+      processing_round_status: finished ? 'finished' : 'in_progress', items:[{title:'同一原项目',
+        state:finished?'received':'transferred', processing_round_status:finished?'finished':'waiting_transport',
+        outcome_type:finished?'resource_note':null}]};
+  }, timers);
+  await view.acquisitionGroupPanel(groupId);
+  finished = true;
+  await timers.advance(3500);
+  const body = get('preconfirm-body');
+  assert.ok(texts(body).includes('资料说明'));
+  assert.equal(timers.pending.size, 0);
+  finished = false;
+  await view.acquisitionGroupPanel(groupId);
+  assert.equal(timers.pending.size, 1);
+  get('preconfirmation').open = false;
+  get('preconfirmation').handlers.close();
+  assert.equal(timers.pending.size, 0);
+  assert.equal(calls.at(-1)[2].aborted,true);
+  assert.deepEqual(calls.map(call=>call.slice(0,2)),Array.from({length:3},()=>['/api/confirm?group_id='+groupId,undefined]));
 });
 
 test('review progress keeps the last result read-only across failure and rejects an older response', async () => {

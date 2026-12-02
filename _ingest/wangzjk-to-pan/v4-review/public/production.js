@@ -246,6 +246,20 @@ function readProductionPanel(title){
 function canRenderProduction(reader){
  return !reader.signal.aborted&&productionReader===reader&&!$('workspace-view').hidden;
 }
+const progressRefreshMs=3500;
+function visibleProgressPoll(signal,isActive,refresh){
+ let timer;
+ const cancel=()=>clearTimeout(timer);
+ function schedule(delay=progressRefreshMs){
+  cancel();
+  if(!signal.aborted&&!document.hidden&&isActive())timer=setTimeout(()=>{
+   if(!signal.aborted&&!document.hidden&&isActive())return refresh();
+  },delay);
+ }
+ signal.addEventListener('abort',cancel,{once:true});
+ document.addEventListener('visibilitychange',()=>schedule(0),{signal});
+ return {cancel,schedule};
+}
 function retryNotice(text,retry){
  const notice=el('div',null,'panel-notice');
  const content=el('p',text,'status-note notice');
@@ -332,7 +346,7 @@ function watchReviewProgress(area,reader,isOpen){
    drawReviewProgress(area,lastReadReviewRun,!live);
    rendered=version;
   }
-  timer=setTimeout(refresh,3500);
+  timer=setTimeout(refresh,progressRefreshMs);
  }
  return refresh();
 }
@@ -351,49 +365,92 @@ function maintenancePanel(reader){
  return section;
 }
 let lastProgressRead,lastGroupRead;
-async function localPanel(){
- const reader=readProductionPanel('进行中'),box=$('workspace-body');
- const reads=await Promise.allSettled(['/api/local-status','/api/local-projects?page=1','/api/acquisition-groups']
-  .map(path=>api(path,undefined,{signal:reader.signal})));
- if(!canRenderProduction(reader))return;
- const [summary,projects,groups]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
- const local=projectPageAvailable(projects);
- const summaryReady=summary&&['live','partial'].includes(summary.sync_state);
- const sections=[];
- if(summaryReady){
-  sections.push(currentProject(summary));
-  lastProgressRead={summary,observedAt:Date.now()};
- }else if(lastProgressRead){
-  const {summary:previous,observedAt}=lastProgressRead;
-  const cached=currentProject({...previous,current_production:previous.current_production&&{
-   ...previous.current_production,display_only:true,resource_open:null
+function groupInProgress(report){
+ return Boolean(report&&(report.processing_round_status?report.processing_round_status!=='finished':report.state!=='projects_delivered'));
+}
+function localPanel(){
+ const reader=readProductionPanel('进行中');
+ const notice=el('div'),current=el('div'),batches=el('div'),directory=el('div');
+ notice.append(el('p','加载中…','status-note'));
+ $('workspace-body').replaceChildren(notice,current,batches,directory,maintenancePanel(reader));
+ let reading=false,localReady,summaryKey,groupKey,finishedGroups;
+ const poll=visibleProgressPoll(reader.signal,()=>{
+  const active=lastProgressRead?.summary.current_production?.analysis_state;
+  return !reading&&canRenderProduction(reader)&&(['queued','in_progress','awaiting_acceptance','awaiting_re_review'].includes(active)
+   ||lastGroupRead?.groups.items.some(groupInProgress));
+ },refresh);
+ function drawCurrent(ready){
+  if(!lastProgressRead)return;
+  const {summary,observedAt}=lastProgressRead;
+  const key=JSON.stringify([summary.sync_state,summary.current_production,ready?null:observedAt]);
+  if(summaryKey===key)return;
+  summaryKey=key;
+  const section=ready?currentProject(summary):currentProject({...summary,current_production:summary.current_production&&{
+   ...summary.current_production,display_only:true,resource_open:null
   }});
-  cached.append(el('p','上次核对时间 '+collectionClock.format(observedAt),'status-note'));
-  sections.push(cached);
+  if(!ready)section.append(el('p','上次核对时间 '+collectionClock.format(observedAt),'status-note'));
+  current.replaceChildren(section);
  }
- const groupsReady=Array.isArray(groups?.items)&&['live','partial'].includes(groups.sync_state);
- if(groupsReady||lastGroupRead){
-  if(groupsReady)lastGroupRead={groups,observedAt:Date.now()};
-  const shown=groupsReady?groups:lastGroupRead.groups;
+ function drawGroups(ready){
+  if(!lastGroupRead)return;
+  const {groups,observedAt}=lastGroupRead;
+  const key=JSON.stringify([groups,ready?null:observedAt]);
+  if(groupKey===key)return;
+  groupKey=key;
   const section=progressSection('本地资料批次');
-  if(!groupsReady)section.append(el('p','上次核对时间 '+collectionClock.format(lastGroupRead.observedAt),'status-note'));
+  if(!ready)section.append(el('p','上次核对时间 '+collectionClock.format(observedAt),'status-note'));
   const finished=el('details',null,'progress-section');
   finished.append(el('summary','已处理的批次'));
-  for(const report of shown.items){
+  for(const report of groups.items){
    if(acquisitionGroupId.test(report?.group_id||'')&&Array.isArray(report.items)){
-    const current=renderAcquisitionGroup(groupsReady?report:{...report,next_group_eligible:false});
-    (report.processing_round_status==='finished'?finished:section).append(current);
+    const group=renderAcquisitionGroup(ready?report:{...report,next_group_eligible:false});
+    (groupInProgress(report)?section:finished).append(group);
    }
   }
-  if(section.children.length===1&&groupsReady&&groups.sync_state==='live')section.append(el('p','暂无已登记的在办批次。','status-note'));
+  if(section.children.length===1&&ready&&groups.sync_state==='live')section.append(el('p','暂无已登记的在办批次。','status-note'));
+  finished.open=Boolean(finishedGroups?.open);
   if(finished.children.length>1)section.append(finished);
-  sections.push(section);
+  finishedGroups=finished;
+  batches.replaceChildren(section);
  }
- if(local)sections.push(localProjects(summaryReady?summary:null,projects));
- const partial=reads.some(reply=>reply.status==='rejected')||!local||!summaryReady
-  ||!groupsReady||summary?.sync_state==='partial'||projects?.sync_state==='partial'||groups?.sync_state==='partial';
- if(partial)sections.unshift(retryNotice(sections.length?'部分记录暂不可核实。':'处理记录暂不可读。',()=>void localPanel()));
- box.replaceChildren(...sections,maintenancePanel(reader));
+ async function readGroups(reload){
+  const previous=lastGroupRead?.groups;
+  if(reload||previous?.sync_state!=='live')return api('/api/acquisition-groups',undefined,{signal:reader.signal});
+  const active=previous.items.filter(report=>acquisitionGroupId.test(report?.group_id||'')&&groupInProgress(report));
+  const updates=new Map(await Promise.all(active.map(async ({group_id:id})=>{
+   const report=await api('/api/confirm?group_id='+id,undefined,{signal:reader.signal});
+   if(report?.group_id!==id||!Array.isArray(report.items))throw new Error('Unexpected acquisition group');
+   return [id,report];
+  })));
+  return {...previous,items:previous.items.map(report=>updates.get(report?.group_id)||report)};
+ }
+ async function refresh(includeDirectory=false,reloadGroups=includeDirectory){
+  if(reading||!canRenderProduction(reader))return;
+  poll.cancel();
+  reading=true;
+  const requests=[api('/api/local-status',undefined,{signal:reader.signal}),readGroups(reloadGroups)];
+  if(includeDirectory)requests.push(api('/api/local-projects?page=1',undefined,{signal:reader.signal}));
+  const reads=await Promise.allSettled(requests);
+  reading=false;
+  if(!canRenderProduction(reader))return;
+  const [summary,groups,projects]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
+  const summaryReady=Boolean(summary&&['live','partial'].includes(summary.sync_state));
+  const groupsReady=Array.isArray(groups?.items)&&['live','partial'].includes(groups.sync_state);
+  if(summaryReady)lastProgressRead={summary,observedAt:Date.now()};
+  if(groupsReady)lastGroupRead={groups,observedAt:Date.now()};
+  drawCurrent(summaryReady);
+  drawGroups(groupsReady);
+  if(includeDirectory){
+   localReady=projectPageAvailable(projects)?projects.sync_state:null;
+   if(localReady)directory.replaceChildren(localProjects(summaryReady?summary:null,projects));
+  }
+  const partial=summary?.sync_state!=='live'||groups?.sync_state!=='live'||localReady!=='live';
+  const anyVisible=current.children.length||batches.children.length||directory.children.length;
+  notice.replaceChildren(...(partial?[retryNotice(anyVisible?'部分记录暂不可核实。':'处理记录暂不可读。',
+   ()=>void refresh(localReady!=='live',true))]:[]));
+  poll.schedule();
+ }
+ return refresh(true);
 }
 async function cleanupPanel(){
  const reader=readProductionPanel('资料与空间'),box=$('workspace-body');
@@ -699,6 +756,13 @@ function awaitingStrictDelivery(result){
  return result.state==='execution_response_received'&&result.order_mode==='strict'
   &&Number.isInteger(result.active_item_rank)&&result.active_item_rank>=1&&result.active_item_rank<=result.item_count
   &&result.download?.state==='verified';
+}
+function transferInProgress(result){
+ if(result.state==='projects_delivered'||(result.group_id&&result.batch_items?.length===1&&
+  result.batch_items[0]?.processing_round_status==='finished'))return false;
+ return result.desktop_busy===true
+  ||['scope_submission_incomplete','await_dsh_scope','notification_accepted','execution_notification_accepted'].includes(result.state)
+  ||(result.state==='execution_response_received'&&['pending','partial','verified'].includes(result.download?.state));
 }
 function counted(value){
  return Number.isSafeInteger(value)&&value>=0;
@@ -1089,15 +1153,17 @@ async function acquisitionGroupPanel(groupId, initial){
  $('preconfirmation-title').textContent='本组进度';
  box.replaceChildren(note,display,operations);
  openDialog('preconfirmation');
- let timer,last=initial,observedAt=initial?Date.now():null;
+ let reading=false,last=initial,observedAt=initial?Date.now():null;
  const controller=new AbortController();
- $('preconfirmation').addEventListener('close',()=>{clearTimeout(timer);controller.abort();},{once:true});
+ const poll=visibleProgressPoll(controller.signal,()=>current()&&!reading&&(!last||groupInProgress(last)),read);
+ $('preconfirmation').addEventListener('close',()=>controller.abort(),{once:true});
  if(last)display.replaceChildren(renderAcquisitionGroup(last));
  else note.textContent='正在读取本组进度…';
  function current(){return k===reviewSeq&&!controller.signal.aborted&&$('preconfirmation').open;}
  async function read(){
-  clearTimeout(timer);
-  if(!current())return;
+  if(!current()||reading)return;
+  poll.cancel();
+  reading=true;
   refresh.disabled=true;
   try{
    const report=await api('/api/confirm?group_id='+groupId,undefined,{signal:controller.signal});
@@ -1112,9 +1178,10 @@ async function acquisitionGroupPanel(groupId, initial){
    note.textContent=last?'本组进度暂不可读。以下是 '+collectionClock.format(observedAt)+' 的记录。':
     '本组进度暂不可读，请重试。';
   }finally{
+   reading=false;
    if(current()){
     refresh.disabled=false;
-    if(last?.processing_round_status!=='finished'&&last?.state!=='projects_delivered')timer=setTimeout(read,4000);
+    poll.schedule();
    }
   }
  }
@@ -1193,7 +1260,8 @@ async function preconfirmPanel(savedRequest){
   confirm.hidden=Boolean(savedRequest);
   const refresh=el('button','刷新核对状态','quiet-button');
   refresh.type='button';refresh.hidden=!savedRequest;
-  let statusTimer,statusRead=0,requestId=savedRequest,shownStatus,deliveryRank,deliveryDeadline;
+  let statusRead=0,requestId=savedRequest,shownStatus;
+  let readFailed=false,reading=false,followsStatus=false;
   let submitting=false,outcomeUnknown=false,resumable=false,previewChanged=false,submittedGroupProof=null;
   let recoveryChecked=!status.recovery_available||Boolean(savedGroup||savedRequest);
   function updatePlan(){
@@ -1206,25 +1274,39 @@ async function preconfirmPanel(savedRequest){
    locations.hidden=Boolean(savedRequest||requestId||savedGroup);
    strategy.disabled=submitting||outcomeUnknown||previewChanged||Boolean(savedGroup||requestId)||!recoveryChecked;
    confirm.textContent=resumable?'恢复原申请':savedGroup?'查看本组进度':'保存并制作教材';
-   confirm.disabled=submitting||outcomeUnknown||previewChanged||!recoveryChecked
+   confirm.disabled=submitting||outcomeUnknown||previewChanged||readFailed||!recoveryChecked
     ||(!resumable&&!savedGroup&&(grouped?!groupAvailable:!available));
   }
   strategy.addEventListener('change',updatePlan);
   updatePlan();
   const controller=new AbortController();
-  $('preconfirmation').addEventListener('close',()=>{clearTimeout(statusTimer);controller.abort();},{once:true});
+  const current=()=>k===reviewSeq&&!controller.signal.aborted&&$('preconfirmation').open;
+  const poll=visibleProgressPoll(controller.signal,()=>current()&&!reading&&followsStatus,()=>refreshStatus().catch(showReadError));
+  $('preconfirmation').addEventListener('close',()=>controller.abort(),{once:true});
   function showReadError(){
-   if(k!==reviewSeq||!$('preconfirmation').open)return;
+   if(!current())return;
    if(shownStatus===undefined)state.replaceChildren();
    readNotice.textContent=shownStatus===undefined?'暂时无法读取批次状态，请重试。':'当前状态暂不可读，仍显示上次读回的记录。';
    readNotice.hidden=false;
    state.classList.add('batch-stale');
    refresh.hidden=false;
+   readFailed=true;
+   updatePlan();
   }
   async function refreshStatus(){
-   clearTimeout(statusTimer);
-   if(k!==reviewSeq||!$('preconfirmation').open)return;
+   if(!current())return;
+   poll.cancel();
    const read=++statusRead;
+   reading=true;
+   try{return await readStatus(read);}
+   finally{
+    if(read===statusRead){
+     reading=false;
+     poll.schedule();
+    }
+   }
+  }
+  async function readStatus(read){
    if(outcomeUnknown){
     const fresh=await api('/api/preconfirmation',undefined,{signal:controller.signal});
     if(read!==statusRead||k!==reviewSeq||!$('preconfirmation').open)return;
@@ -1253,6 +1335,8 @@ async function preconfirmPanel(savedRequest){
    }
    if(read!==statusRead||k!==reviewSeq||!$('preconfirmation').open)return;
    if(!reply||typeof reply!=='object'||(requestId&&reply.request_id!==requestId))throw new Error('Unexpected batch');
+   readFailed=false;
+   followsStatus=false;
    recoveryChecked=true;
    readNotice.hidden=true;
    state.classList.remove('batch-stale');
@@ -1274,18 +1358,7 @@ async function preconfirmPanel(savedRequest){
     confirm.hidden=!resumable;
     strategyRow.hidden=true;
     refresh.hidden=false;
-    const waiting=awaitingStrictDelivery(reply);
-    if(waiting&&deliveryRank!==reply.active_item_rank){
-     deliveryRank=reply.active_item_rank;
-     deliveryDeadline=Date.now()+20*60*1000;
-    }else if(!waiting){
-     deliveryRank=undefined;
-    }
-    const active=reply.desktop_busy||['scope_submission_incomplete','await_dsh_scope','notification_accepted','execution_notification_accepted'].includes(reply.state);
-    const delay=active?4000:waiting&&Date.now()<deliveryDeadline?20000:0;
-    if(delay){
-     statusTimer=setTimeout(()=>void refreshStatus().catch(showReadError),delay);
-    }
+    followsStatus=transferInProgress(reply);
    }
    if(outcomeUnknown&&!reply.request_id){
     readNotice.textContent='尚未查到此次提交结果。请继续检查原申请。';
@@ -1296,7 +1369,7 @@ async function preconfirmPanel(savedRequest){
   }
   refresh.addEventListener('click',async()=>{
    if(previewChanged){
-    clearTimeout(statusTimer);controller.abort();
+    controller.abort();
     await preconfirmPanel();
     return;
    }
