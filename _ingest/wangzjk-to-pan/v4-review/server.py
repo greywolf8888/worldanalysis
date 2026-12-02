@@ -59,7 +59,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-034'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-035'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -1119,6 +1119,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class LocalServer(ThreadingHTTPServer):
+    # Keep a normal page's parallel loopback asset connections pending between accepts.
+    request_queue_size = 16
+
     def start_transfer_worker(self, request_id, action, scope_id=None):
         command = {'advance_project_folder': 'advance-project-folder',
                    'approve_user_order': 'approve-user-order'}.get(action, 'desktop-' + action)
