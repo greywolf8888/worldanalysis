@@ -113,6 +113,83 @@ class TextbookCache(unittest.TestCase):
             stale = self.box.textbooks(1)
         self.assertEqual(stale['items'][0]['title'], '课程甲')
 
+    def historical_record(self, title):
+        entry = self.vault / '商业经营与副业' / title / '课件' / (title + '.md')
+        entry.parent.mkdir(parents=True)
+        entry.write_text('# ' + title, encoding='utf-8')
+        return {
+            'id': 'historical-1', 'title': title, 'category': '来源入库分类',
+            'entry': entry.relative_to(self.workspace).as_posix(),
+            'edition_sha256': sha256(entry.read_bytes()).hexdigest(),
+            'status': 'historical_same_edition_readback',
+            'historical_readback_date': '2026-12-01',
+            'historical_readback_timestamp': '2026-12-01T12:30:00+08:00',
+        }
+
+    def test_history_failure_preserves_only_last_verified_display_and_recovers(self):
+        historical = self.historical_record('旧课程乙')
+        self.box.history_at = -float('inf')
+        with patch('production_bridge.historical_textbooks', side_effect=[[historical], None, [historical], []]):
+            live = self.box.textbooks(1)
+            self.assertEqual(live['history_sync_state'], 'live')
+            active = next(item for item in live['items'] if item['title'] == historical['title'])
+            self.assertTrue(active['obsidian_href'])
+            self.assertEqual(active['topic'], 'biz_business')
+            self.assertTrue(live['history_observed_at'])
+
+            self.box.history_at = -float('inf')
+            failed = self.box.textbooks(1)
+            self.assertEqual(failed['sync_state'], 'partial')
+            self.assertEqual(failed['history_sync_state'], 'pending_sync')
+            self.assertEqual(failed['history_observed_at'], live['history_observed_at'])
+            self.assertEqual(failed['count'], 2)
+            stale = next(item for item in failed['items'] if item['title'] == historical['title'])
+            self.assertTrue(stale['display_only'])
+            self.assertNotIn('obsidian_href', stale)
+            self.assertNotIn('project_id', stale)
+            current = next(item for item in failed['items'] if item['title'] == '课程甲')
+            self.assertTrue(current['obsidian_href'])
+            with self.assertRaises(ValueError):
+                self.box.textbook_reader(self.workspace, active['obsidian_href'])
+
+            self.box.history_at = -float('inf')
+            recovered = self.box.textbooks(1)
+            self.assertEqual(recovered['history_sync_state'], 'live')
+            current_history = next(item for item in recovered['items'] if item['title'] == historical['title'])
+            self.assertEqual(current_history['obsidian_href'], active['obsidian_href'])
+
+            self.box.history_at = -float('inf')
+            empty = self.box.textbooks(1)
+            self.assertEqual(empty['sync_state'], 'live')
+            self.assertEqual(empty['count'], 1)
+
+    def test_first_history_failure_discloses_unknown_total_but_keeps_current_results(self):
+        self.box.history_at = -float('inf')
+        with patch('production_bridge.historical_textbooks', return_value=None):
+            page = self.box.textbooks(1)
+        self.assertEqual(page['sync_state'], 'partial')
+        self.assertIsNone(page['count'])
+        self.assertEqual(page['visible_count'], 1)
+        self.assertIsNone(page['history_observed_at'])
+        self.assertTrue(page['items'][0]['obsidian_href'])
+
+    def test_textbook_filters_use_visible_course_topic_and_do_not_reuse_another_query_cache(self):
+        historical = self.historical_record('旧课程乙')
+        self.box.history_at = -float('inf')
+        with patch('production_bridge.historical_textbooks', return_value=[historical]):
+            page = self.box.textbooks(1, q='乙', scope='historical_readable', topic='biz_business')
+        self.assertEqual(page['count'], 1)
+        self.assertEqual(page['visible_count'], 1)
+        self.assertEqual(page['topics'], [{'value': 'biz_business', 'label': '商业经营与副业'}])
+        self.assertEqual([row['title'] for row in page['items']], ['旧课程乙'])
+        self.fail_refresh()
+        stale = self.box.textbooks(1, q='乙', scope='historical_readable', topic='biz_business')
+        unrelated = self.box.textbooks(1, q='甲')
+        self.assertTrue(stale['items'][0]['display_only'])
+        self.assertEqual(stale['items'][0]['topic'], 'biz_business')
+        self.assertEqual(unrelated['items'], [])
+        self.assertIsNone(unrelated['count'])
+
 
 if __name__ == '__main__':
     unittest.main()

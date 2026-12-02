@@ -42,6 +42,35 @@ class GroupedAcquisitionTests(unittest.TestCase):
         group, ref = grouped.bound_group(self.root, report["group_id"])
         return report, group, ref
 
+    def test_next_group_requires_verified_processing_round_for_both_received_projects(self):
+        _, group, _ = self.submit()
+        request_ids = [item["record_id"] for item in group["requests"]]
+        members = [
+            {"article_id": request["items"][0]["article_id"],
+             "resource_version_id": request["items"][0]["resource_version_id"],
+             "request_id": request["record_id"], "state": "received", "received": True,
+             "transferred": True, "delivered": index == 1}
+            for index, request in enumerate(group["requests"])
+        ]
+        finished = grouped.round_state("finished", "source_insufficient", "resource_note")
+        statuses = {request_ids[0]: finished, request_ids[1]: grouped.round_state(
+            "repair_required", "received_content_unresolved")}
+        paused = set()
+        with (
+            patch.object(grouped, "group_progress", return_value=members),
+            patch.object(grouped, "project_round", side_effect=lambda w, req, ref, member, verify_bytes: statuses[req["record_id"]]),
+            patch.object(grouped, "batch_control_status", side_effect=lambda w, req: {"paused": req in paused}),
+        ):
+            self.assertFalse(grouped.groups_allow_submission(self.root))
+            first = grouped.group_status(self.root, group["record_id"])
+            self.assertEqual(first["processing_round_status"], "repair_required")
+            self.assertEqual(first["received_count"], 2)
+            statuses[request_ids[1]] = grouped.round_state("finished", "source_insufficient", "received_scope_textbook")
+            self.assertTrue(grouped.groups_allow_submission(self.root))
+            self.assertEqual(grouped.group_summaries(self.root)["items"][0]["delivered_count"], 1)
+            paused.add(request_ids[0])
+            self.assertFalse(grouped.groups_allow_submission(self.root))
+
     def test_group_retry_keeps_two_exact_request_refs_and_original_draft_discovery_separate(self):
         report, group, ref = self.submit()
         self.assertEqual(report["state"], "transfers_pending")

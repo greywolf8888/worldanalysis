@@ -11,6 +11,8 @@ from urllib.parse import quote, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+from batch import ARCHIVED, DEFERRED, disposition_proof
+from batch_review import indexed_rows, require_identity
 from project import copy_file, local_child, put, read, sha, write
 from reader_review import markdown_segments
 
@@ -122,11 +124,36 @@ def body_image_links(entry, vault, text):
     return {"embedded_images": len(inline), "linked_images_to_review": sorted(linked - inline)}
 
 
+def archive_edition(workspace, source, row):
+    try:
+        receipt = row["archive_evidence"]
+        path = local_child(workspace, Path(receipt.get("path") or receipt["audit"]).relative_to(workspace))
+        if not path.is_file() or path.stat().st_size > 16_000_000:
+            return "resource_archive_needs_review"
+        if "path" in receipt:
+            _, observed = disposition_proof(row, row, path, "archive")
+            return "resource_archive" if observed["sha256"] == receipt["sha256"] else "resource_archive_needs_review"
+        if sha(path) == receipt["sha256"]:
+            audit = read(path)
+            audited = indexed_rows(audit["rows"])[row["sequence"]]
+            require_identity({**row, "status": DEFERRED}, audited)
+            if (audit.get("schema") == 1 and Path(audit["source_root"]) == source
+                    and audited["audit_status"] == "archive_or_restricted_not_missing"
+                    and audited["audit_summary"] == receipt["summary"]
+                    and DIGEST.fullmatch(row.get("source_sha256") or "")):
+                return "historical_resource_archive"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return "resource_archive_needs_review"
+
+
 def audit_row(workspace, category, row, source, vault):
     entry, digest, edition = registered_publication(row, workspace, vault)
     source_dir = local_child(source, row["name"])
     intake = None
-    if row.get("package"):
+    if row["status"] == ARCHIVED and edition == "unpublished":
+        edition = archive_edition(workspace, source, row)
+    elif row.get("package"):
         path = bound_path(workspace, row["package"], area="整理结果")
         intake = local_child(path, ".course/ledger/intake.json").is_file()
     result = {"category": category, "project_id": row["id"], "sequence": row["sequence"],

@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Worldanalysis · 控制台</title>
+  <title>Worldanalysis · 维护详情</title>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/control.css">
   <script defer src="/control.js"></script>
 </head>
 <body>
-  <a class="skip" href="#control-main">跳到控制台</a>
+  <a class="skip" href="#control-main">跳到维护详情</a>
   <header class="masthead control-masthead">
     <div class="shell masthead-inner">
       <a class="brand" href="/" aria-label="Worldanalysis 资源库">
@@ -19,15 +19,16 @@
       </a>
       <nav class="masthead-nav" aria-label="主要导航">
         <a href="/">资源库</a>
-        <a href="/courses">课程表</a>
-        <a href="/control" aria-current="page">控制台</a>
+        <a href="/?panel=textbooks">我的教材</a>
+        <a href="/?panel=progress">进行中</a>
+        <a href="/?panel=cleanup">资料与空间</a>
       </nav>
     </div>
   </header>
   <main class="shell control-shell" id="control-main" tabindex="-1">
     <div class="control-heading">
       <div>
-        <h1>控制台</h1>
+        <h1>维护详情</h1>
         <p class="control-readback muted" id="control-readback" hidden></p>
       </div>
       <div class="control-actions">

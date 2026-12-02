@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from catalog_model import Library, digest, now, source_key
 from production_bridge import LocalProjection
-from server import BASE, make_server
+from server import BASE, PRODUCTION_INTEGRATION, make_server
 from test_v4 import S, adapter, resource
 from transfer_requests import DECISIONS, DISPATCHES, RECEIPTS, RANGES, REQUESTS, TASKS, checked_selection, publish_authorized
 from transfer_requests import direct_scope_reply, publish_record, publish_scope_successor, ranked_task_id, read_record, request_status
@@ -372,7 +372,7 @@ class TransferRequestsTests(unittest.TestCase):
                 self.assertEqual(self.request('/api/draft', {'action': 'toggle', 'id': row['id'],
                                                              'selected': True, 'revision': index})[0], 200)
         self.lib.meta = {}
-        self.assertEqual(self.request('/api/meta')[1]['production_integration'], 'v4-unified-intake-20261202-024')
+        self.assertEqual(self.request('/api/meta')[1]['production_integration'], PRODUCTION_INTEGRATION)
         destination = self.root / 'unified'
         destination.mkdir()
         binding = {'version_id': 'a' * 64, 'paths': {'intake': str(destination)},

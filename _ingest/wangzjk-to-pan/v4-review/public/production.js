@@ -52,6 +52,13 @@ function textbook(p,label='在 Obsidian 打开教材'){
    ||p.course_completion?.textbook==='companions_unavailable')return null;
  return textbookLaunch(label,{href:p.obsidian_href});
 }
+const webBookId=/^[a-f0-9]{64}$/;
+function bookLink(id,label='在网页阅读'){
+ if(!webBookId.test(id||''))return null;
+ const link=el('a',label,'detail-link');
+ link.href='/?panel=textbooks&book='+id;
+ return link;
+}
 function textbookLaunch(label, request){
  const action=el('span',null,'reader-launch');
  const open=button(label,'quiet-button');
@@ -119,15 +126,17 @@ function projectState(p,showTitle=true,displayedState){
  ]);
  if(facts.children.length)section.append(facts);
  const actions=el('div',null,'project-actions');
+ const browser=!p.display_only&&bookLink(p.web_book_id);
+ if(browser)actions.append(browser);
  const link=textbook(p);if(link)actions.append(link);
  const priority=!p.display_only&&typeof analysisLocalAction==='function'?analysisLocalAction(p):null;
  if(priority)actions.append(priority);
  if(actions.children.length)section.append(actions);
  if(p.analysis_state==='awaiting_originals'){
-  section.append(el('p','取得同版原件后继续。','status-note'));
+  section.append(el('p','如取得同版原件，可补充到此项目。','status-note'));
   for(const event of [batchEvent('领取',p.claimed_at),batchEvent('待原件登记',p.phase_updated_at)])if(event)section.append(event);
   const open=p.resource_open;
-  if(typeof open?.request_id==='string'&&Number.isSafeInteger(open.item_rank)){
+  if(!p.display_only&&typeof open?.request_id==='string'&&Number.isSafeInteger(open.item_rank)){
    section.append(locationAction('打开资源说明','资源说明暂时不可用，请刷新后再试。',open,open,'resource'));
   }
  }
@@ -151,40 +160,91 @@ function localProjects(summary,projects){
  return section;
 }
 function preservationStatus(preservation,cleanup){
- const section=progressSection('保存与清理');
- const localFacts=factTable([
-  ['待核对的本地副本',preservation?.cleanup_states?.candidate_present>0?preservation.cleanup_states.candidate_present:null],
-  ['已清理的本地副本',preservation?.cleanup_states?.removed>0?preservation.cleanup_states.removed:null],
-  ['清理后已确认可读',preservation?.verified_post_cleanup_reopens>0?preservation.verified_post_cleanup_reopens:null]
- ]);
- if(localFacts.children.length){
-  const local=el('div',null,'cleanup-group');
-  local.append(localFacts);
-  section.append(local);
+ const known=value=>counted(value)?fmt(value):'待核实';
+ const bytes=value=>counted(value)?showSize(value):'待核实';
+ const groups=cleanup?.object_groups;
+ const objectStates={
+  retain:'保留',needs_identity:'用途待确认',needs_evidence:'需先核对',needs_authorization:'需确认范围',
+  candidate:'可核对清理条件',recycled:'已回收',staged:'已暂存',reconcile:'结果待核对'
+ };
+ function drawObjects(section,items){
+  for(const item of items){
+   const detail=el('details',null,'local-project');
+   detail.append(el('summary',item.title+' · '+objectStates[item.state]));
+   if(typeof item.reason==='string')detail.append(el('p',item.reason,'status-note'));
+   const facts=factTable([
+    ['对象位置',item.object],['登记大小',bytes(item.logical_bytes)],
+    ['已核实占用',bytes(item.allocated_bytes)],
+    ['恢复',item.restore_available===true?'已记录恢复方式':item.restore_available===false?'当前无法恢复':null]
+   ]);
+   if(facts.children.length)detail.append(facts);
+   if(Array.isArray(item.retained)&&item.retained.length){
+    const kept=el('ul',null,'round-gaps');
+    for(const location of item.retained)if(typeof location==='string')kept.append(el('li',location));
+    if(kept.children.length)detail.append(el('p','保留的位置','status-note'),kept);
+   }
+   section.append(detail);
+  }
  }
- const cloud=el('div',null,'cleanup-group');
- const cloudFacts=factTable([['待确认的网盘副本',cleanup?.sync_state==='live'&&cleanup.new_delete_candidates>0?cleanup.new_delete_candidates:null]]);
- if(cloudFacts.children.length)cloud.append(cloudFacts);
- if(cleanup?.historic_exact_recycled>0){
-  const history=el('details');
-  history.append(el('summary','网盘历史回收'),el('p',fmt(cleanup.historic_exact_recycled)+' 个已核实的历史回收记录。','status-note'));
-  cloud.append(history);
+ function appendObjects(section,key){
+  if(!Array.isArray(groups?.[key]))return false;
+  const items=groups[key].filter(item=>typeof item?.title==='string'&&Object.hasOwn(objectStates,item.state));
+  drawObjects(section,items.filter(item=>item.state!=='retain'));
+  const retained=items.filter(item=>item.state==='retain');
+  if(retained.length){
+   const closed=el('details',null,'local-project');
+   closed.append(el('summary','已保留 '+fmt(retained.length)+' 项'));
+   closed.addEventListener('toggle',()=>{
+    if(closed.open&&closed.children.length===1)drawObjects(closed,retained);
+   });
+   section.append(closed);
+  }
+  return items.length>0;
  }
- if(cloud.children.length)section.append(cloud);
- return section;
+ const usage=progressSection('本地保存空间');
+ const volume=cleanup?.local_volume;
+ const delta=cleanup?.actual_local_release_bytes;
+ const deltaLabel=Number.isSafeInteger(delta)?(delta<0?'减少 '+bytes(-delta):delta?'增加 '+bytes(delta):bytes(0)):'待核实';
+ const deltaTime=batchEvent('实测时间',cleanup?.actual_local_release_observed_at);
+ usage.append(factTable([['保存位置',volume?.root],['已用',bytes(volume?.used_bytes)],['可用',bytes(volume?.free_bytes)],
+  ['清理后卷可用空间实测变化',deltaLabel]]));
+ if(deltaTime)usage.append(deltaTime);
+ const originals=progressSection('本地课程原件');
+ originals.append(factTable([['清理后已确认可读',known(preservation?.verified_post_cleanup_reopens)]]));
+ appendObjects(originals,'local_originals');
+ const copies=progressSection('冗余副本');
+ copies.append(factTable([
+  ['待核对的副本',known(preservation?.cleanup_states?.candidate_present)],
+  ['已清理的副本',known(preservation?.cleanup_states?.removed)]
+ ]));
+ appendObjects(copies,'redundant_copies');
+ const cloud=progressSection('百度网盘副本');
+ cloud.append(factTable([
+  ['待确认的副本',known(cleanup?.sync_state==='live'?cleanup.new_delete_candidates:null)],
+  ['已核实的历史回收',known(cleanup?.historic_exact_recycled)],
+  ['本轮实际回收',bytes(cleanup?.actual_cloud_recycle_bytes)]
+ ]));
+ appendObjects(cloud,'cloud_roots');
+ const unresolved=progressSection('用途待确认');
+ if(!appendObjects(unresolved,'unidentified')){
+  unresolved.append(el('p','NC 的用途和位置、Alink 关联的版本仍待核实，已保留。','status-note'));
+ }
+ const settings=el('a','保存位置','detail-link');
+ settings.href='/control#control-paths';
+ return [usage,originals,copies,cloud,unresolved,settings];
 }
 let productionReader;
 function readProductionPanel(title){
  productionReader?.abort();
  const reader=new AbortController();
  productionReader=reader;
- $('local-title').textContent=title;
- $('local-body').replaceChildren(el('p','加载中…','status-note'));
- openDialog('local-status');
+ $('workspace-title').textContent=title;
+ $('workspace-body').replaceChildren(el('p','加载中…','status-note'));
+ $('workspace-view').hidden=false;
  return reader;
 }
 function canRenderProduction(reader){
- return !reader.signal.aborted&&productionReader===reader&&$('local-status').open;
+ return !reader.signal.aborted&&productionReader===reader&&!$('workspace-view').hidden;
 }
 function retryNotice(text,retry){
  const notice=el('div',null,'panel-notice');
@@ -203,8 +263,9 @@ function datedTextbookPage(page){
  return typeof page?.observed_at==='string'&&Number.isFinite(Date.parse(page.observed_at));
 }
 function textbookPageAvailable(page){
- return projectPageAvailable(page)||(page?.sync_state==='pending_sync'&&page.display_only===true
-  &&datedTextbookPage(page)&&Array.isArray(page.items)&&Number.isSafeInteger(page.count)&&page.count>=0);
+ return Array.isArray(page?.items)&&counted(page.count??page.visible_count)&&
+  (['live','partial'].includes(page.sync_state)
+   ||(page.sync_state==='pending_sync'&&page.display_only===true&&datedTextbookPage(page)));
 }
 function readonlyTextbookPage(page){
  return textbookPageAvailable(page)&&datedTextbookPage(page)
@@ -212,7 +273,7 @@ function readonlyTextbookPage(page){
 }
 function textbookReadNotice(page,retry){
  const time=collectionClock.format(Date.parse(page.observed_at));
- return retryNotice('当前读取失败，显示上次核对的教材记录（'+time+'）。恢复读取后可打开教材。',retry);
+ return retryNotice('暂时无法更新。以下是上次核对的教材记录（'+time+'），恢复后可打开教材。',retry);
 }
 const reviewStageStatus={
  not_run:'未执行',pending:'待处理',running:'进行中',done:'已完成',blocked:'受阻',
@@ -254,13 +315,14 @@ function drawReviewProgress(area,run,stale){
  }
  area.replaceChildren(...[name,state,scope,list].filter(Boolean));
 }
-function watchReviewProgress(area,reader){
+function watchReviewProgress(area,reader,isOpen){
  let timer, rendered;
  reader.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
  async function refresh(){
+  if(!isOpen())return;
   let value;
   try{value=await api('/api/local-status?view=run',undefined,{signal:reader.signal});}catch{}
-  if(!canRenderProduction(reader))return;
+  if(!canRenderProduction(reader)||!isOpen())return;
   const seen=Date.parse(value?.updated_at);
   const live=value?.sync_state==='live'&&Array.isArray(value.stages)&&Number.isFinite(seen)
    &&(!lastReadReviewRun||seen>=Date.parse(lastReadReviewRun.updated_at));
@@ -274,39 +336,228 @@ function watchReviewProgress(area,reader){
  }
  return refresh();
 }
-async function localPanel(){
- const reader=readProductionPanel('处理进度'),box=$('local-body');
- const progress=progressSection('本次开发与验收');
+function maintenancePanel(reader){
+ const section=el('details',null,'progress-section maintenance-details');
+ const heading=el('summary','维护详情');
+ const consoleLink=el('a','运行与历史记录','detail-link');
+ consoleLink.href='/control';
  const results=el('div',null);
- progress.append(results);
- box.replaceChildren(progress,el('p','正在读取其他处理记录…','status-note'));
- const firstRead=watchReviewProgress(results,reader);
- const reads=await Promise.allSettled(['/api/local-status','/api/local-projects?page=1','/api/discovery-readiness','/api/cleanup-readiness']
+ let generation=0;
+ section.append(heading,consoleLink,results);
+ section.addEventListener('toggle',()=>{
+  const token=++generation;
+  if(section.open&&canRenderProduction(reader))void watchReviewProgress(results,reader,()=>section.open&&token===generation);
+ });
+ return section;
+}
+let lastProgressRead,lastGroupRead;
+async function localPanel(){
+ const reader=readProductionPanel('进行中'),box=$('workspace-body');
+ const reads=await Promise.allSettled(['/api/local-status','/api/local-projects?page=1','/api/acquisition-groups']
   .map(path=>api(path,undefined,{signal:reader.signal})));
  if(!canRenderProduction(reader))return;
- const [summary,projects,discovery,cleanup]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
+ const [summary,projects,groups]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
  const local=projectPageAvailable(projects);
  const summaryReady=summary&&['live','partial'].includes(summary.sync_state);
  const sections=[];
- if(summaryReady)sections.push(currentProject(summary));
+ if(summaryReady){
+  sections.push(currentProject(summary));
+  lastProgressRead={summary,observedAt:Date.now()};
+ }else if(lastProgressRead){
+  const {summary:previous,observedAt}=lastProgressRead;
+  const cached=currentProject({...previous,current_production:previous.current_production&&{
+   ...previous.current_production,display_only:true,resource_open:null
+  }});
+  cached.append(el('p','上次核对时间 '+collectionClock.format(observedAt),'status-note'));
+  sections.push(cached);
+ }
+ const groupsReady=Array.isArray(groups?.items)&&['live','partial'].includes(groups.sync_state);
+ if(groupsReady||lastGroupRead){
+  if(groupsReady)lastGroupRead={groups,observedAt:Date.now()};
+  const shown=groupsReady?groups:lastGroupRead.groups;
+  const section=progressSection('本地资料批次');
+  if(!groupsReady)section.append(el('p','上次核对时间 '+collectionClock.format(lastGroupRead.observedAt),'status-note'));
+  const finished=el('details',null,'progress-section');
+  finished.append(el('summary','已处理的批次'));
+  for(const report of shown.items){
+   if(acquisitionGroupId.test(report?.group_id||'')&&Array.isArray(report.items)){
+    const current=renderAcquisitionGroup(groupsReady?report:{...report,next_group_eligible:false});
+    (report.processing_round_status==='finished'?finished:section).append(current);
+   }
+  }
+  if(section.children.length===1&&groupsReady&&groups.sync_state==='live')section.append(el('p','暂无已登记的在办批次。','status-note'));
+  if(finished.children.length>1)section.append(finished);
+  sections.push(section);
+ }
  if(local)sections.push(localProjects(summaryReady?summary:null,projects));
- if(discovery)sections.push(collectionStatus(discovery));
- const preservation=preservationStatus(summaryReady?summary.local_preservation:null,cleanup);
- if(preservation.children.length>1)sections.push(preservation);
- const partial=reads.some(reply=>reply.status==='rejected')||!local||!summaryReady||summary?.sync_state==='partial'||projects?.sync_state==='partial';
+ const partial=reads.some(reply=>reply.status==='rejected')||!local||!summaryReady
+  ||!groupsReady||summary?.sync_state==='partial'||projects?.sync_state==='partial'||groups?.sync_state==='partial';
  if(partial)sections.unshift(retryNotice(sections.length?'部分记录暂不可核实。':'处理记录暂不可读。',()=>void localPanel()));
- box.replaceChildren(...sections,progress);
- await firstRead;
+ box.replaceChildren(...sections,maintenancePanel(reader));
+}
+async function cleanupPanel(){
+ const reader=readProductionPanel('资料与空间'),box=$('workspace-body');
+ const reads=await Promise.allSettled(['/api/local-status','/api/cleanup-readiness']
+  .map(path=>api(path,undefined,{signal:reader.signal})));
+ if(!canRenderProduction(reader))return;
+ const [summary,cleanup]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
+ const notices=summary?.sync_state==='live'&&cleanup?.sync_state==='live'?[]:
+  [retryNotice('部分空间记录暂无法核实。',()=>void cleanupPanel())];
+ box.replaceChildren(...notices,...preservationStatus(summary?.local_preservation,cleanup));
 }
 let lastTextbookPage;
-function renderTextbookPage(box,data){
+const textbookScopes=[
+ ['','所有可读范围'],['complete','完整课程'],['support_missing','配套待补'],
+ ['core_missing','核心待补'],['historical_readable','历史教材']
+];
+const readingPositionKey='wa-v4-textbook-position';
+function lastBookPosition(){
+ try{
+  const saved=JSON.parse(localStorage.getItem(readingPositionKey));
+  return webBookId.test(saved?.book||'')&&webBookId.test(saved.edition||'')&&
+   /^textbook-section-\d+$/.test(saved.section||'')&&typeof saved.title==='string'?saved:null;
+ }catch{return null;}
+}
+function textbookInline(parent,parts,book,edition){
+ for(const part of parts||[]){
+  if(!part||typeof part.text!=='string')continue;
+  let node;
+  if(part.kind==='strong'||part.kind==='code')node=el(part.kind,part.text);
+  else if(part.kind==='image'&&/^\/api\/textbook\/asset\?book=[a-f0-9]{64}&edition=[a-f0-9]{64}&asset=[a-f0-9]{64}$/.test(part.target||'')){
+   node=el('img',null);
+   node.alt=part.text;
+   node.src=part.target;
+   node.loading='lazy';
+  }else if(part.kind==='companion'&&webBookId.test(part.target||'')){
+   node=bookLink(book,part.text);
+   node.href+='&edition='+edition+'&companion='+part.target;
+  }else if(['link','download'].includes(part.kind)&&typeof part.target==='string'){
+   const local=/^\/api\/textbook\/asset\?book=[a-f0-9]{64}&edition=[a-f0-9]{64}&asset=[a-f0-9]{64}$/.test(part.target);
+   let external=null;
+   try{external=new URL(part.target);}catch{}
+   if(local||external?.protocol==='https:'&&!external.username&&!external.password){
+    node=el('a',part.text);
+    node.href=part.target;
+    if(part.kind==='download')node.download=part.text;
+    else if(!local){node.target='_blank';node.rel='noopener noreferrer';}
+   }
+  }
+  parent.append(node||el('span',part.text+(part.kind==='desktop_only'?'（在 Obsidian 使用）':'')));
+ }
+}
+function drawWebBook(container,report,book){
+ const edition=report.edition_sha256;
+ const lecture=el('article',null,'reading textbook-reader');
+ const outline=el('nav',null,'article-outline');
+ outline.setAttribute('aria-label','教材目录');
+ const fill=(node,parts)=>{textbookInline(node,parts,book,edition);return node;};
+ for(const block of report.blocks){
+  if(!block||typeof block!=='object')continue;
+  let node;
+  if(block.kind==='heading'){
+   const level=Math.max(2,Math.min(6,Number(block.level)+1||2));
+   node=fill(el('h'+level,null),block.parts);
+   node.id='textbook-section-'+lecture.children.length;
+   node.tabIndex=-1;
+   if(level<=4){
+    const anchor=el('a',null);fill(anchor,(block.parts||[]).map(part=>({...part,kind:'text'})));
+    anchor.href='#'+node.id;
+    anchor.addEventListener('click',event=>{event.preventDefault();node.focus();});
+    outline.append(anchor);
+   }
+  }else if(block.kind==='image'){
+   node=fill(el('figure',null),[block]);
+  }else if(block.kind==='list'&&Array.isArray(block.items)){
+   node=el(block.ordered?'ol':'ul',null);
+   for(const row of block.items)node.append(fill(el('li',null),row));
+  }else if(block.kind==='code_block'&&typeof block.text==='string'){
+   node=el('pre',null);node.append(el('code',block.text));
+  }else if(block.kind==='table'&&Array.isArray(block.head)&&Array.isArray(block.rows)){
+   node=el('div',null,'textbook-table');
+   const table=el('table',null),head=el('thead',null),body=el('tbody',null),row=el('tr',null);
+   for(const cell of block.head){
+    const heading=fill(el('th',null),cell);heading.scope='col';row.append(heading);
+   }
+   head.append(row);
+   for(const values of block.rows){
+    const line=el('tr',null);
+    for(const cell of values)line.append(fill(el('td',null),cell));
+    body.append(line);
+   }
+   table.append(head,body);node.append(table);
+   node.tabIndex=0;node.setAttribute('aria-label','可横向滚动的教材表格');
+  }else if(['paragraph','quote'].includes(block.kind)){
+   node=fill(el(block.kind==='quote'?'blockquote':'p',null),block.parts);
+  }
+  if(node)lecture.append(node);
+ }
+ if(outline.children.length)lecture.prepend(outline);
+ container.append(lecture);
+ return lecture;
+}
+async function webTextbookPanel(params){
+ const reader=readProductionPanel('我的教材'),box=$('workspace-body'),book=params.get('book');
+ const companion=params.get('companion'),edition=params.get('edition');
+ const thisBook=new URLSearchParams({book});
+ if(companion){thisBook.set('companion',companion);thisBook.set('edition',edition);}
+ const back=el('a','返回教材库','detail-link');back.href='/?panel=textbooks';
+ try{
+  const data=await api('/api/textbook/content?'+thisBook,undefined,{signal:reader.signal});
+  if(!canRenderProduction(reader))return;
+  if(!webBookId.test(data?.edition_sha256||'')||typeof data.title!=='string'||!Array.isArray(data.blocks))throw new Error('Invalid textbook');
+  $('workspace-title').textContent=data.title;
+  document.title='Worldanalysis · '+data.title;
+  const actions=el('div',null,'project-actions');
+  actions.append(back);
+  if(companion)actions.append(bookLink(book,'返回'+data.textbook_title));
+  const native=textbook({obsidian_href:data.obsidian_href});
+  if(native)actions.append(native);
+  box.replaceChildren(actions);
+  const lecture=drawWebBook(box,data,book);
+  if(!companion){
+   const headings=[...lecture.querySelectorAll('[id^="textbook-section-"]')];
+   let furthest=0,chosen;
+   lecture.addEventListener('focusin',event=>{
+    if(headings.includes(event.target))chosen=event.target;
+   });
+   const reach=new IntersectionObserver(entries=>{
+    for(const entry of entries)if(entry.isIntersecting)furthest=Math.max(furthest,headings.indexOf(entry.target));
+   },{rootMargin:'0px 0px -55% 0px'});
+   headings.forEach(heading=>reach.observe(heading));
+   const previous=lastBookPosition();
+   if(params.get('resume')==='1'&&previous?.book===book&&previous.edition===data.edition_sha256){
+    document.getElementById(previous.section)?.focus();
+   }
+   window.addEventListener('pagehide',()=>{
+    reach.disconnect();
+    const section=chosen||headings[furthest];
+    if(section)try{
+     localStorage.setItem(readingPositionKey,JSON.stringify({
+      book,edition:data.edition_sha256,title:data.title,section:section.id
+     }));
+    }catch{}
+   },{once:true});
+  }
+ }catch{
+  if(canRenderProduction(reader))box.replaceChildren(back,retryNotice('同版教材或配套资料暂不可读。',()=>void webTextbookPanel(params)));
+ }
+}
+function textbookPath(page,filters){
+ const values=new URLSearchParams({page});
+ for(const [key,value] of Object.entries(filters))if(value)values.set(key,value);
+ return '/api/textbooks?'+values;
+}
+function renderTextbookPage(box,data,{filters,retry,onPage}){
  box.replaceChildren();
  if(!textbookPageAvailable(data)){
-  box.append(retryNotice('教材记录暂不可读。',()=>void textbookPanel()));
+  box.append(retryNotice('教材记录暂不可读。',retry));
   return;
  }
- lastTextbookPage=data;
- if(data.sync_state==='partial')box.append(retryNotice('部分教材记录待核实。',()=>void textbookPanel()));
+ if(data.sync_state==='partial'){
+  const date=Date.parse(data.history_observed_at);
+  box.append(retryNotice(Number.isFinite(date)?'部分历史教材显示上次核对的记录（'+collectionClock.format(date)+'）。':
+   '部分教材记录待核实。',retry));
+ }
  const overviews=el('div',null,'project-actions');
  const sources=Array.isArray(data.overviews)?data.overviews:[];
  for(const overview of sources){
@@ -316,26 +567,85 @@ function renderTextbookPage(box,data){
   if(link)overviews.append(link);
  }
  if(overviews.children.length)box.append(overviews);
- if(data.count){
+ if(data.items.length||data.display_only){
   const list=el('div',null,'local-project-list');box.append(list);
-  localPage(list,data,'/api/textbooks',result=>renderTextbookPage(box,result));
+  localPage(list,data,page=>textbookPath(page,filters),onPage);
  }
- else if(data.display_only)box.append(textbookReadNotice(data,()=>void textbookPanel()));
- else if(data.sync_state==='live')box.append(el('p','暂无可打开的教材。','status-note'));
+ else if(data.sync_state==='live')box.append(el('p',Object.values(filters).some(Boolean)?
+  '没有符合条件的教材。':'暂无可打开的教材。','status-note'));
 }
 async function textbookPanel(){
- const reader=readProductionPanel('我的教材'),box=$('local-body');
- try{
-  const data=await api('/api/textbooks?page=1',undefined,{signal:reader.signal});
-  if(!canRenderProduction(reader))return;
-  renderTextbookPage(box,textbookPageAvailable(data)?data:readonlyTextbookPage(lastTextbookPage));
- }catch{
-  if(canRenderProduction(reader))renderTextbookPage(box,readonlyTextbookPage(lastTextbookPage));
+ const params=new URLSearchParams(location.search);
+ if(webBookId.test(params.get('book')||''))return webTextbookPanel(params);
+ const reader=readProductionPanel('我的教材'),box=$('workspace-body');
+ const fields=el('form',null,'textbook-filters');
+ fields.setAttribute('role','search');
+ function withLabel(label,input,id){
+  const field=el('div',null,'textbook-filter');
+  input.id=id;
+  const name=el('label',label);name.htmlFor=id;
+  field.append(name,input);
+  return field;
  }
+ const query=el('input');query.type='search';query.maxLength=200;query.value='';
+ const scope=el('select');
+ for(const [value,label] of textbookScopes){const choice=el('option',label);choice.value=value;scope.append(choice);}
+ scope.value='';
+ const topic=el('select');
+ const topicDefault=el('option','全部主题');topicDefault.value='';topic.append(topicDefault);topic.value='';
+ const submit=button('搜索教材','primary');submit.type='submit';
+ fields.append(withLabel('教材标题',query,'textbook-search'),withLabel('可读范围',scope,'textbook-scope'),
+  withLabel('主题',topic,'textbook-topic'),submit);
+ const results=el('div');
+ const previous=lastBookPosition();
+ const resume=previous?bookLink(previous.book,'继续阅读 · '+previous.title):null;
+ if(resume)resume.href+='&resume=1';
+ box.replaceChildren(...[resume,fields,results].filter(Boolean));
+ let sequence=0,request,filterKey,visiblePage=1;
+ async function search(page=1){
+  request?.abort();
+  request=new AbortController();
+  const resultSignal=request.signal,token=++sequence;
+  const filters={q:query.value.trim(),scope:scope.value,topic:topic.value};
+  const path=textbookPath(page,filters);
+  const filterSignature=textbookPath(1,filters);
+  if(filterSignature!==filterKey){
+   results.replaceChildren(el('p','正在搜索教材…','status-note'));
+   filterKey=filterSignature;
+  }
+  function render(data){
+   if(!canRenderProduction(reader)||token!==sequence)return;
+   if(textbookPageAvailable(data)){
+    visiblePage=Number.isSafeInteger(data.page)?data.page:page;
+    lastTextbookPage={filterKey,data};
+   }
+   renderTextbookPage(results,data,{
+    filters,retry:()=>void search(visiblePage),onPage:render
+   });
+  }
+  const fallback=()=>filterKey===lastTextbookPage?.filterKey?readonlyTextbookPage(lastTextbookPage.data):null;
+  try{
+   const data=await api(path,undefined,{signal:resultSignal});
+   if(!canRenderProduction(reader)||token!==sequence)return;
+   if(Array.isArray(data?.topics)){
+    const options=data.topics.filter(row=>typeof row?.value==='string'&&typeof row.label==='string').map(row=>{
+     const item=el('option',row.label);item.value=row.value;return item;
+    });
+    topic.replaceChildren(topicDefault,...options);
+    topic.value=filters.topic;
+   }
+   render(textbookPageAvailable(data)?data:fallback());
+  }catch{
+   if(canRenderProduction(reader)&&token===sequence)render(fallback());
+  }
+ }
+ reader.signal.addEventListener('abort',()=>request?.abort(),{once:true});
+ fields.addEventListener('submit',event=>{event.preventDefault();void search();});
+ await search();
 }
-function localPage(area,page,endpoint='/api/local-projects',onPage){
+function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,onPage){
  const body=el('div',null),controls=el('div',null,'actions local-project-controls');
- const signal=productionReader?.signal;
+ const reader=productionReader,signal=reader?.signal;
  let request=0;
  function draw(p,i){
   const notices=el('div');
@@ -344,41 +654,47 @@ function localPage(area,page,endpoint='/api/local-projects',onPage){
    const detail=el('details',null,'local-project'),state=projectStatus(x);
    const heading=el('summary',null);
    heading.append(el('span',x.title||'本地项目','local-project-title'));
+   if(x.display_only&&!p.display_only)heading.append(el('span','上次核对','local-project-state'));
    if(state)heading.append(el('span',state,'local-project-state'));
    detail.append(heading,projectState(x,false,state));return detail;
   }));
   const prev=button('上一页'),next=button('下一页');
-  prev.disabled=i<=1;next.disabled=i*16>=p.count;
+  const count=p.count??p.visible_count;
+  prev.disabled=i<=1;next.disabled=!counted(count)||i*16>=count;
   async function load(j){
    const k=++request;
    notices.replaceChildren();prev.disabled=next.disabled=true;
    try{
-    const result=await api(endpoint+'?page='+j,undefined,{signal});
-    if(!(endpoint==='/api/textbooks'?textbookPageAvailable(result):projectPageAvailable(result)))throw new Error();
-    if(k===request&&area.isConnected&&!signal?.aborted&&$('local-status').open){
+    const result=await api(pathForPage(j),undefined,{signal});
+    if(!(onPage?textbookPageAvailable(result):projectPageAvailable(result)))throw new Error();
+    if(k===request&&area.isConnected&&canRenderProduction(reader)){
      if(onPage)onPage({...result,page:j});else draw(result,j);
     }
    }catch{
-    if(k!==request||!area.isConnected||signal?.aborted||!$('local-status').open)return;
-    if(endpoint==='/api/textbooks'&&readonlyTextbookPage(p)){
+    if(k!==request||!area.isConnected||!canRenderProduction(reader))return;
+    if(onPage&&readonlyTextbookPage(p)){
      const previous={...readonlyTextbookPage(p),page:i};
      if(onPage)onPage(previous);else draw(previous,i);
      return;
     }
-    prev.disabled=i<=1;next.disabled=i*16>=p.count;
+    prev.disabled=i<=1;next.disabled=!counted(count)||i*16>=count;
     notices.replaceChildren(retryNotice('这一页暂不可读。',()=>void load(j)));
    }
   }
   if(p.display_only)notices.append(textbookReadNotice(p,()=>void load(i)));
   prev.addEventListener('click',()=>void load(i-1));next.addEventListener('click',()=>void load(i+1));
-  if(p.count>16||i>1)controls.replaceChildren(prev,el('span','第 '+i+' 页','muted'),next);
+  if(count>16||i>1)controls.replaceChildren(prev,el('span','第 '+i+' 页','muted'),next);
   else controls.replaceChildren();
  }
  area.append(body,controls);draw(page,Number.isSafeInteger(page.page)&&page.page>0?page.page:1);
 }
 let reviewSeq=0;
-let locallyChosenTransferOrder=false;
-$('mode').addEventListener('change',()=>{locallyChosenTransferOrder=true;});
+function rememberAcquisition(kind,id){
+ const query=new URLSearchParams(location.search);
+ for(const key of ['panel','batch','group'])query.delete(key);
+ query.set(kind,id);
+ history.replaceState(history.state,'',location.pathname+'?'+query);
+}
 function awaitingStrictDelivery(result){
  return result.state==='execution_response_received'&&result.order_mode==='strict'
   &&Number.isInteger(result.active_item_rank)&&result.active_item_rank>=1&&result.active_item_rank<=result.item_count
@@ -420,6 +736,50 @@ function batchEvent(label,value){
  time.setAttribute('datetime',value);
  return time;
 }
+const roundOutcomeLabels={
+ complete_textbook:'完整教材',received_scope_textbook:'收到范围教材',
+ resource_note:'资料说明',resource_archive:'资源留档'
+};
+const roundGapLabels={
+ transport_incomplete:'资料尚未完整实收',
+ received_content_unresolved:'已收到的资料仍需修复或复验',
+ source_insufficient:'原资料未提供全部课程内容'
+};
+const analysisOfferLabels={
+ reserved:'分析接续等待确认',
+ queued:'已安排分析，等待领取',
+ failed_known_no_effect:'本次安排未送达，等待恢复',
+ queue_result_unknown:'上次安排结果待核对，保留原记录',
+ consumer_ack:'已收到安排，等待正式领取',
+ model_mismatch:'分析设置待核对',
+ claimed:'分析已领取',
+ work_started:'分析已开始',
+ work_needs_review:'分析中断，等待核对',
+ first_artifact:'已生成首份分析材料'
+};
+function appendRoundStatus(item,project){
+ if(Object.hasOwn(roundGapLabels,project.gap_reason)){
+  item.append(el('p',roundGapLabels[project.gap_reason],'status-note'));
+ }
+ const offer=project.analysis_offer;
+ if(project.processing_round_status!=='finished'&&Object.hasOwn(analysisOfferLabels,offer?.state)){
+  const label=analysisOfferLabels[offer.state];
+  const event=batchEvent(label,offer.first_artifact_at||offer.work_started_at||offer.claimed_at||offer.consumed_at||offer.queued_at);
+  item.append(event||el('p',label,'status-note'));
+ }
+ if(Array.isArray(project.gaps)&&project.gaps.length){
+  const gaps=el('ul',null,'round-gaps');
+  for(const gap of project.gaps){
+   if(!gap||typeof gap.item!=='string'||!gap.item.trim())continue;
+   const row=el('li',gap.item);
+   for(const key of ['learning_impact','next_step'])if(typeof gap[key]==='string'&&gap[key].trim()){
+    row.append(el('p',gap[key],'status-note'));
+   }
+   gaps.append(row);
+  }
+  if(gaps.children.length)item.append(gaps);
+ }
+}
 function renderBatchItems(container,result,expanded){
  if(!Array.isArray(result.batch_items)||!result.batch_items.length)return;
  const phases={
@@ -441,7 +801,8 @@ function renderBatchItems(container,result,expanded){
    project.phase==='delivered'&&!batchReader(project)?phases.reader_review:
    project.phase==='analysis'&&project.claimed_at?'已领取':
    Object.hasOwn(phases,project.phase)?phases[project.phase]:'待核实';
-  const details=[phase];
+  const finished=project.processing_round_status==='finished';
+  const details=[finished?roundOutcomeLabels[project.outcome_type]||'本轮已处理':phase];
   if(project.scope==='core_missing')details.push('核心待补');
   if(project.scope==='support_missing')details.push('配套待补');
   if(['download','partial','download_review'].includes(project.phase)){
@@ -449,11 +810,12 @@ function renderBatchItems(container,result,expanded){
    if(facts)details.push(facts);
   }
   item.append(el('p',details.join(' · '),'status-note'));
+  appendRoundStatus(item,project);
   const events=[batchEvent('领取',project.claimed_at)];
   if(project.phase==='intake')events.push(batchEvent('实收登记',project.intake_at));
-  if(project.phase==='awaiting_originals'){
+  if(project.phase==='awaiting_originals'&&!finished){
    events.push(batchEvent('待原件登记',project.phase_updated_at));
-   item.append(el('p','取得同版原件后继续。','status-note'));
+   item.append(el('p','如取得同版原件，可补充到此项目。','status-note'));
   }
   for(const event of events)if(event)item.append(event);
   if(project.phase==='waiting'&&project.source_preflight){
@@ -467,6 +829,8 @@ function renderBatchItems(container,result,expanded){
    item.append(el('p','原件待核实','status-note'));
   }
   if(project.phase==='delivered'&&batchReader(project)){
+   const browser=bookLink(project.web_book_id);
+   if(browser)item.append(browser);
    item.append(textbookLaunch('用 Obsidian 打开教材',{request_id:result.request_id,item_rank:project.item_rank}));
   }
   if(project.resource_entry===true&&['resource_archived','awaiting_originals'].includes(project.phase)&&result.open_folder_available===true){
@@ -506,8 +870,14 @@ function renderTransferRequest(container, result, reload){
    const resource=project?.phase==='resource_archived'&&project.resource_entry===true;
    return (readable||resource)&&project.download_complete===true&&!project.files_needing_review&&counted(project.folders?.source?.files);
   });
-  container.replaceChildren(el('p',verified?'原申请项目均已正式交付。':'原批次已完成交付，部分文件待核实。','status-note'));
-  if(verified)container.append(el('p','实收原件 '+fmt(projects.reduce((n,project)=>n+project.folders.source.files,0))+' 件','status-note'));
+  container.replaceChildren(el('p',verified?'本轮已处理 '+fmt(projects.length)+' 项。':'原批次已有交付记录，部分文件待核实。','status-note'));
+  if(verified){
+   const full=projects.filter(project=>project.phase==='delivered'&&project.scope==='complete').length;
+   const scoped=projects.filter(project=>project.phase==='delivered'&&['core_missing','support_missing'].includes(project.scope)).length;
+   const archives=projects.filter(project=>project.phase==='resource_archived').length;
+   container.append(factTable([['完整教材',fmt(full)],['收到范围教材',fmt(scoped)],['资源说明或留档',fmt(archives)]]));
+   container.append(el('p','实收原件 '+fmt(projects.reduce((n,project)=>n+project.folders.source.files,0))+' 件','status-note'));
+  }
   renderBatchItems(container,result,expanded);
   return;
  }
@@ -516,11 +886,11 @@ function renderTransferRequest(container, result, reload){
  const formChecks=result.scope_blockers?.share_form_unverified;
  const scopeProgress=result.scope_progress;
  const states={
-  await_dsh_scope:'申请已保存，等待送达专用 DSH。',
+  await_dsh_scope:'申请已保存，等待核对。',
   scope_submission_incomplete:'申请已保存，核对任务待恢复。',
-  notification_accepted:'核对任务已送达专用 DSH，等待结果回传。',
-  reconcile_required:'通知结果待对账。请核对专用 DSH 的原任务。',
-  scope_response_received:'已收到 DSH 核对结果，请在本机核对并确认。',
+  notification_accepted:'已安排办理，等待核对结果。',
+  reconcile_required:'上次操作结果还未确认，请检查原申请。',
+  scope_response_received:'资料范围已核对，请在本机确认。',
   scope_response_expired:'本次范围核对已过期。',
   scope_needs_followup:unavailableTool?'专用 DSH 暂时无法使用提取码工具。重开专用 DSH 后继续核对原申请。':
    formChecks?formChecks+' 项分享已打开，提取码表单待核对。':
@@ -533,7 +903,7 @@ function renderTransferRequest(container, result, reload){
    accessCodes?accessCodes+' 项分享需要提取码，等待 DSH 核对。':'资料范围尚未核实，请查看 DSH 的核对结果。',
   authorized_for_dsh:'已确认，等待正式任务派发。',
   project_folder_authorized:'已确认母文件夹，等待正式任务派发。',
-  execution_notification_accepted:'正式任务已送达专用 DSH，等待实际转存结果。',
+  execution_notification_accepted:'已开始办理，等待转存结果。',
   execution_blocked_before_save:'专用 DSH 的正式执行入口待恢复，本项未发起转存。',
   execution_scope_blocked:'本项在转存前校验时停止，未发起转存。请沿原任务核对。',
   execution_reconcile_required:'正式任务结果待对账，请沿原操作核实。',
@@ -598,7 +968,7 @@ function renderTransferRequest(container, result, reload){
   authorized_for_dsh:['dispatch','交给专用 DSH'],
   project_folder_authorized:['project_folder_dispatch','交给专用 DSH']
  };
- const next=result.scope_reconcile_available?['reconcile_readback','核对原任务回执']:
+ const next=result.scope_reconcile_available?['reconcile_readback','检查上次操作结果']:
   result.scope_project_folder_reviewable?['project_folder_approve','打开本机确认窗口']:
  result.scope_project_folder_available?['project_folder_readback',scopeProgress?.target_listing_unconfirmed?'继续核对接收目录':result.scope_project_folder_refresh?'更新母文件夹核对':'核对项目母文件夹']:
   result.scope_can_continue?['continue_readback','继续核对原申请']:localSteps[result.state];
@@ -635,7 +1005,9 @@ function renderTransferRequest(container, result, reload){
     copy.textContent='已复制确认命令';
    }catch{copy.textContent='未能复制，请从本机查看待确认交接';}
   });
-  container.append(copy);
+  const maintenance=el('details',null,'maintenance-details');
+  maintenance.append(el('summary','需要在本机完成确认'),copy);
+  container.append(maintenance);
  }
  container.append(actionError);
 }
@@ -652,14 +1024,27 @@ const acquisitionItemStates={
 };
 function renderAcquisitionGroup(report){
  const downloadPaused=report.state==='downloads_pending'&&report.items.some(item=>item.state==='transferred'&&item.continuation_paused===true);
- const section=progressSection(downloadPaused?'本组下载已暂停':Object.hasOwn(acquisitionGroupStates,report.state)?acquisitionGroupStates[report.state]:'本组待核实');
- const counts=factTable([['已转存',report.transferred_count],['已实收',report.received_count],['已交付',report.delivered_count]]);
+ const finished=report.processing_round_status==='finished';
+ const finishedCount=report.items.filter(item=>item.processing_round_status==='finished').length;
+ const title=finished?'本轮已处理 '+fmt(finishedCount)+' 项':report.processing_round_status==='repair_required'?
+  '本组需要修复':downloadPaused?'本组下载已暂停':acquisitionGroupStates[report.state]||'本组待核实';
+ const section=progressSection(title);
+ const counts=factTable([['已转存',report.transferred_count],['已实收',report.received_count],
+  ['正式交付',report.delivered_count]]);
  if(counts.children.length)section.append(counts);
+ if(report.next_group_eligible===true){
+  const next=el('a','下一组可继续，从转存清单查看','detail-link');
+  next.href='/?panel=transfer';
+  section.append(next);
+ }
  const list=el('ol',null,'queued-review');
  for(const [index,entry] of report.items.entries()){
   const row=el('li');
-  const status=entry.continuation_paused===true?'接续已暂停':Object.hasOwn(acquisitionItemStates,entry.state)?acquisitionItemStates[entry.state]:'待核实';
+  const status=entry.continuation_paused===true?'接续已暂停':entry.processing_round_status==='finished'?
+   roundOutcomeLabels[entry.outcome_type]||'本轮已处理':entry.processing_round_status==='repair_required'?
+    '需要修复':acquisitionItemStates[entry.state]||'待核实';
   row.append(el('strong',entry.title||'第 '+(index+1)+' 项'),el('p',status,'status-note'));
+  appendRoundStatus(row,entry);
   if(/^transfer-[a-f0-9]{40}$/.test(entry.request_id||'')){
    const link=el('a','查看此项进度','detail-link');
    link.href='/?batch='+entry.request_id;
@@ -682,7 +1067,7 @@ async function acquisitionGroupPanel(groupId, initial){
  $('preconfirmation-title').textContent='本组进度';
  box.replaceChildren(note,display,operations);
  openDialog('preconfirmation');
- let timer,last=initial;
+ let timer,last=initial,observedAt=initial?Date.now():null;
  const controller=new AbortController();
  $('preconfirmation').addEventListener('close',()=>{clearTimeout(timer);controller.abort();},{once:true});
  if(last)display.replaceChildren(renderAcquisitionGroup(last));
@@ -697,15 +1082,17 @@ async function acquisitionGroupPanel(groupId, initial){
    if(!current())return;
    if(report.group_id!==groupId||!Array.isArray(report.items))throw new Error('Unexpected group');
    last=report;
+   observedAt=Date.now();
    note.textContent='';
    display.replaceChildren(renderAcquisitionGroup(report));
   }catch{
    if(!current())return;
-   note.textContent=last?'本组进度暂不可读，仍显示上次读回的记录。':'本组进度暂不可读，请重试。';
+   note.textContent=last?'本组进度暂不可读。以下是 '+collectionClock.format(observedAt)+' 的记录。':
+    '本组进度暂不可读，请重试。';
   }finally{
    if(current()){
     refresh.disabled=false;
-    if(last?.state!=='projects_delivered')timer=setTimeout(read,4000);
+    if(last?.processing_round_status!=='finished'&&last?.state!=='projects_delivered')timer=setTimeout(read,4000);
    }
   }
  }
@@ -722,7 +1109,8 @@ async function preconfirmPanel(savedRequest){
   box.replaceChildren();
   if(!savedRequest&&!status.ordered_items.length){box.append(el('p','先选择要转存的资料。','status-note'));return;}
 
-  const order=progressSection('转存顺序'),items=el('ol',null,'queued-review');
+  const order=progressSection('本次按清单顺序办理'),items=el('ol',null,'queued-review');
+  const orderedRows=[];
   for(const p of status.ordered_items){
    const item=el('li',null);
    item.append(el('span',p.title||'待核对的资料'));
@@ -730,6 +1118,7 @@ async function preconfirmPanel(savedRequest){
     p.reasons?.includes('SOURCE_SCOPE_AND_TOTAL_BYTES_UNVERIFIED')?'资料范围待核实':'';
    if(reason)item.append(el('p',reason,'queued-review-note'));
    items.append(item);
+   orderedRows.push(item);
   }
   order.append(items);
 
@@ -739,22 +1128,47 @@ async function preconfirmPanel(savedRequest){
   }
   const state=el('div');
   const readNotice=el('p',null,'status-note notice');readNotice.setAttribute('role','status');readNotice.hidden=true;
-  let checkedMode=$('mode').value;
-  let recoverOrder=!savedRequest&&!locallyChosenTransferOrder;
   const selectable=p=>!p.reasons?.includes('STALE_VERSION')&&!p.reasons?.includes('NOT_ELIGIBLE_OR_PRIOR_RESERVATION');
   const available=status.request_available&&status.ordered_items.length<=status.maximum_request_items
     &&status.ordered_items.every(selectable);
-  const savedGroup=acquisitionGroupId.test(status.saved_group_id||'')?status.saved_group_id:null;
-  const groupItems=status.maximum_group_items===2?status.ordered_items.slice(0,2):[];
-  const groupAvailable=savedGroup||status.request_available&&groupItems.length>0&&groupItems.every(selectable);
+  let savedGroup=acquisitionGroupId.test(status.saved_group_id||'')?status.saved_group_id:null;
+  const groupItems=Number.isSafeInteger(status.maximum_group_items)&&status.maximum_group_items>0
+   ?status.ordered_items.slice(0,status.maximum_group_items):[];
+  const groupAvailable=status.request_available&&groupItems.length>0&&groupItems.every(selectable);
+  const strategyRow=el('div',null,'queue-actions');
+  const strategy=el('select');
+  strategy.id='acquisition-strategy';
+  const strategyLabel=el('label','办理范围');
+  strategyLabel.htmlFor=strategy.id;
+  const groupedOption=el('option','先办理清单前 '+groupItems.length+' 项');
+  groupedOption.value='grouped';groupedOption.disabled=!groupAvailable;
+  const allOption=el('option','办理清单全部 '+status.ordered_items.length+' 项');
+  allOption.value='all';allOption.disabled=!available;
+  strategy.append(groupedOption,allOption);
+  strategy.value=groupAvailable?'grouped':'all';
+  strategyRow.append(strategyLabel,strategy);
+  strategyRow.hidden=Boolean(savedRequest||savedGroup)||!groupAvailable||!available||groupItems.length===status.ordered_items.length;
+  const plan=el('p',null,'status-note');
   const confirm=el('button','保存并制作教材','primary');confirm.type='button';confirm.disabled=!available;
   confirm.hidden=Boolean(savedRequest);
-  const group=button(savedGroup?'查看本组进度':'先转存本组，再下载','quiet-button');
-  group.disabled=!groupAvailable;
-  group.hidden=Boolean(savedRequest)||!groupItems.length;
   const refresh=el('button','刷新核对状态','quiet-button');
   refresh.type='button';refresh.hidden=!savedRequest;
   let statusTimer,statusRead=0,requestId=savedRequest,shownStatus,deliveryRank,deliveryDeadline;
+  let submitting=false,outcomeUnknown=false,resumable=false;
+  let recoveryChecked=!status.recovery_available||Boolean(savedGroup||savedRequest);
+  function updatePlan(){
+   const grouped=Boolean(savedGroup)||strategy.value==='grouped';
+   const leave=grouped?status.ordered_items.length-groupItems.length:0;
+   for(const [index,item] of orderedRows.entries())item.hidden=grouped&&index>=groupItems.length;
+   plan.textContent=grouped?'本组办理清单前 '+groupItems.length+' 项。'+(leave?'其他资料留在清单。':''):
+    '本次办理清单全部 '+status.ordered_items.length+' 项。';
+   plan.hidden=Boolean(savedRequest||requestId);
+   strategy.disabled=submitting||outcomeUnknown||Boolean(savedGroup||requestId)||!recoveryChecked;
+   confirm.textContent=resumable?'恢复原申请':savedGroup?'查看本组进度':'保存并制作教材';
+   confirm.disabled=submitting||outcomeUnknown||!recoveryChecked||(!resumable&&!savedGroup&&(grouped?!groupAvailable:!available));
+  }
+  strategy.addEventListener('change',updatePlan);
+  updatePlan();
   const controller=new AbortController();
   $('preconfirmation').addEventListener('close',()=>{clearTimeout(statusTimer);controller.abort();},{once:true});
   function showReadError(){
@@ -769,8 +1183,17 @@ async function preconfirmPanel(savedRequest){
    clearTimeout(statusTimer);
    if(k!==reviewSeq||!$('preconfirmation').open)return;
    const read=++statusRead;
-   const query=requestId?'request_id='+encodeURIComponent(requestId):
-    'order_mode='+encodeURIComponent(recoverOrder?'recover':checkedMode);
+   if(outcomeUnknown){
+    const fresh=await api('/api/preconfirmation',undefined,{signal:controller.signal});
+    if(read!==statusRead||k!==reviewSeq||!$('preconfirmation').open)return;
+    if(fresh.draft_revision!==status.draft_revision||fresh.snapshot_id!==status.snapshot_id)throw new Error('Draft changed');
+    if(acquisitionGroupId.test(fresh.saved_group_id||'')){
+     savedGroup=fresh.saved_group_id;
+     rememberAcquisition('group',savedGroup);
+     return acquisitionGroupPanel(savedGroup);
+    }
+   }
+   const query=requestId?'request_id='+encodeURIComponent(requestId):'order_mode=recover';
    let reply;
    try{
     reply=await api('/api/confirm?'+query,undefined,{signal:controller.signal});
@@ -780,6 +1203,7 @@ async function preconfirmPanel(savedRequest){
    }
    if(read!==statusRead||k!==reviewSeq||!$('preconfirmation').open)return;
    if(!reply||typeof reply!=='object'||(requestId&&reply.request_id!==requestId))throw new Error('Unexpected batch');
+   recoveryChecked=true;
    readNotice.hidden=true;
    state.classList.remove('batch-stale');
    if(reply.request_id){
@@ -788,16 +1212,17 @@ async function preconfirmPanel(savedRequest){
      state.replaceChildren(el('p','清单已变更，请重新打开转存页面。','status-note'));
      return reply;
     }
-    if(recoverOrder&&['strict','ready_ordered'].includes(reply.order_mode)){
-     checkedMode=reply.order_mode;$('mode').value=checkedMode;recoverOrder=false;
-    }
     requestId=reply.request_id;
+    if(outcomeUnknown)rememberAcquisition('batch',requestId);
+    outcomeUnknown=false;
     const current=JSON.stringify(reply,(key,value)=>key==='free_bytes'?undefined:value);
     if(current!==shownStatus){
      renderTransferRequest(state,reply,refreshStatus);
      shownStatus=current;
     }
-    confirm.hidden=Boolean(savedRequest)||reply.state!=='scope_submission_incomplete';
+    resumable=!savedRequest&&reply.order_mode==='strict'&&reply.state==='scope_submission_incomplete';
+    confirm.hidden=!resumable;
+    strategyRow.hidden=true;
     refresh.hidden=false;
     const waiting=awaitingStrictDelivery(reply);
     if(waiting&&deliveryRank!==reply.active_item_rank){
@@ -812,6 +1237,11 @@ async function preconfirmPanel(savedRequest){
      statusTimer=setTimeout(()=>void refreshStatus().catch(showReadError),delay);
     }
    }
+   if(outcomeUnknown&&!reply.request_id){
+    readNotice.textContent='尚未查到此次提交结果。请继续检查原申请。';
+    readNotice.hidden=false;
+   }
+   updatePlan();
    return reply;
   }
   refresh.addEventListener('click',async()=>{
@@ -820,59 +1250,55 @@ async function preconfirmPanel(savedRequest){
    catch{showReadError();}
    finally{refresh.disabled=false;}
   });
-  if(!savedRequest&&status.ordered_items.length>status.maximum_request_items){
+  if(!savedRequest&&!groupAvailable&&!savedGroup&&status.ordered_items.length>status.maximum_request_items){
    state.append(el('p','每次最多核对 '+fmt(status.maximum_request_items)+' 项。','status-note'));
   }
   confirm.addEventListener('click',async()=>{
-   confirm.disabled=true;group.disabled=true;
+   if(confirm.disabled)return;
+   if(savedGroup){rememberAcquisition('group',savedGroup);await acquisitionGroupPanel(savedGroup);return;}
+   const grouped=!resumable&&strategy.value==='grouped';
+   submitting=true;
+   updatePlan();
    try{
-    recoverOrder=false;
     const saved=await api('/api/confirm',{
-     revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true
+     revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true,
+     ...(grouped?{grouped:true}:{})
     });
+    if(grouped){
+     if(!acquisitionGroupId.test(saved?.group_id||'')||!Array.isArray(saved.items))throw new Error('Missing group');
+     if(k===reviewSeq&&$('preconfirmation').open){
+      rememberAcquisition('group',saved.group_id);
+      await acquisitionGroupPanel(saved.group_id,saved);
+     }
+     return;
+    }
     if(!saved?.request_id)throw new Error('Missing batch');
+    if(resumable&&requestId!==saved.request_id)throw new Error('Unexpected batch');
     requestId=saved.request_id;
     confirm.hidden=true;
     refresh.hidden=false;
-    if(k===reviewSeq&&$('preconfirmation').open)await refreshStatus().catch(showReadError);
-   }catch(error){
     if(k===reviewSeq&&$('preconfirmation').open){
-     readNotice.textContent=selectionFailure(error);readNotice.hidden=false;
+     rememberAcquisition('batch',requestId);
+     await refreshStatus().catch(showReadError);
     }
-   }finally{confirm.disabled=!available;group.disabled=!groupAvailable;}
-  });
-  group.addEventListener('click',async()=>{
-   if(savedGroup){await acquisitionGroupPanel(savedGroup);return;}
-   confirm.disabled=true;group.disabled=true;
-   try{
-    const saved=await api('/api/confirm',{
-     revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true,grouped:true
-    });
-    if(!acquisitionGroupId.test(saved?.group_id||'')||!Array.isArray(saved.items))throw new Error('Missing group');
-    if(k===reviewSeq&&$('preconfirmation').open)await acquisitionGroupPanel(saved.group_id,saved);
    }catch(error){
     if(k===reviewSeq&&$('preconfirmation').open){
-     readNotice.textContent=selectionFailure(error);readNotice.hidden=false;
+     outcomeUnknown=!Number.isInteger(error.status)||error.status>=500;
+     readNotice.textContent=outcomeUnknown?'上次提交结果还未确认，请检查原申请。':selectionFailure(error);
+     readNotice.hidden=false;
+     refresh.hidden=!outcomeUnknown;
     }
    }finally{
-    confirm.disabled=!available;group.disabled=!groupAvailable;
+    submitting=false;
+    updatePlan();
    }
   });
   checks.append(readNotice,state,confirm,refresh);
-  if(!group.hidden){
-   const groupSelection=el('p',
-    '本组办理清单前 '+groupItems.length+' 项。'+(status.ordered_items.length>groupItems.length?'其他资料留在清单。':''),
-    'status-note');
-   checks.append(groupSelection,group);
-  }
-  if(!savedRequest)box.append(order);
+  if(!savedRequest)box.append(strategyRow,plan,order);
   box.append(checks);
-  if(status.recovery_available)await refreshStatus().catch(showReadError);
+  if(status.recovery_available&&!savedGroup)await refreshStatus().catch(showReadError);
  }catch{if(k===reviewSeq&&$('preconfirmation').open)box.replaceChildren(el('p','未能加载转存信息，请重试。','status-note notice'));}
 }
-$('local-open').addEventListener('click',()=>void localPanel());$('local-close').addEventListener('click',()=>closeDialog($('local-status')));
-$('local-status').addEventListener('close',()=>{if(!$('local-status').open)productionReader?.abort();});
-$('local-library-open').addEventListener('click',()=>void textbookPanel());
 $('preconfirm-open').addEventListener('click',()=>void preconfirmPanel());$('preconfirm-close').addEventListener('click',()=>closeDialog($('preconfirmation')));
 const savedAcquisition=new URLSearchParams(location.search);
 const savedBatchRequest=savedAcquisition.get('batch'),savedGroupRequest=savedAcquisition.get('group');

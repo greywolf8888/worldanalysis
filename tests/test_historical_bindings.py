@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools/course_production"))
 
 import history_inventory as history
+from library_quality import audit_row
 from project import put, read
 
 
@@ -27,7 +28,7 @@ class HistoricalBindings(unittest.TestCase):
         self.registered = patch.object(history, "registered_batches", side_effect=lambda _: iter(self.registry))
         self.registered.start()
         self.addCleanup(self.registered.stop)
-        self.edition = patch.object(history, "same_edition", side_effect=lambda package, _: self.editions[package])
+        self.edition = patch.object(history, "same_edition", side_effect=lambda package, _, current=None: self.editions[package])
         self.edition.start()
         self.addCleanup(self.edition.stop)
         self.scope = patch.object(history, "current_scope", return_value={"status": history.HISTORICAL_STATUS})
@@ -44,8 +45,8 @@ class HistoricalBindings(unittest.TestCase):
         return (category, self.workspace / f"{category}.json", {"projects": []},
                 self.workspace / "收件" / category, self.vault)
 
-    def add_course(self, title):
-        project = self.vault / title
+    def add_course(self, title, parents=()):
+        project = self.vault.joinpath(*parents, title)
         entry = project / "课件" / f"{title}.md"
         entry.parent.mkdir(parents=True)
         entry.write_text(f"# {title}\n已发布正文\n", encoding="utf-8")
@@ -71,6 +72,7 @@ class HistoricalBindings(unittest.TestCase):
                               "package": relative(package), "same_edition_sha256": edition["sha256"],
                               "intake_sha256": edition["intake_sha256"], "publication_receipt": relative(publication),
                               "reader_receipt": relative(delivery), "historical_readback_date": "2026-12-01"}]})
+        return entry, package
 
     def test_shared_vault_preserves_all_entries_in_either_registration_order(self):
         expected = history.read_historical_bindings(self.workspace)["entries"]
@@ -123,6 +125,88 @@ class HistoricalBindings(unittest.TestCase):
         self.assertEqual(len(history.read_historical_bindings(self.workspace)["entries"]), 3)
         with patch.object(history, "current_scope", return_value=None):
             self.assertEqual(history.read_historical_bindings(self.workspace)["entries"], [])
+
+    def test_nested_registered_vault_paths_share_the_same_historical_rules(self):
+        categorized, package = self.add_course("细分历史", ("商业经营与副业",))
+        versioned, version_package = self.add_course("有版次历史", ("AI 图文视频", "rv_" + "a" * 64))
+        unsupported, _ = self.add_course("不受支持的层", ("工件", "一般包材"))
+        index = history.reader_gaps(self.workspace, {self.vault}, set(),
+                                    {categorized: [package], versioned: [version_package]})
+        indexed = {row["entry"]: row for row in index}
+        self.assertNotIn(unsupported.relative_to(self.workspace).as_posix(), indexed)
+        for entry in (categorized, versioned):
+            self.assertEqual(indexed[entry.relative_to(self.workspace).as_posix()]["state"], history.HISTORICAL_STATE)
+        self.report["reader_registration_gaps"] = index
+        self.assertEqual(history.store_historical_bindings(self.workspace, self.report)["bound_now"], 2)
+        self.assertEqual({row["title"] for row in history.read_historical_bindings(self.workspace)["entries"]},
+                         {"历史甲", "历史乙", "历史丙", "历史丁", "细分历史", "有版次历史"})
+
+    def test_version_receipts_and_work_artifacts_keep_distinct_roles(self):
+        entry, package = self.add_course("作品版次")
+        current_sha = sha256(entry.read_bytes()).hexdigest()
+        former_sha = "a" * 64
+        draft = package / ".course/work/教材.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("候选内容", encoding="utf-8")
+        for digest in (current_sha, former_sha, "b" * 64):
+            put(package / ".course/ledger/publications" / (digest + ".json"), {"schema": 1})
+        row = {"id": "one", "package": str(package), "publication": {"entry": str(entry), "sha256": current_sha},
+               "history": [{"package": str(package), "publication": {"entry": str(entry), "sha256": former_sha}}]}
+        report = history.edition_inventory(self.workspace, [("类", self.workspace, row)],
+                                           [package], {entry: current_sha}, [])
+        self.assertEqual({row["role"] for row in report["registered"]}, {"current", "historical"})
+        self.assertEqual({row["role"] for row in report["package_artifacts"]},
+                         {"current_publication", "historical_publication", "unbound_frozen_publication", "candidate"})
+
+    def test_registered_version_container_is_not_an_unregistered_project(self):
+        source = self.workspace / "统一收件"
+        known = source / ("rv_" + "a" * 64) / "已登记"
+        known.mkdir(parents=True)
+        extra = known.parent / "待核目录"
+        extra.mkdir()
+        unmatched = source / ("rv_" + "b" * 64)
+        unmatched.mkdir()
+        gaps, containers = history.source_registration_gaps(self.workspace, {source}, {known})
+        self.assertEqual(gaps, [extra.relative_to(self.workspace).as_posix()])
+        self.assertEqual(containers, [{"path": known.parent.relative_to(self.workspace).as_posix(),
+                                       "registered": True, "registered_projects": 1, "unregistered_project_directories": 1},
+                                      {"path": unmatched.relative_to(self.workspace).as_posix(),
+                                       "registered": False, "registered_projects": 0, "unregistered_project_directories": 0}])
+
+    def test_resource_archive_audit_checks_disposition_without_promoting_an_ordinary_draft(self):
+        source = self.workspace / "收件"
+        (source / "独立软件").mkdir(parents=True)
+        work = self.workspace / "_temp" / "资源处置包"
+        work.mkdir(parents=True)
+        receipt_path = work.parent / "留档证据.json"
+        digest = "a" * 64
+        put(receipt_path, {"schema": 1, "kind": "archive", "source_id": "id", "source_sha256": digest,
+                           "basis": "只有软件与指引"})
+        row = {
+            "sequence": 1, "id": "id", "name": "独立软件", "status": "留档", "package": str(work),
+            "metadata": [], "source_sha256": digest,
+            "archive_evidence": {"path": str(receipt_path), "sha256": sha256(receipt_path.read_bytes()).hexdigest()},
+        }
+        audited = audit_row(self.workspace, "类", row, source, self.vault)
+        self.assertEqual(audited["edition"], "resource_archive")
+        self.assertIsNone(audited["has_intake"])
+        self.assertIsNone(audited["entry"])
+        receipt_path.write_text("{}", encoding="utf-8")
+        self.assertEqual(audit_row(self.workspace, "类", row, source, self.vault)["edition"],
+                         "resource_archive_needs_review")
+        with self.assertRaises(ValueError):
+            audit_row(self.workspace, "类", {**row, "status": "待补原件"}, source, self.vault)
+
+        historical_entry = {"sequence": 1, "id": "id", "folder": "独立软件", "batch_status": "待补原件",
+                            "inventory": {"files": 0, "bytes": 0},
+                            "audit_status": "archive_or_restricted_not_missing", "audit_summary": "旧轮仅留档"}
+        put(receipt_path, {"schema": 1, "source_root": str(source), "rows": [historical_entry]})
+        row["archive_evidence"] = {"audit": str(receipt_path), "summary": "旧轮仅留档",
+                                   "sha256": sha256(receipt_path.read_bytes()).hexdigest()}
+        self.assertEqual(audit_row(self.workspace, "类", row, source, self.vault)["edition"],
+                         "historical_resource_archive")
+        self.assertEqual(audit_row(self.workspace, "类", {**row, "id": "different"}, source, self.vault)["edition"],
+                         "resource_archive_needs_review")
 
 
 if __name__ == "__main__":

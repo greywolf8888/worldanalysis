@@ -159,6 +159,15 @@ class WindowsFolderDownloadTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '读回期间已变化'):
                 signed_visible_transfer_observation(self.client, expected)
 
+    def test_background_only_leaves_the_attempt_waiting_without_a_screen_capture(self):
+        expected = PureWindowsPath(r'G:\Work\下载暂存\原尝试\母目录')
+        with patch('dsh_baidu_client_download.windows_client', return_value=self.client), \
+                patch('dsh_baidu_client_download._accessible_transfer_row', return_value=None), \
+                patch('dsh_baidu_client_download._capture_transfer_window') as capture:
+            with self.assertRaisesRegex(ValueError, '保持原任务'):
+                signed_visible_transfer_observation(self.client, expected, allow_visible_fallback=False)
+        capture.assert_not_called()
+
     def test_completed_row_binds_selected_tab_exact_attempt_and_rounded_actual_bytes(self):
         from PIL import Image, ImageDraw
 

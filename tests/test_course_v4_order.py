@@ -173,10 +173,19 @@ class V4DispatchTest(unittest.TestCase):
         self.assertIn(incomplete["id"], held)
         self.assertFalse(intakes)
         source = (self.sources["02"] / name).relative_to(self.root).as_posix()
-        proof = {"download_complete": True, "source_folder": source,
+        proof = {"state": "bytes_verified", "download_complete": True, "source_folder": source,
+                 "source_revision": item["source_revision"], "range_manifest_ref": item["range_manifest_ref"],
+                 "acquisition_scope": plan.get("acquisition_scope"),
                  "files": [{**file, "sha256": "c" * 64} for file in row["metadata"]],
                  "download_authorization_ref": {"path": "_exchange/control/download-authorizations/local.json", "sha256": "a" * 64},
                  "download_receipt_ref": {"path": "_exchange/dsh/download-receipts/local.json", "sha256": "b" * 64}}
+        for missing in ("state", "source_revision", "range_manifest_ref"):
+            with self.subTest(missing=missing), patch.object(handoff_order, "download_evidence", return_value={
+                "item-B": {key: value for key, value in proof.items() if key != missing}
+            }):
+                _, held = batch_dispatch.match_intakes(self.root, plans, intakes, pairs, {})
+                self.assertIn(row["id"], held)
+                self.assertFalse(intakes)
         with patch.object(handoff_order, "download_evidence", return_value={"item-B": proof}):
             warnings, held = batch_dispatch.match_intakes(self.root, plans, intakes, pairs, {})
         self.assertEqual((warnings, held), ([], set()))

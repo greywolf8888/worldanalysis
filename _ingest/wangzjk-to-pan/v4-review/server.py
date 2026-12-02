@@ -18,7 +18,7 @@ from time import perf_counter
 from urllib.parse import parse_qs, urlsplit
 from catalog_model import CATEGORIES, FILES, STATUS, ROOT, catalog_input_stamp, compact, digest, now, open_index
 
-from production_bridge import LocalProjection
+from production_bridge import LocalProjection, TEXTBOOK_SCOPE, TEXTBOOK_TOPIC
 from catalog_decisions import analysis_decision, cross_author_playbooks
 from catalog_progress import CatalogProgress
 from operator_status import latest_batch, review_progress
@@ -59,7 +59,7 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261202-026'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261202-027'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
@@ -780,11 +780,34 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError(400,'清单页码无效')
             if p=='/api/analysis-priority' and not u.query:return self.send(200,analysis.read(lib,local))
             if p=='/api/local-status' and not u.query:return self.send(200,local.overview())
+            if p in ('/api/textbook/content', '/api/textbook/asset'):
+                if self.headers.get('Sec-Fetch-Site', 'same-origin') not in ('same-origin', 'none'):
+                    raise RequestError(403, '请从本机教材页读取。')
+                from web_reader import web_read
+
+                try:
+                    body, mime = web_read(local, self.server.path_workspace, p.rsplit('/', 1)[1], u.query)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                    raise RequestError(422, '同版教材或配套资料暂不可读，请刷新后重试。') from None
+                return self.send(200, body, mime)
             if p in ('/api/local-projects', '/api/textbooks'):
-                pr=parse_qs(u.query,keep_blank_values=True,max_num_fields=2)
-                if set(pr)-{'page'} or len(pr.get('page',['1']))!=1:raise RequestError(400,'无效本地分页')
-                page=filters({'page':pr.get('page',['1'])[0]},lib)['page']
-                return self.send(200,local.textbooks(page) if p=='/api/textbooks' else local.local_rows(page))
+                books = p == '/api/textbooks'
+                names = {'page', 'q', 'scope', 'topic'} if books else {'page'}
+                try:
+                    pr = parse_qs(u.query, keep_blank_values=True, max_num_fields=len(names))
+                except ValueError as error:
+                    raise RequestError(400, '分页或筛选条件无效') from error
+                if set(pr) - names or any(len(values) != 1 for values in pr.values()):
+                    raise RequestError(400, '分页或筛选条件无效')
+                fields = {key: values[0] for key, values in pr.items()}
+                page = filters({'page': fields.pop('page', '1')}, lib)['page']
+                if not books:
+                    return self.send(200, local.local_rows(page))
+                q, scope, topic = (fields.get(name, '') for name in ('q', 'scope', 'topic'))
+                if (len(q) > 250 or '\x00' in q or scope and scope not in TEXTBOOK_SCOPE.values()
+                        or topic and topic not in TEXTBOOK_TOPIC.values()):
+                    raise RequestError(400, '教材筛选条件无效')
+                return self.send(200, local.textbooks(page, q=q, scope=scope, topic=topic))
             if p=='/api/preconfirmation' and not u.query:
                 from grouped_acquisition import GROUP_SIZE, saved_group
 
@@ -798,6 +821,13 @@ class Handler(BaseHTTPRequestHandler):
                                        'maximum_group_items': GROUP_SIZE,
                                        **({'saved_group_id': group_id} if group_id else {}),
                                        'maximum_request_items': MAX_BATCH})
+            if p == '/api/acquisition-groups' and not u.query and self.server.confirmation_enabled:
+                from grouped_acquisition import group_summaries
+
+                summaries = group_summaries(self.server.path_workspace)
+                return self.send(200, {**summaries, 'items': [
+                    self.group_view(lib, row) for row in summaries['items']
+                ]})
             if p == '/api/confirm' and self.server.confirmation_enabled:
                 if u.query.startswith('group_id='):
                     from grouped_acquisition import GROUP_ID, group_status
@@ -860,11 +890,24 @@ class Handler(BaseHTTPRequestHandler):
                                                                    ('state', 'project_folder_visible') if key in observed}
                     report['open_folder_available'] = os.name == 'nt' and workspace == BASE
                     if request.get('acquisition_group_id'):
+                        from grouped_acquisition import group_status
+
                         report['group_id'] = request['acquisition_group_id']
+                        try:
+                            group = group_status(workspace, report['group_id'])
+                            member = next((row for row in group['items'] if row['request_id'] == request_id), None)
+                            if member and len(report['batch_items']) == 1:
+                                report['batch_items'][0].update({key: member[key] for key in (
+                                    'processing_round_status', 'gap_reason', 'outcome_type', 'analysis_offer')
+                                    if key in member})
+                            report['next_group_eligible'] = group['next_group_eligible']
+                        except (OSError, ValueError, KeyError, TypeError):
+                            report['next_group_eligible'] = False
                     return self.send(200, report)
                 except ValueError as error:
                     raise RequestError(404, str(error)) from None
-            if p=='/api/cleanup-readiness' and not u.query:return self.send(200,local.cleanup_preparation())
+            if p=='/api/cleanup-readiness' and not u.query:
+                return self.send(200,local.cleanup_preparation(self.server.path_workspace))
             if p=='/api/discovery-readiness' and not u.query:return self.send(200,{**local.discovery(),'public_checkpoint_pending_sync':pending})
             if p.startswith('/api/resource/') and ID.fullmatch(x:=p[len('/api/resource/'):]) and x in lib.by_id:
                 query=parse_qs(u.query,keep_blank_values=True,max_num_fields=1)
@@ -994,6 +1037,16 @@ class LocalServer(ThreadingHTTPServer):
         )
         Thread(target=self.transfer_worker.wait, daemon=True).start()
 
+    def start_course_worker(self, args, directory):
+        if self.course_worker is not None:
+            return False
+        self.course_worker = subprocess.Popen(
+            args, cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.course_queue_inflight = None
+        return True
+
     def refresh_course_intake(self):
         from workspace_paths import dispatch_paths
 
@@ -1002,10 +1055,9 @@ class LocalServer(ThreadingHTTPServer):
         shell = shutil.which("pwsh") or shutil.which("powershell")
         if not shell or not command.is_file():
             return False
-        self.start_local_worker([shell, "-NoProfile", "-NonInteractive", "-File", str(command),
-                                 "batch", "dispatch", paths["input"], "--registry", paths["registry"], "--refresh"],
-                                command.parent.parent.parent)
-        return True
+        return self.start_course_worker([shell, "-NoProfile", "-NonInteractive", "-File", str(command),
+                                         "batch", "dispatch", paths["input"], "--registry", paths["registry"], "--refresh"],
+                                        command.parent.parent.parent)
 
     def start_pending_source_preflight(self, workspace, request, report):
         request_id = request['record_id']
@@ -1136,6 +1188,8 @@ class LocalServer(ThreadingHTTPServer):
         from course_auto_queue import start_due
         from grouped_acquisition import recover_groups
 
+        if self.course_local_enabled:
+            start_due(self)
         with self.snapshot.lock:
             if not self.transfer_desktop_enabled or (self.transfer_worker and self.transfer_worker.poll() is None):
                 return
@@ -1143,8 +1197,6 @@ class LocalServer(ThreadingHTTPServer):
             if pending or desktop_paused(local.crawl.get('global_holds'), 'readback'):
                 return
             workspace = self.path_workspace
-            if start_due(self):
-                return
             if recover_groups(self, workspace, draft, local):
                 return
             choice = draft.read()
@@ -1176,7 +1228,9 @@ def make_server(library,db_path,port,*,local=None,watch=None,enable_control=Fals
     http.path_workspace = BASE if path_workspace is None else path_workspace
     http.confirmation_enabled = enable_confirmation
     http.transfer_desktop_enabled = bool(enable_control and enable_confirmation and os.name == 'nt' and http.path_workspace == BASE)
+    http.course_local_enabled = bool(enable_control and http.path_workspace == BASE)
     http.transfer_worker = None
+    http.course_worker = None
     http.catalog_directory = Path(catalog_db or SEMANTIC_DB).parent.as_posix()
     http.control = PipelineControl(http.server_port) if enable_control else None
     return http

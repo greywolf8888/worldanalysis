@@ -1012,7 +1012,8 @@ def validate_ranked_delivery(workspace, request_ref, rank, delivery_ref):
     return proof
 
 
-def ranked_delivery_candidate(workspace, original, child_id, *, allow_resource_archive=False):
+def ranked_delivery_candidate(workspace, original, child_id, *, allow_resource_archive=False,
+                              allow_unpublished_round=False):
     plan_name = f"_exchange/dsh/plans/{child_id}.json"
     intake_name = f"_exchange/codex/intake/{original['queue_item_id']}.json"
     if not all(workspace_file(workspace, path).is_file() for path in (COURSE_REGISTRY, plan_name, intake_name)):
@@ -1033,18 +1034,30 @@ def ranked_delivery_candidate(workspace, original, child_id, *, allow_resource_a
             continue
         queue = read_json(workspace_file(workspace, manifest.relative_to(workspace).as_posix()))
         if (queue.get("source"), queue.get("vault")) == (binding["source"], binding["vault"]):
-            matches.extend((queue, row) for row in queue["projects"] if row["id"] == intake["local_project_id"])
+            matches.extend((queue, row, manifest) for row in queue["projects"]
+                           if row["id"] == intake["local_project_id"])
     if not matches:
         return None
     require(len(matches) == 1, "上项对应多个正式课程项目")
-    queue, row = matches[0]
+    queue, row, manifest = matches[0]
     is_archive = allow_resource_archive and row.get("status") == "留档"
-    if not is_archive and row.get("status") not in ("已验收", "已验收（配套待补）", "已分析（核心待补）"):
+    is_unpublished = allow_unpublished_round and row.get("status") in ("待补原件", "处理中")
+    if not (is_archive or is_unpublished) and row.get("status") not in (
+            "已验收", "已验收（配套待补）", "已分析（核心待补）"):
         return None
     require((is_archive or row.get("package_ready")) and row["metadata"] == intake["files"]
             and (Path(queue["source"]) / row["name"]).relative_to(workspace).as_posix() == intake["source_folder"]
             and row.get("v4_order", {}).get("queue_item_id") == item["queue_item_id"], "正式批次未签收该下载版本")
-    return plan_ref, intake_ref, plan, item, intake, queue, row
+    candidate = (plan_ref, intake_ref, plan, item, intake, queue, row)
+    return (*candidate, manifest) if allow_unpublished_round else candidate
+
+
+def ranked_round_candidate(workspace, request_ref, rank):
+    """Use the same edition and registered source for grouped round checks."""
+    original, child_id, _, transport_first = ranked_item_reference(workspace, request_ref, rank)
+    if transport_first:
+        return ranked_delivery_candidate(workspace, original, child_id, allow_resource_archive=True,
+                                         allow_unpublished_round=True)
 
 
 def ranked_delivery_ready(workspace, request_ref, rank):

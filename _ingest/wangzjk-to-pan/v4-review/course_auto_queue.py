@@ -1,5 +1,6 @@
 """Offer the selected course to the existing Codex session once per intake."""
 
+import argparse
 import json
 import os
 import re
@@ -10,10 +11,13 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
+from course_queue_evidence import codex_rollout, observed_moment, queued_turn, verified_product
 from grouped_acquisition import bound_group
-from transfer_requests import REQUESTS, batch_control_status, base_record, publish_record, read_record
+from transfer_requests import (REQUESTS, batch_control_status, base_record, download_status, publish_record,
+                               protocol_path, ranked_task_id, read_record)
 from workspace_paths import BASE, REGISTRY, digest, dispatch_paths, read_bindings, read_object
 
 
@@ -25,6 +29,13 @@ PENDING = "待处理"
 CLOSED_FOR_INTAKE = {"待补原件", "已验收", "已验收（配套待补）", "已分析（核心待补）"}
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CHECK_AGAIN = 60
+RETRY_LATER = 75
+ACTIVE = "处理中"
+NO_EFFECT = "failed_known_no_effect"
+UNKNOWN = "queue_result_unknown"
+OFFER_ID = r"offer-[a-f0-9]{40}"
+CONSUMER_KEYS = ("thread_id", "model", "reasoning_effort")
 
 
 def configuration(workspace):
@@ -39,15 +50,18 @@ def configuration(workspace):
     return config
 
 
-def candidates(workspace, config):
+def active_group_requests(workspace, config):
     group, _ = bound_group(workspace, config["group_id"])
-    group_items = {}
     for request, expected in zip(group["requests"], group["request_refs"], strict=True):
         request_id = request["record_id"]
         current, ref = read_record(workspace, REQUESTS, request_id, missing=True)
-        if current != request or ref != expected or batch_control_status(workspace, request_id)["paused"]:
-            continue
-        item = request["items"][0]
+        if current == request and ref == expected and not batch_control_status(workspace, request_id)["paused"]:
+            yield request_id, request["items"][0]
+
+
+def candidates(workspace, config):
+    group_items = {}
+    for request_id, item in active_group_requests(workspace, config):
         item_id = item["queue_item_id"]
         intake, intake_ref = read_record(workspace, INTAKE, item_id, missing=True, max_bytes=4_000_000)
         if (intake and intake.get("record_type") == "local_intake" and intake.get("state") == "matched"
@@ -61,6 +75,7 @@ def candidates(workspace, config):
 
     _, bindings = read_bindings(workspace)
     pending = {}
+    seen = set()
     revisions = []
     for binding in bindings:
         if binding["state"] != "observed":
@@ -93,28 +108,52 @@ def candidates(workspace, config):
                              if event.get("status") in CLOSED_FOR_INTAKE), {})
             offer_id = "offer-" + digest([item_id, intake["resource_version_id"], row["id"],
                                           previous.get("last_changed")])[:40]
-            if item_id in pending:
+            if item_id in seen:
                 raise ValueError("同一正式来件有多个待领取位置")
-            reserved, _ = read_record(workspace, OFFERS, offer_id, missing=True)
-            if not reserved:
+            seen.add(item_id)
+            if available_attempt(workspace, offer_id, identity):
                 pending[item_id] = (offer_id, identity)
     return pending, tuple(revisions)
 
 
-def next_course(workspace):
+def missing_complete_intake(workspace, config):
+    for request_id, item in active_group_requests(workspace, config):
+        intake, _ = read_record(workspace, INTAKE, item["queue_item_id"], missing=True, max_bytes=4_000_000)
+        if not intake or intake.get("download_complete") is not True:
+            try:
+                if download_status(workspace, ranked_task_id(request_id, item["item_rank"])).get("state") == "verified":
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                # A missing transfer task is normal before the official download starts.
+                continue
+    return False
+
+
+def course_command(workspace, *args):
     paths = dispatch_paths(workspace)
     command = Path(paths["entry"])
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if not shell or not command.is_file():
-        return None
+        raise ValueError("正式课程命令不可用")
+    return [shell, "-NoProfile", "-NonInteractive", "-File", str(command), *map(str, args)], command.parent.parent.parent
+
+
+def dispatch_course(workspace, *flags):
+    paths = dispatch_paths(workspace)
+    args, directory = course_command(workspace, "batch", "dispatch", paths["input"], "--registry",
+                                     paths["registry"], *flags)
     result = subprocess.run(
-        [shell, "-NoProfile", "-NonInteractive", "-File", str(command), "batch", "dispatch",
-         paths["input"], "--registry", paths["registry"]],
-        cwd=command.parent.parent.parent, capture_output=True, encoding="utf-8", timeout=55,
+        args, cwd=directory, capture_output=True, encoding="utf-8", timeout=55,
         creationflags=CREATE_NO_WINDOW, check=True,
     )
-    report = json.loads(result.stdout)
-    return report.get("next") if report.get("read_only") is True else None
+    return json.loads(result.stdout)
+
+
+def next_course(workspace):
+    report = dispatch_course(workspace)
+    if report.get("read_only") is not True or "next" not in report:
+        raise ValueError("课程调度缺可核对的只读结果")
+    return report["next"]
 
 
 def matches_selection(selection, identity):
@@ -131,7 +170,7 @@ def bound_codex(workspace, config):
     database = Path(config["state_db"])
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
     if (executable.name.casefold() != "codex.exe" or not executable.is_file()
-            or not database.is_file() or database.resolve().parent != home):
+            or not database.is_file() or not database.resolve().parent.samefile(home)):
         raise ValueError("已核实的 Codex 本机入口不可用")
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
         row = connection.execute(
@@ -150,14 +189,55 @@ def offer_message(record):
     evidence = f"{OFFERS}{record['record_id']}.json"
     return (
         f"Worldanalysis 正式自动接续。请先只读核对 {evidence}。"
+        f"本次发送身份 {record['attempt_id']}。"
         f"只处理原申请 {identity['request_id']}、原批次顺位 {identity['sequence']}，"
         f"资料版本 {identity['resource_version_id']}。"
         f"确认本回合实际模型 {settings['model']}、推理档 {settings['reasoning_effort']}，"
         "并通过原正式调度确认同一项仍是可领取的下一项、原件齐备可分析且没有暂停。"
-        "不一致、已领取、结果未知或不能核实时记录断点后停止。"
-        "通过后沿原工具执行正式领取、实际取材并记录首个真实产物，继续原分析、独验和交付。"
+        "发现已有其他领取、来件或控制状态不一致，或缺原宿主消费证据时，记录断点后停止。"
+        "沿原课程工具续作。先在项目根运行 Python 下列入口，完成带证据的领取和取材："
+        f"`_ingest/wangzjk-to-pan/v4-review/course_auto_queue.py claim {record['record_id']} <原课程包路径>`；"
+        f"`_ingest/wangzjk-to-pan/v4-review/course_auto_queue.py work {record['record_id']}`。"
+        "工作入口运行原课程取材工具并读回首个可核产物。若产物另行生成，再用同一脚本的 "
+        f"`artifact {record['record_id']} <包内取材文件>` 回读。随后继续原分析、独验和交付。"
         "保存本次接续身份与实际模型回证。"
     )
+
+
+def available_attempt(workspace, offer_id, identity):
+    first, ref = read_record(workspace, OFFERS, offer_id, missing=True)
+    if not first:
+        return 1
+    outcome, _ = read_record(workspace, OFFERS, offer_id + "-queue", missing=True)
+    if (first.get("course") != identity or not outcome or outcome.get("offer_ref") != ref
+            or outcome.get("attempt_id") != first.get("attempt_id") or outcome.get("state") != NO_EFFECT):
+        return None
+    recovery, _ = read_record(workspace, OFFERS, offer_id + "-attempt-2", missing=True)
+    return None if recovery else 2
+
+
+def send_queue(executable, workspace, offer):
+    consumer = offer["consumer"]
+    try:
+        process = subprocess.Popen(
+            [str(executable), "queue", "--thread", consumer["thread_id"], "--message", offer_message(offer)],
+            cwd=workspace, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", creationflags=CREATE_NO_WINDOW,
+        )
+    except OSError:
+        return NO_EFFECT, None
+    with process:
+        try:
+            stdout, _ = process.communicate(timeout=20)
+            reply = re.search(rf"^Queued message ({UUID}) for thread ({UUID})\.$", stdout, re.MULTILINE)
+            if process.returncode == 0 and reply and reply[2] == consumer["thread_id"]:
+                return "queued", reply[1]
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+    return UNKNOWN, None
 
 
 def enqueue(workspace, config, pending, selection):
@@ -170,55 +250,350 @@ def enqueue(workspace, config, pending, selection):
     # Re-read the original scope after selection and model resolution.
     if configuration(workspace) != config or candidates(workspace, config)[0].get(identity["queue_item_id"]) != match:
         return "changed"
+    attempt = available_attempt(workspace, offer_id, identity)
+    if attempt is None:
+        return "already_reserved"
     moment = datetime.now(timezone.utc).isoformat()
-    consumer = {key: config[key] for key in ("thread_id", "model", "reasoning_effort")}
+    consumer = {key: config[key] for key in CONSUMER_KEYS}
     offer = {**base_record("course_analysis_offer", offer_id, "reserved", moment),
-             "attempt_id": str(uuid4()), "group_id": config["group_id"], "course": identity, "consumer": consumer}
-    offer_ref = publish_record(workspace, OFFERS, offer_id, offer)
-    state = "queue_result_unknown"
-    queue_id = None
-    try:
-        result = subprocess.run(
-            [str(executable), "queue", "--thread", consumer["thread_id"], "--message", offer_message(offer)],
-            cwd=workspace, capture_output=True, encoding="utf-8", timeout=20, creationflags=CREATE_NO_WINDOW,
-        )
-        reply = re.search(rf"^Queued message ({UUID}) for thread ({UUID})\.$", result.stdout, re.MULTILINE)
-        if result.returncode == 0 and reply and reply[2] == consumer["thread_id"]:
-            queue_id = reply[1]
-            state = "queued"
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        pass
-    result_id = offer_id + "-queue"
+             "attempt_id": str(uuid4()), "group_id": config["group_id"], "course": identity, "consumer": consumer,
+             "consumer_contract": 2}
+    reservation = offer_id if attempt == 1 else offer_id + "-attempt-2"
+    if attempt == 2:
+        _, offer_ref = read_record(workspace, OFFERS, offer_id)
+        offer["prior_offer_ref"] = offer_ref
+    offer_ref = publish_record(workspace, OFFERS, reservation, offer)
+    state, queue_id = send_queue(executable, workspace, offer)
+    result_id = offer_id + ("-queue" if attempt == 1 else "-queue-2")
     outcome = {**base_record("course_analysis_queue_result", result_id, state, datetime.now(timezone.utc).isoformat()),
                "offer_ref": offer_ref, "attempt_id": offer["attempt_id"], "queue_id": queue_id}
     publish_record(workspace, OFFERS, result_id, outcome)
     return state
 
 
+def acquire_offer(workspace, config, offer_id):
+    if not re.fullmatch(OFFER_ID, offer_id):
+        raise ValueError("分析交接编号无效")
+    original, original_ref = read_record(workspace, OFFERS, offer_id)
+    retry, retry_ref = read_record(workspace, OFFERS, offer_id + "-attempt-2", missing=True)
+    offer, ref = (retry, retry_ref) if retry else (original, original_ref)
+    if (offer.get("consumer_contract") != 2 or offer.get("record_type") != "course_analysis_offer"
+            or offer.get("record_id") != offer_id or offer.get("state") != "reserved"
+            or offer.get("group_id") != config["group_id"]
+            or offer.get("consumer") != {key: config[key] for key in CONSUMER_KEYS}
+            or (retry and (retry.get("prior_offer_ref") != original_ref or retry["course"] != original["course"]))):
+        raise ValueError("原交接与正式角色或项目版本不符")
+    return offer, ref
+
+
+def phase_record(workspace, offer, offer_ref, phase, *, moment=None, **evidence):
+    record_id = offer["record_id"] + "-" + phase
+    value = {**base_record("course_analysis_consumer", record_id, phase,
+                           moment or datetime.now(timezone.utc).isoformat()),
+             "offer_ref": offer_ref, "attempt_id": offer["attempt_id"], **evidence}
+    publish_record(workspace, OFFERS, record_id, value)
+    return value
+
+
+def read_phase(workspace, offer, offer_ref, phase):
+    receipt, _ = read_record(workspace, OFFERS, offer["record_id"] + "-" + phase, missing=True)
+    if receipt and (receipt.get("offer_ref") != offer_ref or receipt.get("attempt_id") != offer["attempt_id"]
+                    or receipt.get("state") != phase or receipt.get("record_type") != "course_analysis_consumer"):
+        raise ValueError("接续回证与原发送身份不符")
+    return receipt
+
+
+def consumer_ack(workspace, config, offer, offer_ref, *, require_active=False):
+    trace = queued_turn(codex_rollout(config), config["thread_id"], workspace,
+                        offer_message(offer), offer["observed_at"])
+    if not trace:
+        return None
+    if require_active and (not trace["active"] or os.environ.get("CODEX_THREAD_ID") != config["thread_id"]):
+        raise ValueError("请在原队列自动启动的正式分析回合中领取")
+    evidence = {key: value for key, value in trace.items() if key not in ("active", "queued")}
+    allowed = all(trace[key] == config[key] for key in ("model", "reasoning_effort"))
+    ack = phase_record(workspace, offer, offer_ref, "consumer_ack",
+                       moment=trace["received_at"], model_matches=allowed, **evidence)
+    if require_active and not allowed:
+        raise ValueError("分析回合实际模型或推理档与指定值不符")
+    return ack
+
+
+def course_row(workspace, config, offer):
+    identity = offer["course"]
+    item = next((item for request_id, item in active_group_requests(workspace, config)
+                 if request_id == identity["request_id"] and item["queue_item_id"] == identity["queue_item_id"]), None)
+    intake, ref = read_record(workspace, INTAKE, identity["queue_item_id"], max_bytes=4_000_000)
+    if (not item or item["resource_version_id"] != identity["resource_version_id"] or ref != identity["intake_ref"]
+            or intake.get("record_type") != "local_intake" or intake.get("state") != "matched"
+            or intake.get("producer") != "codex-course" or intake.get("queue_item_id") != identity["queue_item_id"]
+            or intake.get("resource_version_id") != identity["resource_version_id"]
+            or intake.get("local_project_id") != identity["local_project_id"]
+            or not intake.get("download_receipt_ref") or intake.get("download_complete") is not True
+            or intake.get("analysis_ready") is not True):
+        raise ValueError("原申请已暂停或同版完整实收已变化")
+    manifest = Path(identity["manifest"]).resolve(strict=True)
+    if not manifest.is_relative_to(workspace.resolve()):
+        raise ValueError("原批次不在项目工作区")
+    batch = read_object(manifest)
+    row = next((row for row in batch["projects"] if row.get("sequence") == identity["sequence"]), None)
+    if (not row or not matches_selection(dict(row, manifest=str(manifest), status=PENDING), identity)
+            or (row.get("v4_order") or {}).get("batch_id") != intake.get("batch_id")
+            or row.get("metadata") != intake.get("files")):
+        raise ValueError("原领取顺位与同版来件不符")
+    return manifest, batch, row
+
+
+def consume_claim(workspace, config, offer, offer_ref, package):
+    ack = consumer_ack(workspace, config, offer, offer_ref, require_active=True)
+    if not ack:
+        raise ValueError("原发送尚无可核对的正式消费回证")
+    manifest, _, row = course_row(workspace, config, offer)
+    package = package.resolve()
+    if package == workspace or not package.is_relative_to(workspace):
+        raise ValueError("课程制作目录须在项目内")
+    if existing := read_phase(workspace, offer, offer_ref, "claimed"):
+        if existing["package"] != str(package) or row.get("package") != str(package) or row.get("status") != ACTIVE:
+            raise ValueError("课程已领取位置或状态发生变化")
+        return existing
+    intent = read_phase(workspace, offer, offer_ref, "claim_intent")
+    if not intent:
+        current = next_course(workspace)
+        if row.get("status") != PENDING or not current or not matches_selection(current, offer["course"]):
+            raise ValueError("原项目当前不可正式领取")
+        intent = phase_record(workspace, offer, offer_ref, "claim_intent", turn_id=ack["turn_id"], package=str(package))
+        args, directory = course_command(workspace, "batch", "claim", manifest, offer["course"]["sequence"], package)
+        subprocess.run(args, cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=55, creationflags=CREATE_NO_WINDOW, check=True)
+        manifest, _, row = course_row(workspace, config, offer)
+    if (intent["turn_id"] != ack["turn_id"] or intent["package"] != str(package)
+            or row.get("status") != ACTIVE or row.get("package") != str(package)
+            or observed_moment(row["last_changed"]) < observed_moment(intent["observed_at"]).replace(microsecond=0)
+            or not re.fullmatch(r"[a-f0-9]{64}", row.get("source_sha256", ""))):
+        raise ValueError("领取结果待沿原批次核对")
+    return phase_record(workspace, offer, offer_ref, "claimed", moment=row["last_changed"],
+                        turn_id=ack["turn_id"], package=str(package), source_sha256=row["source_sha256"],
+                        manifest_row_sha256=digest(row))
+
+
+def claimed_course(workspace, config, offer, offer_ref):
+    claimed = read_phase(workspace, offer, offer_ref, "claimed")
+    _, batch, row = course_row(workspace, config, offer)
+    if (not claimed or row.get("status") != ACTIVE or row.get("package") != claimed["package"]
+            or row.get("source_sha256") != claimed["source_sha256"]):
+        raise ValueError("尚未看到同一正式领取，或课程原件已变化")
+    return claimed, batch, row
+
+
+def consume_artifact(workspace, offer, offer_ref, claimed, artifact):
+    if saved := read_phase(workspace, offer, offer_ref, "first_artifact"):
+        return saved
+    started = read_phase(workspace, offer, offer_ref, "work_started")
+    if not started or started.get("turn_id") != claimed["turn_id"] or started.get("source_sha256") != claimed["source_sha256"]:
+        raise ValueError("本次正式取材尚无实际启动回证")
+    fingerprint = verified_product(Path(claimed["package"]), artifact, started_at=started["observed_at"])
+    return phase_record(workspace, offer, offer_ref, "first_artifact", moment=fingerprint["modified_at"],
+                        turn_id=claimed["turn_id"], source_sha256=claimed["source_sha256"], artifact=fingerprint)
+
+
+def consume_work(workspace, config, offer, offer_ref, claimed, batch, row):
+    ack = consumer_ack(workspace, config, offer, offer_ref, require_active=True)
+    if not ack or ack["turn_id"] != claimed["turn_id"]:
+        raise ValueError("实际取材须从原自动领取回合开始")
+    if prior := read_phase(workspace, offer, offer_ref, "work_started"):
+        return earliest_product(workspace, offer, offer_ref, claimed) or (
+            read_phase(workspace, offer, offer_ref, "work_exit") or prior)
+    if read_phase(workspace, offer, offer_ref, "work_intent"):
+        raise ValueError("上一次取材结果未知，请沿原工作区核对")
+    package = Path(claimed["package"])
+    source = (Path(batch["source"]) / row["name"]).resolve(strict=True)
+    if not source.is_relative_to(workspace):
+        raise ValueError("原件不在正式工作区内")
+    args, directory = course_command(workspace, *(
+        ("prepare", package) if (package / ".course").is_dir() else ("start", source, "--output", package)))
+    phase_record(workspace, offer, offer_ref, "work_intent", turn_id=claimed["turn_id"], package=str(package))
+    launch_at = datetime.now(timezone.utc).isoformat()
+    with subprocess.Popen(args, cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW) as process:
+        result = phase_record(workspace, offer, offer_ref, "work_started", moment=launch_at, pid=process.pid,
+                              turn_id=claimed["turn_id"], source_sha256=claimed["source_sha256"])
+        process.wait()
+        exited = phase_record(workspace, offer, offer_ref, "work_exit", pid=process.pid, exit_code=process.returncode,
+                              turn_id=claimed["turn_id"], source_sha256=claimed["source_sha256"])
+    return earliest_product(workspace, offer, offer_ref, claimed) or (exited if exited["exit_code"] else result)
+
+
+def earliest_product(workspace, offer, offer_ref, claimed):
+    work = Path(claimed["package"]) / ".course" / "work"
+    products = [*work.glob("资料/*/*-native-text.txt"), *work.glob("* 转写.md")]
+    for product in sorted(products, key=lambda path: (path.stat().st_mtime_ns, str(path))):
+        try:
+            return consume_artifact(workspace, offer, offer_ref, claimed, product)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def configured_offers(workspace, config):
+    directory = protocol_path(workspace, OFFERS, "offer-index").parent
+    for path in directory.glob("offer-*.json"):
+        if not re.fullmatch(OFFER_ID, path.stem):
+            continue
+        original, _ = read_record(workspace, OFFERS, path.stem)
+        if (original.get("group_id") != config["group_id"] or original.get("consumer_contract") != 2
+                or original.get("consumer") != {key: config[key] for key in CONSUMER_KEYS}):
+            continue
+        yield acquire_offer(workspace, config, path.stem)
+
+
+def outstanding_ack(workspace, config):
+    for offer, ref in configured_offers(workspace, config):
+        if read_phase(workspace, offer, ref, "consumer_ack"):
+            continue
+        suffix = "-queue-2" if offer.get("prior_offer_ref") else "-queue"
+        queue_result, _ = read_record(workspace, OFFERS, offer["record_id"] + suffix, missing=True)
+        if not queue_result or queue_result.get("state") != NO_EFFECT:
+            yield offer, ref
+
+
+def outstanding_artifacts(workspace, config):
+    for offer, ref in configured_offers(workspace, config):
+        if (read_phase(workspace, offer, ref, "work_started")
+                and not read_phase(workspace, offer, ref, "first_artifact")):
+            try:
+                claimed, _, _ = claimed_course(workspace, config, offer, ref)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            yield offer, ref, claimed
+
+
+def request_offer_status(workspace, request_id):
+    """Read durable queue and consumer stages for a request without triggering work."""
+    config = configuration(workspace)
+    if not config:
+        return None
+    offers = [(offer, ref) for offer, ref in configured_offers(workspace, config)
+              if offer["course"]["request_id"] == request_id]
+    if not offers:
+        return None
+    offer, ref = max(offers, key=lambda pair: observed_moment(pair[0]["observed_at"]))
+    suffix = "-queue-2" if offer.get("prior_offer_ref") else "-queue"
+    submitted, _ = read_record(workspace, OFFERS, offer["record_id"] + suffix, missing=True)
+    if submitted and (submitted.get("offer_ref") != ref or submitted.get("attempt_id") != offer["attempt_id"]):
+        raise ValueError("排队回应与原发送不符")
+    result = {"state": submitted["state"] if submitted else "reserved"}
+    if submitted and submitted["state"] == "queued":
+        result["queued_at"] = submitted["observed_at"]
+    for phase, field in (("consumer_ack", "consumed_at"), ("claimed", "claimed_at"),
+                         ("work_started", "work_started_at"), ("first_artifact", "first_artifact_at")):
+        if receipt := read_phase(workspace, offer, ref, phase):
+            result[field] = receipt["observed_at"]
+            result["state"] = "model_mismatch" if phase == "consumer_ack" and not receipt["model_matches"] else phase
+    if result["state"] == "work_started" and (exited := read_phase(workspace, offer, ref, "work_exit")):
+        if exited["exit_code"]:
+            result["state"] = "work_needs_review"
+    return result
+
+
 def start_due(server):
+    # One existing scheduler tick drives two workers. A completed local attempt, rather
+    # than a successful spawn, determines when to read this candidate again.
+    running = getattr(server, "course_worker", None)
+    if running is not None:
+        exit_code = running.poll()
+        if exit_code is None:
+            return False
+        server.course_worker = None
+        server.course_worker_last_exit = exit_code
+        if exit_code:
+            server.course_queue_retry_at = monotonic() + CHECK_AGAIN
+        else:
+            server.course_queue_checked = getattr(server, "course_queue_inflight", None)
+    if monotonic() < getattr(server, "course_queue_retry_at", 0):
+        return False
+
     workspace = server.path_workspace
     try:
         config = configuration(workspace)
         if not config:
             return False
         pending, revisions = candidates(workspace, config)
-        if not pending:
+        refresh = missing_complete_intake(workspace, config)
+        observe = (monotonic() >= getattr(server, "course_queue_observe_at", 0)
+                   and (next(outstanding_ack(workspace, config), None) is not None
+                        or next(outstanding_artifacts(workspace, config), None) is not None))
+        if not pending and not refresh and not observe:
             server.course_queue_checked = None
             return False
-        signature = (digest([config, pending]), (workspace / REGISTRY).stat().st_mtime_ns, revisions)
-        if signature == getattr(server, "course_queue_checked", None):
+        registry = workspace / REGISTRY
+        signature = (digest([config, pending]), registry.stat().st_mtime_ns if registry.is_file() else None, revisions)
+        if not refresh and not observe and signature == getattr(server, "course_queue_checked", None):
             return False
-        server.start_local_worker([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve())],
-                                  Path(__file__).resolve().parent)
-        server.course_queue_checked = signature
+        entry = Path(__file__).resolve()
+        started = server.start_course_worker([sys.executable, "-B", "-X", "utf8", str(entry), "dispatch"], entry.parent)
+        if not started:
+            return False
+        server.course_queue_inflight = None if refresh else signature
+        if observe:
+            server.course_queue_observe_at = monotonic() + CHECK_AGAIN
         return True
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        server.course_queue_retry_at = monotonic() + CHECK_AGAIN
         return False
 
 
+def run_dispatch(workspace):
+    config = configuration(workspace)
+    if not config:
+        return "disabled"
+    for offer, ref in outstanding_ack(workspace, config):
+        try:
+            consumer_ack(workspace, config, offer, ref)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            # Local host evidence may not be available yet. An unknown send stays held.
+            continue
+    for offer, ref, claimed in outstanding_artifacts(workspace, config):
+        try:
+            earliest_product(workspace, offer, ref, claimed)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    if missing_complete_intake(workspace, config):
+        dispatch_course(workspace, "--refresh")
+    pending, _ = candidates(workspace, config)
+    return enqueue(workspace, config, pending, next_course(workspace)) if pending else "nothing_ready"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("dispatch", "claim", "work", "artifact"), nargs="?", default="dispatch")
+    parser.add_argument("offer_id", nargs="?")
+    parser.add_argument("target", type=Path, nargs="?")
+    args = parser.parse_args()
+    if (bool(args.offer_id) != (args.operation != "dispatch")
+            or bool(args.target) != (args.operation in ("claim", "artifact"))):
+        parser.error("请提供与操作对应的交接编号和路径")
+    try:
+        if args.operation == "dispatch":
+            outcome = run_dispatch(BASE)
+            print(outcome)
+            return RETRY_LATER if outcome == NO_EFFECT else 0
+        config = configuration(BASE)
+        if not config:
+            raise ValueError("正式分析接续未启用")
+        offer, offer_ref = acquire_offer(BASE, config, args.offer_id)
+        if args.operation == "claim":
+            outcome = consume_claim(BASE, config, offer, offer_ref, args.target)
+        else:
+            claimed, batch, row = claimed_course(BASE, config, offer, offer_ref)
+            outcome = (consume_work(BASE, config, offer, offer_ref, claimed, batch, row) if args.operation == "work"
+                       else consume_artifact(BASE, offer, offer_ref, claimed, args.target))
+        print(json.dumps(outcome, ensure_ascii=False))
+        return RETRY_LATER if outcome.get("exit_code") else 0
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+        if args.operation != "dispatch":
+            print(str(error), file=sys.stderr)
+        return RETRY_LATER
+
+
 if __name__ == "__main__":
-    config = configuration(BASE)
-    if config:
-        pending, _ = candidates(BASE, config)
-        if pending:
-            print(enqueue(BASE, config, pending, next_course(BASE)))
+    raise SystemExit(main())

@@ -12,7 +12,8 @@ from stat import FILE_ATTRIBUTE_REPARSE_POINT
 
 from batch import content_fingerprint, source_fingerprint
 from library_quality import WORKSPACE, private_output, registered_batches
-from project import file_lock, local_child, named_entry, put, read
+from project import ENTRY, file_lock, local_child, named_entry, put, read, sha
+from vault_catalog import published_notes
 from vault_dates import HISTORICAL_STATUS, current_scope, date_at, same_edition
 
 
@@ -41,6 +42,12 @@ SUBSTANTIVE_SUFFIXES = {
     ".mkv", ".mp3", ".wav", ".zip", ".rar", ".7z",
 }
 HEX = re.compile(r"[a-f0-9]{64}")
+VERSION_FOLDER = re.compile(r"rv_[a-f0-9]{64}")
+READER_ARTIFACTS = {
+    Path(".course/work/教材.md"): "candidate",
+    Path(".course/work/阅读预览") / ENTRY: "reader_preview",
+    ENTRY: "package_textbook",
+}
 
 
 def relative(workspace, path):
@@ -72,7 +79,7 @@ def operational_role(rel):
     if parts[0] in INFRASTRUCTURE_ROOTS:
         return "infrastructure"
     if parts[0] in ("_qa", "_temp", ".runtime") or any(
-        part in ("测试分析稿件", "正在分析") for part in parts
+        part in ("测试分析稿件", "正在分析", ".scratch") for part in parts
     ):
         return "work_or_verification"
     if parts[0] == "_deliveries":
@@ -204,19 +211,29 @@ def package_record(workspace, folder, registered, by_source, by_digest, errors):
     return result
 
 
-def reader_gaps(workspace, vaults, published, deliveries):
-    results = []
+def observed_reader_notes(vaults, errors):
+    observed = {}
     for vault in sorted(vaults):
-        for folder in sorted(vault.iterdir()):
-            if is_link(folder) or not folder.is_dir() or folder.name.startswith("."):
+        try:
+            observed[vault] = dict(published_notes(vault))
+        except (OSError, ValueError):
+            errors.append({"path": str(vault), "issue": "unreadable_reader_vault"})
+    return observed
+
+
+def reader_gaps(workspace, vaults, published, deliveries, observed=None):
+    results = []
+    if observed is None:
+        observed = observed_reader_notes(vaults, [])
+    for vault, entries in observed.items():
+        for entry, digest in sorted(entries.items()):
+            if entry in published:
                 continue
-            entry = named_entry(folder)
-            if entry in published or not entry.is_file():
-                continue
+            folder = entry.parent.parent
             result = {"entry": relative(workspace, entry), "title": folder.name, "state": "reader_identity_unverified"}
             receipts = []
             for package in deliveries.get(entry, []):
-                edition = same_edition(package, vault)
+                edition = same_edition(package, vault, {entry.relative_to(vault).as_posix(): digest})
                 if edition:
                     row = marker_json(package, DELIVERY)
                     receipts.append({"package": relative(workspace, package),
@@ -235,6 +252,113 @@ def reader_gaps(workspace, vaults, published, deliveries):
                 result["retained_source"] = relative(workspace, raw)
             results.append(result)
     return results
+
+
+def edition_inventory(workspace, rows, packages, present_notes, errors):
+    registered, artifacts = {}, {}
+    tracked = defaultdict(dict)
+    for category, _, row in rows:
+        for index, edition in enumerate((row, *row.get("history", []))):
+            publication = edition.get("publication") or {}
+            expected = publication.get("sha256")
+            if not isinstance(expected, str) or not HEX.fullmatch(expected):
+                continue
+            entry = scoped_path(workspace, publication["entry"]) if publication.get("entry") else None
+            package = scoped_path(workspace, edition["package"]) if edition.get("package") else None
+            role = "historical" if index else "current"
+            if package:
+                tracked[package].setdefault(expected, role + "_publication")
+            key = (category, row["id"], expected)
+            registered.setdefault(key, {"category": category, "project_id": row["id"], "role": role,
+                                        "sha256": expected, "entry": relative(workspace, entry) if entry else None,
+                                        "package": relative(workspace, package) if package else None,
+                                        "entry_matches": present_notes[entry] == expected if entry in present_notes else None})
+
+    def record(path, package, role, **facts):
+        metadata = path.stat()
+        location = relative(workspace, path)
+        artifacts[location] = {"path": location, "package": relative(workspace, package), "role": role,
+                               "bytes": metadata.st_size, **facts}
+
+    for package in sorted(set(packages) | set(tracked)):
+        if not package.is_dir():
+            continue
+        try:
+            ledger = local_child(package, ".course/ledger")
+            for pointer, role in READER_ARTIFACTS.items():
+                path = local_child(package, pointer)
+                if path.is_file():
+                    record(path, package, role,
+                           sha256=sha(path) if path.stat().st_size <= 12_000_000 else None)
+            publications = local_child(ledger, "publications")
+            if publications.is_dir():
+                for path in sorted(publications.iterdir()):
+                    if path.suffix == ".json" and HEX.fullmatch(path.stem) and not is_link(path) and path.is_file():
+                        record(path, package, tracked[package].get(path.stem, "unbound_frozen_publication"),
+                               expected_body_sha256=path.stem)
+            # Review directories contain identity-bound receipts, while ordinary assets are outside this audit.
+            for directory, role, depth, name in (
+                ("reader-revisions", "reader_revision", 2, "正文.md"),
+                ("preservation", "preservation_derivative", 1, "install.json"),
+            ):
+                target = local_child(ledger, directory)
+                if not target.is_dir():
+                    continue
+                candidates = (path for path in target.iterdir() if HEX.fullmatch(path.name)
+                              and not is_link(path) and path.is_dir())
+                for candidate in candidates:
+                    versions = [candidate] if depth == 1 else [
+                        path for path in candidate.iterdir() if HEX.fullmatch(path.name)
+                        and not is_link(path) and path.is_dir()
+                    ]
+                    for version in versions:
+                        path = local_child(version, name)
+                        if path.is_file():
+                            record(path, package, role, expected_body_sha256=version.name)
+        except (OSError, ValueError):
+            errors.append({"path": str(package), "issue": "unreadable_edition_artifacts"})
+    return {"registered": list(registered.values()), "package_artifacts": list(artifacts.values())}
+
+
+def source_registration_gaps(workspace, sources, registered):
+    extras, versions = [], []
+    wrappers = {path.parent for path in registered
+                if path.parent.parent in sources and VERSION_FOLDER.fullmatch(path.parent.name)}
+    versioned_sources = {path.parent for path in wrappers}
+    for source in sorted(sources):
+        for child in sorted(source.iterdir()):
+            if not child.is_dir() or is_link(child) or child in registered:
+                continue
+            if source not in versioned_sources or not VERSION_FOLDER.fullmatch(child.name):
+                extras.append(relative(workspace, child))
+                continue
+            projects = [entry for entry in sorted(child.iterdir()) if entry.is_dir() and not is_link(entry)]
+            extras.extend(relative(workspace, entry) for entry in projects if entry not in registered)
+            versions.append({"path": relative(workspace, child), "registered": child in wrappers, "registered_projects": sum(
+                entry in registered for entry in projects), "unregistered_project_directories": sum(
+                entry not in registered for entry in projects)})
+    return extras, versions
+
+
+def legacy_vault_exports(workspace, errors):
+    vault = workspace / LEGACY_VAULT
+    if not vault.is_dir() or is_link(vault):
+        return []
+    result = []
+    for folder, _, files in filtered_walk(vault, prune=lambda _, child: child == "原始资料", errors=errors):
+        for name in files:
+            path = folder / name
+            if path.suffix.casefold() != ".md":
+                continue
+            try:
+                if not is_link(path) and path.is_file():
+                    size = path.stat().st_size
+                    result.append({"entry": relative(workspace, path), "bytes": size,
+                                   "sha256": sha(path) if size <= 12_000_000 else None,
+                                   "role": "historical_export_note"})
+            except OSError:
+                errors.append({"path": str(path), "issue": "unreadable_legacy_export"})
+    return sorted(result, key=lambda row: row["entry"])
 
 
 def inventory(workspace):
@@ -267,6 +391,8 @@ def inventory(workspace):
         def prune(folder, child):
             if folder in (workspace / INPUT, workspace / LEGACY_VAULT) and child.startswith("."):
                 return True
+            if child == "tests" and folder.is_relative_to(workspace / ".runtime") and (folder / ".git").is_file():
+                return True
             return folder / child in registered_sources or folder / child in vaults or child == "原始资料"
 
         directory_count = 0
@@ -288,10 +414,7 @@ def inventory(workspace):
     registered_directories = sorted(
         (source / row["name"] for _, source, row in rows), key=lambda path: path.as_posix()
     )
-    extra_inputs = []
-    for source in sorted(registered_sources):
-        extra_inputs.extend(relative(workspace, child) for child in sorted(source.iterdir())
-                            if child.is_dir() and not is_link(child) and child not in by_source)
+    extra_inputs, version_containers = source_registration_gaps(workspace, registered_sources, by_source)
     unregistered_categories = [
         relative(workspace, folder) for folder in sorted((workspace / INPUT).iterdir())
         if folder.is_dir() and not is_link(folder) and not folder.name.startswith(".")
@@ -307,7 +430,11 @@ def inventory(workspace):
                                 "state": "needs_version_identity" if facts["substantive_file_candidates"]
                                 else "other_materials_need_classification"})
 
-    reader = reader_gaps(workspace, vaults, published, deliveries)
+    observed = observed_reader_notes(vaults, errors)
+    present_notes = {entry: digest for entries in observed.values() for entry, digest in entries.items()}
+    reader = reader_gaps(workspace, vaults, published, deliveries, observed)
+    editions = edition_inventory(workspace, rows, [workspace / row["path"] for row in packages], present_notes, errors)
+    exports = legacy_vault_exports(workspace, errors)
     external = []
     for item in (Path("下载暂存"), Path("采集输入/platform-materials"), LEGACY_VAULT,
                  Path("_ingest/platform-native-20261116"), Path("_ingest/attached-nonvideo-20261116")):
@@ -333,11 +460,17 @@ def inventory(workspace):
             "registered_source_directories_present": sum(p.is_dir() and not is_link(p) for p in registered_directories),
             "source_categories_outside_registry": len(unregistered_categories),
             "unregistered_within_bound_sources": len(extra_inputs),
+            "registered_version_containers": sum(row["registered"] for row in version_containers),
+            "unregistered_version_containers": sum(not row["registered"] for row in version_containers),
             "course_package_markers": len(packages),
             "package_classification": dict(sorted(Counter(row["state"] for row in packages).items())),
             "package_areas": dict(sorted(Counter(row["role"] for row in packages).items())),
             "vault_notes_not_bound_to_a_batch": len(reader),
             "historical_note_receipts_matched": sum(row["state"] == HISTORICAL_STATE for row in reader),
+            "vault_reader_notes": len(present_notes),
+            "registered_publication_roles": dict(sorted(Counter(row["role"] for row in editions["registered"]).items())),
+            "edition_artifact_roles": dict(sorted(Counter(row["role"] for row in editions["package_artifacts"]).items())),
+            "legacy_vault_exports": len(exports),
             "legacy_project_directories": len(old_archive),
             "legacy_directories_with_substantive_file_candidates": sum(
                 bool(row["metadata"]["substantive_file_candidates"]) for row in old_archive
@@ -348,9 +481,17 @@ def inventory(workspace):
         "root_areas": roots,
         "unregistered_categories": unregistered_categories,
         "unregistered_source_directories": extra_inputs,
+        "observed_version_containers": version_containers,
         "historical_batch_paths": sorted(other_manifests, key=lambda row: row["path"]),
         "course_package_observations": sorted(packages, key=lambda row: row["path"]),
         "reader_registration_gaps": reader,
+        "edition_observations": {
+            **editions,
+            "registered_vault_notes": [{"entry": relative(workspace, path), "sha256": digest,
+                                         "known_batch_path": path in published}
+                                        for path, digest in sorted(present_notes.items())],
+            "legacy_vault_exports": exports,
+        },
         "legacy_archive": old_archive,
         "historical_or_work_containers": external,
         "read_errors": errors,
@@ -360,7 +501,18 @@ def inventory(workspace):
 def exact_historical_binding(workspace, gap, categories, *, require_source=True, recorded_category=None):
     entry = local_child(workspace, gap["entry"])
     project = entry.parent.parent
-    vault = project.parent
+    possible = []
+    for root in categories:
+        if project == root or not project.is_relative_to(root):
+            continue
+        parts = project.relative_to(root).parts
+        if (len(parts) in (1, 2) or len(parts) == 3 and VERSION_FOLDER.fullmatch(parts[1])) and not any(
+            part.startswith(".") for part in parts
+        ):
+            possible.append(root)
+    if len(possible) != 1:
+        raise ValueError(f"教材入口不属于唯一登记的日常库 {entry}")
+    vault, = possible
     allowed_categories = categories.get(vault, set())
     if not allowed_categories or named_entry(project) != entry or project.name != gap["title"]:
         raise ValueError(f"教材入口不属于登记的日常库 {entry}")

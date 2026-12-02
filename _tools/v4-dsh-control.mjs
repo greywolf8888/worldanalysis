@@ -733,8 +733,8 @@ async function dispatch(args, mode = 'transfer') {
         ...(task.unifiedIntake ? [`原生单次目录选择器可用 _tools/dsh_baidu_folder_picker.py <实际选择器窗口编号> <预留返回的版本父目录> --task-id ${args.taskId}。回到同一个「设置下载路径」窗口，在唯一确认前独立读回确切路径和「设为默认路径」未勾选；若已勾选，只取消这个可见选项并读回。控件状态或选址不明时保留原对话框。本次官方默认位置继续沿用统一根。`] : []),
         `通过官方本机传输面板绑定同一任务。用 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --pane <实际传输面板 AutomationId> --row <本地传输行 AutomationId> --state <状态 AutomationId> --path <完整实际落盘位置 AutomationId>；有进度控件时也传 --progress。观察原操作进度或失败；可以确认已暂停且是同一原操作时，只用原客户端续传。不得将控件不可读视为完成。`,
         `监督原传输时使用 _tools/dsh_dedicated.py download-folder-space ${args.taskId} 读取当前 G 盘余量。返回 disk_full 时沿已登记的同一传输核对已实收；若客户端仍在写入，仅在官方面板暂停此项。保留原尝试，不重新提交。`,
-        `没有可用的控件标识时，从签名客户端打开实际单一任务行或其可见详情，使用 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --visible-row。工具只接受同一行的完整实际 G 盘落点及明确状态。`,
-        `官方已完成页仅显示保存父目录缩写时，先在已验签的客户端完成列表把原下载行置于可见范围，确认最大化、同一行的母项、位置、大小和时间均可见，并移开遮挡提示。再用 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --completed-row。若返回未匹配标题，先定位原完成行再读回。`,
+        `没有可用的控件标识时，先运行 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --visible-row --background-only。工具只接受同一行的完整实际 G 盘落点及明确状态。`,
+        `官方任务可能已经完成时，先用 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --completed-row --background-only。返回 awaiting_client_display 时，保持原任务和现有实际状态。在当前有前台控制许可且确需读回时，才把同一行置于验签客户端的可见范围并执行一次相同命令去掉 --background-only。暂停、缺前台许可或锁屏时保留断点，不借用其他输入工具也不轮询抢前景。`,
         `只用已验证的同一传输记录接收：_tools/dsh_dedicated.py receive-download-folder ${args.taskId} <官方观察记录文件主名>。部分本地文件要用同一传输面板的已完本地行和 --file 建立各自观察，随后逐个传 --closed-file <观察记录文件主名>。收件程序只导入完成且稳定的授权文件，写入不可覆盖回执。不要手写上述观察或下载回执。`,
       ] : download ? [
         `Worldanalysis 专用 DSH 下载 ${args.taskId}`,

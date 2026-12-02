@@ -214,8 +214,7 @@ function stageRow(stage, actionsShown, platformHold) {
   const body = element('div', 'control-stage-body');
   if (summary) body.append(element('p', 'control-summary', summary));
   const values = Array.isArray(stage.metrics) ? stage.metrics : [];
-  const metrics = renderMetrics(values.filter(metric => metric?.value !== 0
-    && !(stage.id === 'download' && metric?.label === '本地登记项目')));
+  const metrics = renderMetrics(values.filter(metric => !(stage.id === 'download' && metric?.label === '本地登记项目')));
   if (metrics.childElementCount) body.append(metrics);
   const inputs = Array.isArray(stage.actions) ? stage.actions : [];
   const actions = actionGroup(inputs.filter(action => {

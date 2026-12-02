@@ -40,6 +40,7 @@ let paintedFacets = null;
 let readerSequence = 0;
 let readerRow = null;
 let readerOpener = null;
+let readerCatalogScroll = 0;
 let loaded = false;
 let querying = false;
 let saving = false;
@@ -150,7 +151,7 @@ function prefs() {
 function remember() {
   if (!loaded) return;
   try {
-    const scroll = Math.max(0, Math.round(window.scrollY));
+    const scroll = Math.max(0, Math.round($('reader').hidden ? window.scrollY : readerCatalogScroll));
     localStorage.setItem(PREFS_KEY, JSON.stringify({...filter, pageLimit:page?.limit ?? baseCatalogLimit, scroll}));
   } catch {}
 }
@@ -300,10 +301,10 @@ function selectionControl(row, location) {
     const source = next && row.article_key ? {article_key:row.article_key} : {};
     void mutate('toggle', {id:row.id, selected:next, ...source}).then(() => {
       if (!hadFocus || ![document.body, box].includes(document.activeElement)) return;
-      if (location === 'reader' && !$('reader').open) return;
+      if (location === 'reader' && $('reader').hidden) return;
       const region = $(location === 'reader' ? 'reader-selection' : 'cards');
       const replacement = Array.from(region.querySelectorAll('[data-resource-pick]')).find(input => input.dataset.resourcePick === catalogFacets.displayId(row));
-      (replacement || (location === 'reader' ? $('reader').querySelector('[data-close]') : $('result-title'))).focus({preventScroll:true});
+      (replacement || (location === 'reader' ? $('reader-back') : $('result-title'))).focus({preventScroll:true});
     });
   });
   label.append(box, el('span', '', location === 'card' ? 'card-choice-label' : ''));
@@ -635,7 +636,11 @@ function paintDraft() {
       if (n.reportValidity()) moveTransfer(row.id,Number(n.value));
     });
     for (const control of [first, second, up, down, remove, jump]) control.setAttribute('aria-label', control.textContent + '：' + row.title);
-    controls.append(first, second, up, down, n, jump, remove);
+    const move = el('details', null, 'draft-move');
+    const moveLabel = el('summary', '移动到…');
+    moveLabel.setAttribute('aria-label', '移动到指定位置：' + row.title);
+    move.append(moveLabel, first, second, n, jump);
+    controls.append(up, down, move, remove);
     details.append(controls);
     li.append(details);
     return li;
@@ -648,7 +653,7 @@ function paintDraft() {
       control.getAttribute('aria-label') === focusedAction && control.dataset.boundary !== 'true');
     if (next) {
       next.disabled = false;
-      next.focus({preventScroll:true});
+      (next.closest('.draft-move')?.querySelector('summary') || next).focus({preventScroll:true});
     } else $('draft').querySelector('[data-close]').focus({preventScroll:true});
   }
   setInteractionState();
@@ -700,10 +705,16 @@ function articleImage(row) {
   const figure = el('figure', null);
   const img = image(row, () => figure.replaceWith(el('p', '图片暂无法打开。', 'muted')));
   if (!img) return null;
-  const link = outsideLink(null, img.src);
-  link.setAttribute('aria-label', '查看原图');
-  link.append(img);
-  figure.append(link);
+  const zoom = button(null, 'article-image-zoom');
+  zoom.setAttribute('aria-label', row.alt ? '放大图片：' + row.alt : '放大图片');
+  zoom.append(img);
+  zoom.addEventListener('click', () => {
+    const full = image(row, () => $('article-image-body').replaceChildren(el('p', '图片暂无法打开。', 'status-note')));
+    if (!full) return;
+    $('article-image-body').replaceChildren(full);
+    openDialog('article-image-dialog');
+  });
+  figure.append(zoom);
   if (row.alt) figure.append(el('figcaption', row.alt, 'muted'));
   return figure;
 }
@@ -904,16 +915,36 @@ function renderReader(row) {
   const textbookLink = row.action_pending ? null : textbook({obsidian_href:textbookHref});
   const shareLinks = baiduActions(row);
   const projectLinks = projectActions(row);
-  if (analysis || textbookLink || shareLinks.length || projectLinks.length) {
-    const actions = el('div', null, 'article-actions');
-    if (textbookLink) {
-      textbookLink.classList.add('article-share');
-      actions.append(textbookLink);
-    }
-    actions.append(...shareLinks, ...projectLinks);
-    if (analysis) actions.append(analysis);
-    article.append(actions);
+  const completion = courseCompletionRows(row);
+  if (row.card_summary || row.excerpt) article.append(el('p', row.card_summary || row.excerpt, 'article-excerpt'));
+  if (completion.length) {
+    const material = el('section', null, 'detail-section');
+    material.append(el('h2', '材料与使用范围'), factTable(completion));
+    article.append(material);
   }
+  const actions = el('div', null, 'article-actions');
+  if (textbookLink) actions.append(textbookLink);
+  else if (analysis) actions.append(analysis);
+  if (actions.children.length) article.append(actions);
+  const content = el('section', null, 'detail-section');
+  content.id = 'article-details';
+  content.append(el('h2', '详细内容'));
+  const blocks = row.blocks || [];
+  const cover = imageURL(row.cover?.url);
+  if (cover && !blocks.some(block => block.kind === 'image' && imageURL(block.url) === cover)) {
+    const figure = articleImage(row.cover);
+    if (figure) content.append(figure);
+  }
+  for (const block of blocks) {
+    if (block.kind === 'text') content.append(el('p', block.text));
+    if (block.kind !== 'image') continue;
+    const figure = articleImage(block);
+    if (figure) content.append(figure);
+  }
+  if (content.children.length > 1) article.append(content);
+  const related = el('section', null, 'detail-section');
+  related.id = 'article-versions';
+  related.append(el('h2', '版本与来源'));
   const followups = row.related_followups || [];
   const sources = relatedSection('sources',
     followups.some(entry => entry.relation === 'same_edition_source') ? '可核对的其他来源' : '其他来源',
@@ -921,31 +952,33 @@ function renderReader(row) {
   const versions = relatedSection('versions',
     followups.some(entry => entry.relation === 'different_edition') ? '可对照的其他版本' : '其他版本',
     row.other_versions);
-  if (sources) article.append(sources);
-  if (versions) article.append(versions);
-  if (row.relationship_pending === true) article.append(el('p', '版本关系待核实', 'muted'));
+  if (sources) related.append(sources);
+  if (versions) related.append(versions);
+  if (row.relationship_pending === true) related.append(el('p', '版本关系待核实', 'muted'));
   const decision = decisionSection(row.analysis_decision);
-  if (decision) article.append(decision);
-  const completion = courseCompletionRows(row);
-  if (completion.length) {
-    const details = el('details', null, 'article-relations');
-    details.append(el('summary', '分析与资料'), factTable(completion));
-    article.append(details);
+  if (decision) related.append(decision);
+  if (shareLinks.length || projectLinks.length || (textbookLink && analysis)) {
+    const secondary = el('div', null, 'article-actions');
+    secondary.append(...projectLinks, ...shareLinks);
+    if (textbookLink && analysis) secondary.append(analysis);
+    related.append(secondary);
   }
-  const blocks = row.blocks || [];
-  if (row.excerpt && !blocks.some(block => block.kind === 'text' && (block.text === row.excerpt || block.text.startsWith(row.excerpt)))) {
-    article.append(el('p', row.excerpt, 'article-excerpt'));
-  }
-  const cover = imageURL(row.cover?.url);
-  if (cover && !blocks.some(block => block.kind === 'image' && imageURL(block.url) === cover)) {
-    const figure = articleImage(row.cover);
-    if (figure) article.append(figure);
-  }
-  for (const block of blocks) {
-    if (block.kind === 'text') article.append(el('p', block.text));
-    if (block.kind !== 'image') continue;
-    const figure = articleImage(block);
-    if (figure) article.append(figure);
+  if (related.children.length > 1) article.append(related);
+  const sections = [content, related].filter(section => section.isConnected);
+  if (sections.length > 1) {
+    const outline = el('nav', null, 'article-outline');
+    outline.setAttribute('aria-label', '内容导航');
+    for (const section of sections) {
+      const link = el('a', section.firstChild.textContent);
+      link.href = '#' + section.id;
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        section.firstChild.tabIndex = -1;
+        section.firstChild.focus();
+      });
+      outline.append(link);
+    }
+    article.prepend(outline);
   }
 }
 function updateReaderPosition(key) {
@@ -953,12 +986,27 @@ function updateReaderPosition(key) {
   $('reader-prev').disabled = index <= 0;
   $('reader-next').disabled = index < 0 || index >= page.items.length - 1;
 }
-async function openReader(item, opener, section = '') {
+function readerLocation(requested, section, initial) {
+  const url = new URL(location.href);
+  url.hash = '';
+  for (const key of ['panel','article','details']) url.searchParams.delete(key);
+  url.searchParams.set('resource', requested.id);
+  if (articleKeyPattern.test(requested.article_key || '')) url.searchParams.set('article', requested.article_key);
+  if (['sources','versions'].includes(section)) url.searchParams.set('details', section);
+  history[initial ? 'pushState' : 'replaceState'](
+    {...history.state, ...(initial ? {catalogReader:true, catalogScroll:readerCatalogScroll} : {})}, '', url
+  );
+}
+async function openReader(item, opener, section = '', updateLocation = true) {
   const token = ++readerSequence;
   const requested = typeof item === 'string' ? {id:item} : item;
+  if (!resourceIdPattern.test(requested.id || '')) return;
   const key = catalogFacets.displayId(requested);
   const summary = page?.items.find(row => catalogFacets.displayId(row) === key);
   if (opener) readerOpener = {element:opener, id:key};
+  const first = $('reader').hidden;
+  if (first) readerCatalogScroll = history.state?.catalogReader ? history.state.catalogScroll : window.scrollY;
+  if (updateLocation) readerLocation(requested, section, first);
   readerRow = null;
   $('reader-title').textContent = summary?.title || '资料详情';
   notice('reader-meta');
@@ -966,12 +1014,15 @@ async function openReader(item, opener, section = '') {
   $('reader-body').replaceChildren(el('p', '加载中…', 'muted'));
   paintReaderPick();
   updateReaderPosition(key);
-  openDialog('reader');
-  $('reader-scroll').scrollTop = 0;
+  $('results').hidden = true;
+  $('reader').hidden = false;
+  $('skip-link').href = '#reader-title';
+  window.scrollTo({top:0});
+  $('reader-title').focus({preventScroll:true});
   try {
-    const params = requested.article_key ? '?' + new URLSearchParams({article:requested.article_key}) : '';
+    const params = articleKeyPattern.test(requested.article_key || '') ? '?' + new URLSearchParams({article:requested.article_key}) : '';
     const row = await api('/api/resource/' + encodeURIComponent(requested.id) + params);
-    if (token !== readerSequence || !$('reader').open) return;
+    if (token !== readerSequence || $('reader').hidden) return;
     readerRow = row;
     paintReaderPick();
     renderReader(row);
@@ -986,7 +1037,7 @@ async function openReader(item, opener, section = '') {
   } catch {
     if (token !== readerSequence) return;
     const retry = button('重新加载');
-    retry.addEventListener('click', () => void openReader(requested, undefined, section));
+    retry.addEventListener('click', () => void openReader(requested, undefined, section, false));
     $('reader-body').replaceChildren(el('p', '未能加载资料详情。', 'notice'), retry);
   }
 }
@@ -1002,7 +1053,7 @@ async function showOverview() {
   target.replaceChildren(el('p', '加载中…', 'muted'));
   openDialog('overview');
   try {
-    const info = await api('/api/meta');
+    const info = meta || await api('/api/meta');
     if (!$('overview').open) return;
     const heading = el('h3', '收录来源');
     const sites = el('ul', null, 'source-list');
@@ -1017,7 +1068,11 @@ async function showOverview() {
       row.append(el('dt', label), el('dd', fmt(count)));
       list.append(row);
     }
-    target.replaceChildren(heading, sites, list);
+    const settings = el('a', '保存位置', 'detail-link');
+    settings.href = '/control#control-paths';
+    target.replaceChildren(heading, sites, list, settings);
+    const discovery = await api('/api/discovery-readiness').catch(() => null);
+    if (discovery && $('overview').open) target.append(collectionStatus(discovery));
   } catch {
     target.replaceChildren(el('p', '未能加载资料来源，请重试。', 'notice'));
   }
@@ -1046,15 +1101,31 @@ document.addEventListener('keydown', event => {
     if (panel.contains(document.activeElement)) panel.querySelector('summary').focus();
   }
 });
-$('reader').addEventListener('close', () => {
+function closeReader(fromHistory = false) {
+  if ($('reader').hidden) return;
+  if (!fromHistory && history.state?.catalogReader) {
+    history.back();
+    return;
+  }
+  if (!fromHistory) {
+    const url = new URL(location.href);
+    for (const key of ['resource','article','details']) url.searchParams.delete(key);
+    url.hash = '';
+    history.replaceState(history.state, '', url);
+  }
   readerSequence++;
   readerRow = null;
   const opener = readerOpener;
   readerOpener = null;
-  if (opener?.element.isConnected) return;
+  $('reader').hidden = true;
+  $('results').hidden = false;
+  $('skip-link').href = '#results';
+  window.scrollTo({top:readerCatalogScroll});
   const card = Array.from($('cards').children).find(item => item.dataset.version === opener?.id);
-  (card?.querySelector('.title') || $('result-title')).focus({preventScroll:true});
-});
+  const original = opener?.element.isConnected && opener.element.getClientRects().length ? opener.element : null;
+  (original || card?.querySelector('.title') || $('result-title')).focus({preventScroll:true});
+}
+$('reader-back').addEventListener('click', () => closeReader());
 $('reader').addEventListener('keydown', event => {
   if (!event.altKey || !['ArrowLeft','ArrowRight'].includes(event.key)) return;
   event.preventDefault();
@@ -1062,7 +1133,11 @@ $('reader').addEventListener('keydown', event => {
 });
 $('reader-prev').addEventListener('click', () => neighbor(-1));
 $('reader-next').addEventListener('click', () => neighbor(1));
-$('queue').addEventListener('click', () => void showDraft());
+$('queue').addEventListener('click', event => {
+  if (!loaded || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  void showDraft();
+});
 $('progress').addEventListener('click', () => void showOverview());
 $('filters').addEventListener('submit', event => {
   event.preventDefault();
@@ -1146,7 +1221,7 @@ $('freeze').addEventListener('click', async () => {
   saving = true;
   setInteractionState();
   try {
-    const review = await api('/api/review', {revision:draft.revision, order_mode:$('mode').value});
+    const review = await api('/api/review', {revision:draft.revision, order_mode:'strict'});
     notice('review', '已保存 ' + fmt(review.items.length) + ' 项的顺序。');
   } catch (error) {
     notice('review', selectionFailure(error));
@@ -1160,7 +1235,17 @@ window.addEventListener('resize', scheduleCatalogFit);
 document.addEventListener('close', scheduleCatalogFit, true);
 window.addEventListener('popstate', () => {
   if (!loaded) return;
-  filter = {...(readLocationFilters() || DEFAULT), view:filter.view};
+  const link = new URLSearchParams(location.search);
+  const resource = link.get('resource');
+  if (resourceIdPattern.test(resource || '')) {
+    void openReader({id:resource, article_key:link.get('article')}, undefined, link.get('details'), false);
+    return;
+  }
+  const next = {...(readLocationFilters() || DEFAULT), view:filter.view};
+  const changed = urlFilters.some(key => next[key] !== filter[key]);
+  closeReader(true);
+  if (!changed) return;
+  filter = next;
   syncControls();
   void query({top:true});
 });
@@ -1180,7 +1265,7 @@ async function openLinkedView() {
   const link = new URLSearchParams(location.search);
   const resource = link.get('resource');
   if (resource && resourceIdPattern.test(resource)) {
-    await openReader({id:resource, article_key:link.get('article')}, undefined, link.get('details'));
+    await openReader({id:resource, article_key:link.get('article')}, undefined, link.get('details'), false);
     return;
   }
   switch (link.get('panel')) {
@@ -1190,19 +1275,6 @@ async function openLinkedView() {
     case 'analysis':
       $('analysis-open').click();
       break;
-    case 'progress':
-      await localPanel();
-      break;
-    case 'cleanup': {
-      await localPanel();
-      const heading = $('local-body').querySelector('.cleanup-group')?.closest('section')?.querySelector('h3');
-      if (heading && $('local-status').open) {
-        heading.tabIndex = -1;
-        heading.focus({preventScroll: true});
-        heading.scrollIntoView({block: 'start'});
-      }
-      break;
-    }
     case 'confirmation':
       await preconfirmPanel();
       break;
@@ -1210,6 +1282,20 @@ async function openLinkedView() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  const params = new URLSearchParams(location.search);
+  const panel = params.get('panel');
+  const views = {textbooks:textbookPanel, progress:localPanel, cleanup:cleanupPanel};
+  if (Object.hasOwn(views, panel) && !params.has('resource')) {
+    $('results').hidden = true;
+    $('resource-link').removeAttribute('aria-current');
+    $(panel + '-link').setAttribute('aria-current', 'page');
+    $('workspace-actions').hidden = panel !== 'progress';
+    $('skip-link').href = '#workspace-title';
+    const reading=views[panel]();
+    document.title = 'Worldanalysis · ' + $('workspace-title').textContent;
+    await reading;
+    return;
+  }
   try {
     [meta] = await Promise.all([api('/api/meta'), selection.load()]);
     if ($('playbooks-open')) $('playbooks-open').hidden = meta.playbooks !== true;

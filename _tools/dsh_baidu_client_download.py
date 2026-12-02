@@ -477,7 +477,11 @@ def _capture_transfer_window(client):
     return image, dpi
 
 
-def signed_visible_transfer_observation(client, expected_path):
+class NativeObservationUnavailable(ValueError):
+    """The exact original row is not readable through background controls."""
+
+
+def signed_visible_transfer_observation(client, expected_path, *, allow_visible_fallback=True):
     """Use the signed client's actual row instead of caller-provided status or path."""
     from dsh_download_receipt import require
 
@@ -489,6 +493,8 @@ def signed_visible_transfer_observation(client, expected_path):
     if observation is not None:
         evidence = {'method': 'signed_client_accessible_row'}
     else:
+        if not allow_visible_fallback:
+            raise NativeObservationUnavailable('后台控件未读到原传输行，保持原任务等待核对')
         import numpy as np
         from rapidocr_onnxruntime import RapidOCR
 
@@ -698,7 +704,8 @@ def _accessible_completed_row_evidence(snapshot, target, sibling_names, local_by
             'staging_parent_prefix': parent, 'displayed_size': sizes[0], 'client_row_time': row_at.isoformat()}
 
 
-def signed_completed_transfer_observation(client, expected_path, reserved_at, *, intake_binding=None):
+def signed_completed_transfer_observation(client, expected_path, reserved_at, *, intake_binding=None,
+                                          allow_visible_fallback=True):
     """Bind one signed Completed row to the fresh original staging tree without opening it."""
     from dsh_download_receipt import checked_time, require
 
@@ -723,6 +730,8 @@ def signed_completed_transfer_observation(client, expected_path, reserved_at, *,
         require(windows_client() == client, '官方客户端在读回期间已变化')
         return {'state': 'complete', 'path': str(target), 'progress_percent': 100, 'evidence': {**evidence, **local}}
 
+    if not allow_visible_fallback:
+        raise NativeObservationUnavailable('后台控件未读到原任务的完成行，保持原任务等待核对')
     image, dpi = _capture_transfer_window(client)
     import numpy as np
     from rapidocr_onnxruntime import RapidOCR

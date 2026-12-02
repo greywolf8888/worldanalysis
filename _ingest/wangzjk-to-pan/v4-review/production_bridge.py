@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import re
@@ -15,7 +15,9 @@ from time import monotonic
 from urllib.parse import unquote
 from course_completion import checked_file, completion_fields, current_received_issue, verified_companion_install
 from course_followups import CourseFollowups
+from cleanup_projection import cleanup_objects
 from catalog_model import ROOT, SITE, digest, exact_root_fact, now, read_bound, safe_text, source_key
+from catalog_topics import BUSINESS_CATEGORIES
 from native_reader import OBSIDIAN_OPEN, obsidian_href
 from workspace_paths import INPUT, RESULTS, inspect_path, normalize_path, path_bindings, read_bindings, read_object, reader_roots
 
@@ -36,7 +38,32 @@ TEXTBOOK_DISPLAY_FIELDS = {
     'title', 'category', 'category_label', 'course_completion', 'receipt_status', 'analysis_state',
     'analysis_scope', 'acceptance_state', 'scope_gaps', 'download_complete', 'analysis_date',
     'production_date', 'historical_readback_date', 'local_cleanup_state', 'local_cleanup_reader_state',
+    'topic', 'topic_label',
 }
+TEXTBOOK_SCOPE = {
+    'documented_scope_usable': 'complete',
+    'core_usable': 'support_missing',
+    'received_scope_usable': 'core_missing',
+    'historical_readable': 'historical_readable',
+    'legacy_entry_pending': 'historical_readable',
+}
+TEXTBOOK_TOPIC = {label: key for key, label in BUSINESS_CATEGORIES.items()}
+
+
+def display_only_textbook(item):
+    return {**{key: deepcopy(value) for key, value in item.items()
+               if key in TEXTBOOK_DISPLAY_FIELDS}, 'display_only': True}
+
+
+def textbook_topic(path, category, roots):
+    for root in roots:
+        if path.is_relative_to(root):
+            parts = path.relative_to(root).parts
+            if len(parts) >= 4 and parts[0] in TEXTBOOK_TOPIC:
+                return TEXTBOOK_TOPIC[parts[0]]
+    if category in BUSINESS_CATEGORIES:
+        return category
+    return TEXTBOOK_TOPIC.get(category, '')
 
 
 def stamp(value):
@@ -490,7 +517,7 @@ def pending_resource_ref(workspace, item, intake, manifest_path, registration, p
         return None
 
 
-def signed_reader_files(workspace, package, entry, publication):
+def signed_reader_files(workspace, package, entry, publication, *, verify_hashes=False):
     """Measure only current local files named by this edition's existing publication receipt."""
     expected = publication.get('sha256')
     if package is None or not isinstance(expected, str) or not HEX.fullmatch(expected):
@@ -526,6 +553,10 @@ def signed_reader_files(workspace, package, entry, publication):
             path = normalize_path(workspace, target)
             if path in paths or inspect_path(path, 'file')[0] != 'observed':
                 return {'files_needing_review': True}
+            if verify_hashes:
+                with path.open('rb') as stream:
+                    if file_digest(stream, 'sha256').hexdigest() != digest:
+                        return {'files_needing_review': True}
             paths.add(path)
             counts['bytes'] += path.lstat().st_size
             counts[kind] += 1
@@ -543,6 +574,7 @@ class LocalProjection:
         self.followups=CourseFollowups(BASE)
         self.last_result=None
         self.history_guard=Lock(); self.history_at=-float('inf'); self.history=[]
+        self.history_observed_at=None; self.history_display={}
         self.textbook_guard=Lock(); self.textbook_snapshot=None; self.textbook_pages={}
         self.ops={};self.catalog={};self.markers={};self.exact_recycle={}
         if getattr(lib,'provenance',None):
@@ -610,10 +642,15 @@ class LocalProjection:
         if not companions_readable:
             completion['textbook'] = 'companions_unavailable'
             completion.pop('cleanup', None)
+        web_reader_id = (sha256(href.encode('utf-8')).hexdigest()
+                         if href and integrity in ('same_registered_bytes', 'same_verified_independent_derivative')
+                         and completion.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')
+                         else None)
         return {'project_id':p.get('local_project_id'),'title':safe_text(p.get('title'),500),'category':p.get('category'),'sequence':p.get('sequence'),
                 'link_basis':basis,'receipt_status':p.get('batch_status'),'directory_present':dw.get('directory_present'),'download_complete':dw.get('download_complete'),
                 'file_count_in_registration':dw.get('registered_file_count'),'analysis_state':an.get('state'),'analysis_scope':an.get('scope_status'),'scope_gaps':an.get('scope_gap_count'),
                 'acceptance_state':ac.get('state'),'textbook_state':bk.get('state'),'textbook_integrity':integrity,'obsidian_href':href,
+                'web_book_id':web_reader_id,
                 'analysis_date':curr.get('analysis'),'production_date':curr.get('production'),
                 'course_completion':completion,**preservation}
 
@@ -737,6 +774,7 @@ class LocalProjection:
                 and course.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')):
             result['phase'] = 'delivered'
             result['reader_href'] = view['obsidian_href']
+            result['web_book_id'] = view.get('web_book_id')
             result['scope'] = course.get('originals')
             roots = reader_roots(workspace, self.roots(data))
             location = file_inside((project.get('textbook') or {}).get('entry'), roots)
@@ -745,6 +783,7 @@ class LocalProjection:
             if reader_facts.pop('files_needing_review', False):
                 result['phase'] = 'reader_review'
                 result.pop('reader_href')
+                result.pop('web_book_id')
             if reader and reader.as_posix() not in {row['path'] for row in result['folders'].values()}:
                 result['folders']['reader'] = {'path': reader.as_posix(), **reader_facts}
         elif facts is not None and view.get('analysis_state') == 'in_progress':
@@ -909,9 +948,18 @@ class LocalProjection:
             if monotonic() - self.history_at >= PROJECTION_CACHE_SECONDS:
                 self.history = historical_textbooks()
                 self.history_at = monotonic()
-            records = self.history
-        if records is None:
-            return None
+                if self.history is not None:
+                    self.history_observed_at = datetime.now(timezone.utc).isoformat()
+            if self.history is None:
+                cached = {path: deepcopy(item) for path, item in self.history_display.items()
+                          if path not in formal_entries and any(path.is_relative_to(root) for root in roots)}
+                return cached, False, self.history_observed_at
+            items = self.verified_historical_items(self.history, roots, formal_entries)
+            self.history_display = {path: display_only_textbook(item) for path, item in items.items()}
+            return items, True, self.history_observed_at
+
+    @staticmethod
+    def verified_historical_items(records, roots, formal_entries):
         items = {}
         seen = set(formal_entries)
         for row in records:
@@ -951,7 +999,8 @@ class LocalProjection:
         roots = self.roots(data)
         formal_entries = {Path(entry) for project in projects
                           if isinstance(entry := (project.get('textbook') or {}).get('entry'), str)}
-        history = self.historical_items(roots, formal_entries) if roots else {}
+        history, history_ready, history_observed_at = (self.historical_items(roots, formal_entries)
+                                                       if roots else ({}, True, None))
         overviews = []
         overview_paths = {}
         for root in sorted(roots):
@@ -961,46 +1010,76 @@ class LocalProjection:
                 overview_paths.update((path, root.parent.name) for path in overview_textbook_order(overview, root))
         formal = {Path(project['textbook']['entry']): project for project in rows if project['textbook'].get('entry')}
         reused = legacy_reuse_textbooks(projects, roots, overview_paths)
-        readers = {**reused, **(history or {})}
-        entries = dict.fromkeys([*formal, *(history or {}), *reused])
+        readers = {**reused, **history}
+        entries = dict.fromkeys([*formal, *history, *reused])
         ordered = [path for path in overview_paths if path in entries]
         ordered.extend(path for path in entries if path not in overview_paths)
-        return formal, readers, ordered, overviews, roots, history is not None
+        return formal, readers, ordered, overviews, roots, history_ready, history_observed_at
 
-    def textbooks(self, page):
+    def textbooks(self, page, *, q='', scope='', topic=''):
+        query = tuple(q.casefold().split())
+        cache_key = (page, query, scope, topic)
         with self.textbook_guard:
             observation = self.get()
             if observation['sync_state'] not in ('live', 'partial'):
-                cached = self.textbook_pages.get(page)
+                cached = self.textbook_pages.get(cache_key)
                 # A past display is neither a current file check nor authority for any action.
-                readonly = lambda item: {**{key: deepcopy(value) for key, value in item.items()
-                                            if key in TEXTBOOK_DISPLAY_FIELDS}, 'display_only': True}
                 return {'sync_state': 'pending_sync', 'page': page,
                         'observed_at': cached['observed_at'] if cached else observation['observed_at'],
+                        'history_sync_state': 'pending_sync',
+                        'history_observed_at': cached['history_observed_at'] if cached else None,
                         'display_only': cached is not None, 'count': cached['count'] if cached else None,
-                        'items': [readonly(item) for item in cached['items']] if cached else [],
-                        'overviews': [readonly(item) for item in cached['overviews']] if cached else []}
+                        'visible_count': cached['visible_count'] if cached else None,
+                        'topics': deepcopy(cached['topics']) if cached else [],
+                        'items': [display_only_textbook(item) for item in cached['items']] if cached else [],
+                        'overviews': [display_only_textbook(item) for item in cached['overviews']] if cached else []}
             data = observation['data'] or {}
-            formal, readers, ordered, overviews, _, history_ready = self.textbook_index(data)
+            formal, readers, ordered, overviews, roots, history_ready, history_observed_at = self.textbook_index(data)
+            selected = []
+            active_topics = set()
+            for path in ordered:
+                row = formal[path] if path in formal else readers[path]
+                topic_key = textbook_topic(path, row.get('category'), roots)
+                if topic_key:
+                    active_topics.add(topic_key)
+                if topic and topic != topic_key:
+                    continue
+                if query and not all(term in safe_text(row.get('title'), 500).casefold() for term in query):
+                    continue
+                completion = completion_fields(row) if path in formal else row['course_completion']
+                if scope and TEXTBOOK_SCOPE.get(completion.get('textbook')) != scope:
+                    continue
+                selected.append((path, topic_key))
             start = (page - 1) * 16
-            items = [self.project_view(formal[path], data, 'independently_registered') if path in formal else readers[path]
-                     for path in ordered[start:start+16]]
+            items = []
+            for path, topic_key in selected[start:start+16]:
+                row = (self.project_view(formal[path], data, 'independently_registered')
+                       if path in formal else readers[path])
+                if row['course_completion'].get('textbook'):
+                    items.append({**row, 'topic': topic_key, 'topic_label': BUSINESS_CATEGORIES.get(topic_key, '')})
             result = {'sync_state': observation['sync_state'] if history_ready else 'partial',
-                      'observed_at': observation['observed_at'],
-                      'display_only': False, 'page': page, 'count': len(ordered),
-                      'items': [item for item in items if item['course_completion'].get('textbook')], 'overviews': overviews}
+                      'observed_at': observation['observed_at'], 'display_only': False, 'page': page,
+                      'history_sync_state': 'live' if history_ready else 'pending_sync',
+                      'history_observed_at': history_observed_at,
+                      'count': len(selected) if history_ready or history_observed_at else None,
+                      'visible_count': len(selected),
+                      'topics': [{'value': key, 'label': label} for key, label in BUSINESS_CATEGORIES.items()
+                                 if key in active_topics],
+                      'items': items, 'overviews': overviews}
             if history_ready:
                 if self.textbook_snapshot is not data:
                     self.textbook_pages = {}
                     self.textbook_snapshot = data
-                if page == 1 or 0 <= start < len(ordered):
-                    self.textbook_pages[page] = deepcopy(result)
+                if page == 1 or 0 <= start < len(selected):
+                    if cache_key not in self.textbook_pages and len(self.textbook_pages) >= 64:
+                        self.textbook_pages.pop(next(iter(self.textbook_pages)))
+                    self.textbook_pages[cache_key] = deepcopy(result)
             return result
 
     def textbook_reader(self, workspace, href):
         path = reader_href_path(workspace, href)
         data = self.reader_data()
-        formal, readers, _, overviews, roots, _ = self.textbook_index(data)
+        formal, readers, _, overviews, roots, _, _ = self.textbook_index(data)
         if path in formal:
             view = self.project_view(formal[path], data, 'independently_registered')
             available = (view.get('obsidian_href') == href
@@ -1017,7 +1096,7 @@ class LocalProjection:
         if observation['sync_state'] not in ('live', 'partial'):
             raise ValueError(READER_UNAVAILABLE)
         return observation['data'] or {}
-    def cleanup_preparation(self):
+    def cleanup_preparation(self, workspace=BASE):
         s=self.get();d=s['data'] or {};l=exact_map(d.get('legacy_links') or []);ids={p['local_project_id'] for p in d.get('projects',[])}
         prior={k for k,v in self.markers.items() if v.get('cloud_cleanup_state')=='recycled_verified_exact_id'}
         mapped=sum(k in l and l[k] in ids for k in prior);blocks=[]
@@ -1029,7 +1108,8 @@ class LocalProjection:
                       'state':'needs_live_self_owned_id_and_exact_file_scope','A':'current exact local files, completeness and availability unverified',
                       'B':'current signed textbook coverage for every cloud child unverified','cloud_only_children':None,'deletion_authorized':False})
         return {'observed_at':s['observed_at'],'sync_state':s['sync_state'],'historic_exact_recycled':len(prior),'prior_recycled_linked_to_current_local_registration':mapped,
-                'A_verified_current':0,'B_verified_current':0,'new_delete_candidates':0,'needs_evidence_examples':blocks,'execution_allowed':False}
+                'A_verified_current':0,'B_verified_current':0,'new_delete_candidates':0,'needs_evidence_examples':blocks,
+                'execution_allowed':False,**cleanup_objects(workspace,s,self.lib.by_id)}
     def discovery(self):
         return {'catalog_observed_at':self.lib.observed_at,'existing_discovery_control':self.crawl,'public_checkpoint':getattr(self.lib,'discovery',None),
                 'discovery_network_started_by_review_ui':False,'old_whole_site_transfer':'paused',

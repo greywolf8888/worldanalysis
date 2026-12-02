@@ -3,6 +3,8 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,9 +13,10 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "_tools/course_production"
 with patch.object(sys, "path", [str(TOOLS), *sys.path]):
+    import native_dedup
     import retire_originals as retirement
-    from preservation import file_identity
-    from project import local_child, put, sha
+    from preservation import file_identity, proved_file
+    from project import CourseProject, inventory_files, local_child, put, read, sha
 
 
 OBSIDIAN = os.environ.get("WORLDANALYSIS_TEST_OBSIDIAN")
@@ -133,8 +136,123 @@ class RetireOriginalsTest(unittest.TestCase):
             retirement.operate(self.workspace, scope, "handoff")
         self.assertEqual(self.canonical.read_bytes(), self.data)
 
-    @unittest.skipUnless(OBSIDIAN and Path(OBSIDIAN).is_file(), "local Obsidian required")
-    def test_actual_obsidian_reopens_detached_and_retired_synthetic_course(self):
+    def native_fixture(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("requires FFmpeg and FFprobe for native footage")
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=64x64:rate=5:duration=10", "-f", "lavfi", "-i",
+                        "sine=frequency=250:sample_rate=24000:duration=10", "-c:v", "mpeg4", "-c:a", "aac",
+                        str(self.canonical)], check=True, capture_output=True, timeout=30)
+        self.data = self.canonical.read_bytes()
+        self.digest = sha(self.canonical)
+        video = self.manifest["source_videos"][self.name]
+        video["signed_intake_sha256"] = self.digest
+        video["copies"]["package_snapshot"] = {"path": str(self.canonical), **file_identity(self.canonical)}
+        media = self.package / ".course/ledger/01.json"
+        put(media, {**read(media), "sha256": self.digest})
+        current = {"sources": inventory_files(self.canonical.parent)}
+        put(self.package / ".course/project.json", {"schema": 1})
+        put(self.package / ".course/ledger/intake.json", current)
+        custody = self.package / ".course/raw-custody"
+        custody.mkdir()
+        keeper = custody / f"{self.digest}.mp4"
+        keeper.write_bytes(self.data)
+        evidence = keeper.with_suffix(".review.json")
+        selection = {**self.selection, "file": self.name}
+        binding = patch.object(native_dedup, "basis", return_value=(self.identity, self.manifest, self.row,
+                                                                   current, "完整验收"))
+        binding.start()
+        self.addCleanup(binding.stop)
+        roles = patch.object(native_dedup, "configured_reviewer", return_value="independent-fixture")
+        roles.start()
+        self.addCleanup(roles.stop)
+        record = {"schema_version": 1, "record_type": "course_native_custody_review", "basis": self.identity,
+                  "candidate": {"file": self.name, "path": str(self.canonical), "sha256": self.digest,
+                                **native_dedup.open_facts(self.canonical)},
+                  "keeper": {"path": str(keeper), **proved_file(keeper, self.digest)}, "decision": "通过",
+                  "reviewer": {"thread_id": "independent-fixture", "role": "测试agent",
+                               "reviewed_at": "2026-01-01T00:00:00+00:00"},
+                  "readback": {"reopened_keeper": True, "original_audio_confirmed": True, "media_duration_ms": 10_000,
+                               "excerpts": [
+                      {"at_ms": place, "position": label, "observation": "模拟片段，仅校验技术门禁"}
+                      for place, label in zip((150, 5_250, 9_625), ("开头", "中段", "结尾"))]}}
+        return selection, keeper, evidence, record
+
+    def test_native_allocation_release_preserves_current_raw_and_restore(self):
+        actual_reader = OBSIDIAN and Path(OBSIDIAN).is_file()
+        if actual_reader:
+            self.readable_fixture()
+        selection, keeper, evidence, record = self.native_fixture()
+        request = native_dedup.review_request(self.workspace, selection)
+        self.assertEqual(request["keeper"], record["keeper"])
+        self.assertEqual(request["receipt_path"], str(evidence))
+        self.assertEqual(request["media_duration_ms"], 10_000)
+        self.assertEqual(request["excerpt_windows_ms"]["结尾"], {"start_ms": 9_000, "end_ms": 9_999})
+        with self.assertRaises(FileNotFoundError):
+            native_dedup.plan(self.workspace, selection)
+        put(evidence, record)
+        scope = native_dedup.plan(self.workspace, selection)["scope"]
+        with self.assertRaises(FileNotFoundError):
+            native_dedup.operate(self.workspace, scope, "stage", self.workspace / "_exchange/control/decisions/missing.json")
+        decision = self.workspace / "_exchange/control/decisions/native-test-only.json"
+        put(decision, {"schema_version": 1, "record_type": "course_local_cleanup_authorization", "actor": "user",
+                       "decision": "approve", "method": scope["method"], "scope_sha256": scope["scope_sha256"],
+                       "candidate": scope["candidate"], "human_message_ref": "synthetic isolated test fixture"})
+        self.assertEqual(native_dedup.operate(self.workspace, scope, "stage", decision)["state"], "staged")
+        self.assertTrue(self.canonical.samefile(keeper))
+        self.assertEqual(CourseProject.open(self.package).validate_raw()[0]["sha256"], self.digest)
+        self.assertEqual(native_dedup.operate(self.workspace, scope, "restore")["state"], "restored")
+        self.assertFalse(self.canonical.samefile(keeper))
+        self.assertEqual(native_dedup.operate(self.workspace, scope, "stage", decision)["state"], "staged")
+        if actual_reader:
+            result = native_dedup.operate(self.workspace, scope, "finalize", decision, Path(OBSIDIAN))
+            self.assertNotEqual(result["reader_before_release"]["path"], result["reader_after_release"]["path"])
+        else:
+            with patch.object(native_dedup, "reader", return_value={"synthetic_reader_fixture": True}) as observer:
+                result = native_dedup.operate(self.workspace, scope, "finalize", decision)
+            self.assertEqual(observer.call_count, 2)
+        self.assertEqual(result["state"], "verified")
+        self.assertFalse(result["cloud_execution_allowed"])
+        self.assertEqual(result["verified_retired_allocation_bytes"], scope["candidate"]["allocated_bytes"])
+        self.assertEqual(native_dedup.operate(self.workspace, scope, "status")["location"], "released")
+        self.assertEqual(CourseProject.open(self.package).validate_raw()[0]["sha256"], self.digest)
+        self.assertTrue(self.canonical.samefile(keeper))
+        self.assertEqual(self.canonical.stat().st_nlink, 2)
+
+    def test_native_scope_protects_alternate_streams_and_changed_file_bytes(self):
+        selection, keeper, evidence, record = self.native_fixture()
+        put(evidence, record)
+        stream = Path(f"{self.canonical}:custody-proof")
+        stream.write_bytes(b"must remain part of the original")
+        with self.assertRaisesRegex(ValueError, "另行保存的数据流"):
+            native_dedup.plan(self.workspace, selection)
+        self.assertEqual(stream.read_bytes(), b"must remain part of the original")
+        stream.unlink()
+        keeper.write_bytes(b"different native bytes")
+        with self.assertRaisesRegex(ValueError, "登记指纹不一致"):
+            native_dedup.plan(self.workspace, selection)
+        self.canonical.write_bytes(b"different native bytes")
+        with self.assertRaisesRegex(ValueError, "入库后的原件有增删或变更"):
+            CourseProject.open(self.package).validate_raw()
+
+    def test_native_review_rejects_early_or_unbound_observations(self):
+        selection, _, evidence, record = self.native_fixture()
+        readback = record["readback"]
+        for position, bad_timestamp in ((0, 1_001), (1, 1), (2, 2), (2, 10_000)):
+            with self.subTest(position=position, timestamp=bad_timestamp):
+                excerpt = readback["excerpts"][position]
+                valid = excerpt["at_ms"]
+                excerpt["at_ms"] = bad_timestamp
+                put(evidence, record)
+                with self.assertRaisesRegex(ValueError, "时码须属于实际时长"):
+                    native_dedup.plan(self.workspace, selection)
+                excerpt["at_ms"] = valid
+        readback["media_duration_ms"] = 9_999
+        put(evidence, record)
+        with self.assertRaisesRegex(ValueError, "时码须属于实际时长"):
+            native_dedup.plan(self.workspace, selection)
+
+    def readable_fixture(self):
         old = "> - 模拟原件出处。\n"
         new = "> - 可按正文复现实例。\n"
         body = "# 当前课程\n\n按示例说明复核设置。 <!-- 段落出处 合成测试输入 -->\n\n> [!info]- 原课与配套资料\n" + new
@@ -143,6 +261,10 @@ class RetireOriginalsTest(unittest.TestCase):
             derived_body_sha256=sha(self.entry), parent_body_sha256=hashlib.sha256(body.replace(new, old).encode("utf-8")).hexdigest(),
             changes=[{"line": len(body.splitlines()), "original": old, "replacement": new}])
         self.identity["derived_body_sha256"] = sha(self.entry)
+
+    @unittest.skipUnless(OBSIDIAN and Path(OBSIDIAN).is_file(), "local Obsidian required")
+    def test_actual_obsidian_reopens_detached_and_retired_synthetic_course(self):
+        self.readable_fixture()
         scope = retirement.plan(self.workspace, self.selection)["scope"]
         decision = self.approve_fixture(scope)
         retirement.operate(self.workspace, scope, "stage", decision)

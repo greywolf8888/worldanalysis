@@ -15,7 +15,7 @@ from transfer_requests import DISPATCHES, RECEIPTS, TASKS, protocol_path, publis
 from workspace_paths import (
     CATALOG_CHECKPOINT_SCHEMA, CATALOG_DETAILS_SCHEMA, CLOUD_DESTINATION, INPUT, LEGACY_VERSION, UNIFIED_INTAKE_LAYOUT,
     PATH_CONFIG, REGISTRY, activate_version, cloud_destination, job_target, path_bindings,
-    preflight, reader_roots, rollback_version, save_version, snapshot,
+    preflight, reader_roots, relocation_plan, rollback_version, save_relocated_version, save_version, snapshot,
 )
 
 
@@ -56,6 +56,52 @@ class WorkspacePathsTest(unittest.TestCase):
         (self.vault.parent / "测试分析稿件").mkdir()
         with self.assertRaisesRegex(ValueError, "登记已变化"):
             self.verify({"intake": proposal}, revision=initial["revision"])
+
+    def test_relocation_prepares_explicit_new_version_and_preserves_frozen_source(self):
+        other = TemporaryDirectory(dir=self.workspace.parent)
+        self.addCleanup(other.cleanup)
+        target = Path(other.name).resolve()
+        target_registry = target / REGISTRY
+        target_registry.parent.mkdir(parents=True)
+        source_dir = target / self.source.relative_to(self.workspace)
+        vault = target / self.vault.relative_to(self.workspace)
+        source_dir.mkdir(parents=True)
+        vault.mkdir()
+        manifest = target_registry.with_name("批次.json")
+        binding = {"source": str(source_dir), "vault": str(vault)}
+        manifest.write_text(json.dumps({**binding, "dispatch_registry": str(target_registry)}), encoding="utf8")
+        target_registry.write_text(json.dumps({
+            "schema": 1, "root": str(target / INPUT),
+            "bindings": {"分类": {**binding, "category": "分类", "manifest": str(manifest)}},
+        }), encoding="utf8")
+
+        proposal = {"history_backup": "历史备份"}
+        (self.workspace / "历史备份").mkdir()
+        preview = self.verify(proposal)
+        version = save_version(proposal, workspace=self.workspace, revision=preview["revision"],
+                               proposal_id=preview["proposal_id"])
+        activate_version(version["saved_version_id"], workspace=self.workspace, revision=version["revision"])
+        original = (self.workspace / PATH_CONFIG).read_bytes()
+
+        plan = relocation_plan(self.workspace, workspace=target)
+        self.assertEqual(plan["state"], "prepare_target")
+        with self.assertRaisesRegex(ValueError, "目标未就绪"):
+            save_relocated_version(self.workspace, workspace=target, migration_id=plan["migration_id"])
+        self.assertFalse((target / PATH_CONFIG).exists())
+        (target / "历史备份").mkdir()
+        plan = relocation_plan(self.workspace, workspace=target)
+        self.assertEqual(plan["state"], "ready_to_save")
+        self.assertFalse(plan["cloud_authorization_migrated"])
+        with self.assertRaisesRegex(ValueError, "预检已变化"):
+            save_relocated_version(self.workspace, workspace=target, migration_id="wrong")
+        saved = save_relocated_version(self.workspace, workspace=target, migration_id=plan["migration_id"])
+        self.assertEqual(path_bindings(workspace=target)["version_id"], LEGACY_VERSION)
+        active = activate_version(saved["saved_version_id"], workspace=target, revision=saved["revision"])
+        self.assertEqual(path_bindings(workspace=target)["paths"]["history_backup"], (target / "历史备份").as_posix())
+        self.assertEqual((self.workspace / PATH_CONFIG).read_bytes(), original)
+        self.assertEqual(path_bindings(workspace=self.workspace)["version_id"], version["saved_version_id"])
+        restored = rollback_version(workspace=target, revision=active["revision"])
+        self.assertEqual(restored["path_config"]["active_version_id"], LEGACY_VERSION)
 
     def test_preflight_rejects_overlap_traversal_reparse_and_unavailable_capacity(self):
         for target in (self.source, self.vault.parent, self.manifest, "../超出范围"):

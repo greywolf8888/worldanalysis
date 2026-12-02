@@ -36,9 +36,9 @@ function harness(api, extra = {}) {
   };
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
-  const view = runInNewContext(`${script}\n({renderTransferRequest,localPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
+  const view = runInNewContext(`${script}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
-    location: {search: ''}, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    location: {pathname: '/', search: ''}, history: {replaceState(){}}, URLSearchParams, AbortController, setTimeout, clearTimeout,
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
     ...extra,
   });
@@ -64,7 +64,7 @@ test('signed batch shows verified receipt, scope and reader actions without stal
   const container = el('div');
   view.renderTransferRequest(container, delivered());
   const labels = texts(container);
-  assert.ok(labels.includes('原申请项目均已正式交付。'));
+  assert.ok(labels.includes('本轮已处理 2 项。'));
   assert.ok(labels.includes('实收原件 7 件'));
   assert.ok(labels.includes('已交付 · 核心待补'));
   for (const label of ['打开资源说明', '用 Obsidian 打开教材', '原件 · G:/原件/乙', '工作稿 · G:/工作稿/乙', '教材 · G:/教材/乙']) {
@@ -77,7 +77,7 @@ test('signed batch shows verified receipt, scope and reader actions without stal
   const changed = delivered();
   changed.batch_items[1].phase = 'reader_review';
   view.renderTransferRequest(container, changed);
-  assert.ok(texts(container).includes('原批次已完成交付，部分文件待核实。'));
+  assert.ok(texts(container).includes('原批次已有交付记录，部分文件待核实。'));
   assert.ok(texts(container).includes('交付文件待核实 · 核心待补'));
   assert.ok(!texts(container).includes('用 Obsidian 打开教材'));
   assert.ok(flatten(container).find(node => node.dataset.batchFolders === '2').open);
@@ -92,7 +92,7 @@ test('pending originals show an independently verified explanation without textb
   const local = {title: '同名项目', analysis_state: 'awaiting_originals', resource_open: open,
     claimed_at: claim, phase_updated_at: registration};
   const row = view.projectState(local);
-  assert.ok(texts(row).includes('取得同版原件后继续。'));
+  assert.ok(texts(row).includes('如取得同版原件，可补充到此项目。'));
   assert.ok(texts(row).some(label => label.startsWith('领取 ')));
   assert.ok(!texts(row).includes('用 Obsidian 打开教材'));
   await flatten(row).find(node => node.textContent === '打开资源说明').handlers.click();
@@ -107,7 +107,7 @@ test('pending originals show an independently verified explanation without textb
   view.renderTransferRequest(container, result);
   assert.ok(texts(container).includes('待原件'));
   assert.ok(texts(container).includes('打开资源说明'));
-  assert.ok(!texts(container).includes('原申请项目均已正式交付。'));
+  assert.ok(!texts(container).some(label => label?.startsWith('本轮已处理')));
   assert.ok(!texts(container).includes('用 Obsidian 打开教材'));
 });
 
@@ -146,19 +146,15 @@ test('one unavailable progress projection leaves current and local results visib
   const {get, view} = harness(async path => {
     if (path === '/api/local-status') return {sync_state: 'live', current_production: {title: '项目甲', analysis_state: 'awaiting_acceptance'}, counts: {own_textbook_entries: 1}};
     if (path === '/api/local-projects?page=1') return {sync_state: 'live', count: 1, items: [{title: '项目乙', receipt_status: '已验收（配套待补）', course_completion: {originals: 'support_missing'}}]};
-    if (path === '/api/cleanup-readiness') return {sync_state: 'live', historic_exact_recycled: 3};
     throw new Error('offline');
   });
   await view.localPanel();
-  const labels = texts(get('local-body'));
+  const labels = texts(get('workspace-body'));
   assert.ok(labels.includes('部分记录暂不可核实。'));
   assert.ok(labels.includes('项目甲'));
   assert.ok(labels.includes('项目乙'));
-  assert.ok(labels.includes('网盘历史回收'));
+  assert.ok(labels.includes('维护详情'));
   assert.equal(labels.filter(label => label === '配套待补').length, 1);
-  const panel = get('local-status');
-  panel.open = false;
-  panel.handlers.close();
 });
 
 test('review progress keeps the last result read-only across failure and rejects an older response', async () => {
@@ -183,9 +179,14 @@ test('review progress keeps the last result read-only across failure and rejects
     return {sync_state: 'live', count: 0, items: []};
   }, {setTimeout(run, delay) { assert.equal(delay, 3500); queued = run; return 1; }, clearTimeout() { queued = null; }});
   await view.localPanel();
-  const container = get('local-body');
+  const container = get('workspace-body');
   const labels = () => texts(container);
   const stage = () => flatten(container).find(node => node.dataset.reviewStage === 'regression');
+  const maintenance = flatten(container).find(node => node.className.includes('maintenance-details'));
+  assert.ok(calls.every(([path])=>path!=='/api/local-status?view=run'));
+  maintenance.open = true;
+  maintenance.handlers.toggle();
+  await new Promise(resolve => setImmediate(resolve));
   assert.ok(labels().includes('本次进度待核实。'));
   assert.equal(stage(), undefined);
   await queued();
@@ -202,10 +203,11 @@ test('review progress keeps the last result read-only across failure and rejects
   assert.ok(labels().includes('已完成'));
   assert.ok(labels().every(label => !label?.includes('仅供查看')));
   assert.equal(stage().open, true);
-  const pane = get('local-status');
-  pane.open = false;
-  pane.handlers.close();
-  assert.equal(queued, null);
+  maintenance.open = false;
+  maintenance.handlers.toggle();
+  const count=calls.length;
+  await queued();
+  assert.equal(calls.length,count);
   assert.ok(calls.every(([, body]) => body === undefined));
 });
 
@@ -228,7 +230,7 @@ test('one grouped confirmation uses the existing draft and follows the group by 
   await view.preconfirmPanel();
   const area = get('preconfirm-body');
   assert.ok(texts(area).includes('本组办理清单前 2 项。其他资料留在清单。'));
-  const action = flatten(area).find(node => node.textContent === '先转存本组，再下载');
+  const action = flatten(area).find(node => node.textContent === '保存并制作教材');
   assert.equal(action.disabled,false);
   await action.handlers.click();
   assert.equal(get('preconfirmation-title').textContent,'本组进度');
@@ -238,6 +240,94 @@ test('one grouped confirmation uses the existing draft and follows the group by 
   assert.ok(flatten(area).some(node => node.href === '/?group=' + groupId));
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
     ['/api/preconfirmation',null],['/api/confirm',input],['/api/confirm?group_id=' + groupId,null]]);
+});
+
+test('the selected full scope matches the saved POST and the original request is recovered', async () => {
+  const snapshot = 'e'.repeat(64);
+  const requestId = 'transfer-'+'b'.repeat(40);
+  const calls = [];
+  const {get,view} = harness(async (path,body) => {
+    calls.push([path,body]);
+    if (path === '/api/preconfirmation') return {draft_revision:9,snapshot_id:snapshot,request_available:true,
+      recovery_available:true,maximum_request_items:4,maximum_group_items:2,
+      ordered_items:[{title:'项目甲'},{title:'项目乙'},{title:'项目丙'}]};
+    if (path === '/api/confirm?order_mode=recover') return {request_id:null};
+    if (path === '/api/confirm') return {request_id:requestId};
+    if (path === '/api/confirm?request_id='+requestId) return delivered({request_id:requestId,draft_revision:9});
+    throw new Error('unexpected request');
+  });
+  await view.preconfirmPanel();
+  const area = get('preconfirm-body');
+  const strategy = flatten(area).find(node => node.id==='acquisition-strategy');
+  strategy.value = 'all';
+  strategy.handlers.change();
+  assert.ok(texts(area).includes('本次办理清单全部 3 项。'));
+  await flatten(area).find(node => node.textContent==='保存并制作教材').handlers.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ['/api/preconfirmation',null],['/api/confirm?order_mode=recover',null],
+    ['/api/confirm',{revision:9,snapshot_id:snapshot,order_mode:'strict',transport_first:true}],
+    ['/api/confirm?request_id='+requestId,null],
+  ]);
+});
+
+test('unknown confirmation result exposes a read-only check and never replays the POST', async () => {
+  const calls = [];
+  const {get,view} = harness(async (path,body) => {
+    calls.push([path,body]);
+    if(path==='/api/preconfirmation')return {draft_revision:1,snapshot_id:'a'.repeat(64),
+      ordered_items:[{title:'项目甲'}],maximum_request_items:4,maximum_group_items:2,request_available:true};
+    if(path==='/api/confirm?order_mode=recover')return {request_id:null};
+    throw new Error('unknown write outcome');
+  });
+  await view.preconfirmPanel();
+  const area=get('preconfirm-body');
+  const action=flatten(area).find(node=>node.textContent==='保存并制作教材');
+  await action.handlers.click();
+  assert.equal(action.disabled,true);
+  assert.ok(texts(area).includes('上次提交结果还未确认，请检查原申请。'));
+  await flatten(area).find(node=>node.textContent==='刷新核对状态').handlers.click();
+  assert.ok(texts(area).includes('尚未查到此次提交结果。请继续检查原申请。'));
+  await action.handlers.click();
+  assert.equal(calls.filter(([,body])=>body!==undefined).length,1);
+});
+
+test('group page distinguishes processing outcome, source limits and authoritative eligibility', () => {
+  const {view}=harness();
+  const report={state:'projects_received',processing_round_status:'finished',next_group_eligible:true,
+    transferred_count:2,received_count:2,delivered_count:1,items:[
+      {title:'入口项目',processing_round_status:'finished',gap_reason:'source_insufficient',outcome_type:'resource_note'},
+      {title:'部分教材',processing_round_status:'finished',gap_reason:'source_insufficient',outcome_type:'received_scope_textbook'},
+    ]};
+  let labels=texts(view.renderAcquisitionGroup(report));
+  assert.ok(labels.includes('本轮已处理 2 项'));
+  assert.ok(labels.includes('资料说明'));
+  assert.ok(labels.includes('收到范围教材'));
+  assert.ok(labels.includes('下一组可继续，从转存清单查看'));
+  assert.ok(!labels.includes('完整教材'));
+  report.processing_round_status='repair_required';
+  report.next_group_eligible=false;
+  report.items[0].processing_round_status='waiting_transport';
+  report.items[0].gap_reason='transport_incomplete';
+  report.items[1].processing_round_status='repair_required';
+  report.items[1].gap_reason='received_content_unresolved';
+  labels=texts(view.renderAcquisitionGroup(report));
+  assert.ok(labels.includes('资料尚未完整实收'));
+  assert.ok(labels.includes('已收到的资料仍需修复或复验'));
+  assert.ok(!labels.includes('下一组可继续，从转存清单查看'));
+});
+
+test('group progress distinguishes a queued offer from actual analysis and holds unknown sends', () => {
+  const {view}=harness();
+  const report={state:'projects_received',items:[
+    {title:'等待认领',state:'received',analysis_offer:{state:'queued',queued_at:'2026-12-02T14:47:36+08:00'}},
+    {title:'已开工',state:'received',analysis_offer:{state:'work_started'}},
+    {title:'等待核对',state:'received',analysis_offer:{state:'queue_result_unknown'}},
+  ]};
+  const labels=texts(view.renderAcquisitionGroup(report));
+  assert.ok(labels.some(label=>label?.startsWith('已安排分析，等待领取')));
+  assert.ok(labels.includes('分析已开始'));
+  assert.ok(labels.includes('上次安排结果待核对，保留原记录'));
+  assert.ok(!labels.some(label=>/重新提交|重新开始/.test(label||'')));
 });
 
 const books = (overrides = {}) => ({
@@ -254,7 +344,7 @@ test('a dated cached textbook page remains visible without reader or priority ac
   const cached = books({sync_state: 'pending_sync', display_only: true});
   const {get, view} = harness(async () => cached, {analysisLocalAction: () => { priorityCalls++; return null; }});
   await view.textbookPanel();
-  const labels = texts(get('local-body'));
+  const labels = texts(get('workspace-body'));
   assert.ok(labels.includes('课程甲'));
   assert.match(labels.join(' '), /上次核对/);
   assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开/);
@@ -262,11 +352,27 @@ test('a dated cached textbook page remains visible without reader or priority ac
   assert.equal(view.projectPageAvailable(cached), false, 'operational pages must still reject cached observations');
 });
 
+test('a stale historical item preserves the title and disables the reader while the live formal item keeps it', async () => {
+  const {get,view}=harness(async path => {
+    assert.equal(path,'/api/textbooks?page=1');
+    return books({sync_state:'partial',history_observed_at:'2026-12-01T10:59:59+08:00',
+      count:null,visible_count:2,items:[
+        {...books().items[0],web_book_id:'a'.repeat(64)},
+        {...books().items[0],title:'历史教材甲',display_only:true,web_book_id:'b'.repeat(64)},
+      ]});
+  });
+  await view.textbookPanel();
+  const nodes=flatten(get('workspace-body'));
+  assert.ok(nodes.some(item=>item.textContent==='历史教材甲'));
+  assert.ok(nodes.some(item=>item.href?.includes('book='+'a'.repeat(64))));
+  assert.ok(!nodes.some(item=>item.href?.includes('book='+'b'.repeat(64))));
+});
+
 test('a first unavailable textbook read does not claim an empty library', async () => {
   const {get, view} = harness(async () => books({sync_state: 'pending_sync', display_only: false,
     observed_at: null, count: null, items: [], overviews: []}));
   await view.textbookPanel();
-  const labels = texts(get('local-body'));
+  const labels = texts(get('workspace-body'));
   assert.ok(labels.includes('教材记录暂不可读。'));
   assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开/);
 });
@@ -278,16 +384,16 @@ test('network refresh failure preserves last textbooks as read-only until recove
     return books({items: [{...books().items[0], title: phase === 'recovered' ? '课程乙' : '课程甲'}]});
   });
   await view.textbookPanel();
-  assert.ok(texts(get('local-body')).includes('在 Obsidian 打开教材'));
+  assert.ok(texts(get('workspace-body')).includes('在 Obsidian 打开教材'));
   phase = 'failed';
   await view.textbookPanel();
-  let labels = texts(get('local-body'));
+  let labels = texts(get('workspace-body'));
   assert.ok(labels.includes('课程甲'));
   assert.match(labels.join(' '), /上次核对/);
   assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开/);
   phase = 'recovered';
   await view.textbookPanel();
-  labels = texts(get('local-body'));
+  labels = texts(get('workspace-body'));
   assert.ok(labels.includes('课程乙'));
   assert.ok(labels.includes('在 Obsidian 打开教材'));
   assert.doesNotMatch(labels.join(' '), /上次核对|课程甲/);
@@ -299,10 +405,10 @@ test('an explicitly verified empty library replaces an older cached page', async
   await view.textbookPanel();
   result = books({count: 0, items: [], overviews: []});
   await view.textbookPanel();
-  assert.ok(texts(get('local-body')).includes('暂无可打开的教材。'));
+  assert.ok(texts(get('workspace-body')).includes('暂无可打开的教材。'));
   result = books({sync_state: 'pending_sync', display_only: false, count: null, items: [], overviews: []});
   await view.textbookPanel();
-  const labels = texts(get('local-body'));
+  const labels = texts(get('workspace-body'));
   assert.doesNotMatch(labels.join(' '), /课程甲|暂无可打开/);
   assert.match(labels.join(' '), /上次核对/);
 });
@@ -315,7 +421,7 @@ test('pagination failure and recovery update the overview and every action with 
       overviews: [{title: '课程总览', obsidian_href: 'obsidian://open?path=G%3A%2F'+(failNext?'old':'current')}]});
   });
   await view.textbookPanel();
-  const body = get('local-body');
+  const body = get('workspace-body');
   await flatten(body).find(node => node.textContent === '下一页').handlers.click();
   await new Promise(resolve => setImmediate(resolve));
   let labels = texts(body);

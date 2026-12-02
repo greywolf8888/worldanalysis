@@ -2098,9 +2098,11 @@ def download_folder_space(task_id):
 
 
 def observe_download_folder(task_id, pane, row, state, local_path, progress_id=None, file=None, *,
-                            visible_row=False, completed_row=False):
-    from dsh_baidu_client_download import (OBSERVATIONS, UNIFIED_INTAKE_LAYOUT, client_transfer_observation, same_binary,
-                                          signed_visible_transfer_observation, windows_client)
+                            visible_row=False, completed_row=False, background_only=False):
+    from dsh_baidu_client_download import (
+        OBSERVATIONS, UNIFIED_INTAKE_LAYOUT, NativeObservationUnavailable, client_transfer_observation, same_binary,
+        signed_completed_transfer_observation, signed_visible_transfer_observation, windows_client,
+    )
 
     task, auth, attempt, _, attempt_ref = official_folder_attempt(task_id)
     policy = transfer_policy()
@@ -2111,18 +2113,24 @@ def observe_download_folder(task_id, pane, row, state, local_path, progress_id=N
         raise ValueError('原尝试的官方客户端已换版本，先核对原结果')
     target = PROJECT / task['staging_folder']
     expected = target / file if file is not None else target
+    if background_only and not (visible_row or completed_row):
+        raise ValueError('--background-only 适用于原传输行或完成行自动读回')
     if visible_row or completed_row:
         if any(value is not None for value in (pane, row, state, local_path, progress_id)):
             raise ValueError('自动读取签名客户端时不接受调用者提供的界面控件')
-        if completed_row:
-            from dsh_baidu_client_download import signed_completed_transfer_observation
-
-            if file is not None:
-                raise ValueError('完成表的组合读回只适用于整个母文件夹')
-            options = {'intake_binding': auth['intake_binding']} if task.get('intake_layout') == UNIFIED_INTAKE_LAYOUT else {}
-            pane_result = signed_completed_transfer_observation(client, expected, attempt['reserved_at'], **options)
-        else:
-            pane_result = signed_visible_transfer_observation(client, expected)
+        options = {'allow_visible_fallback': False} if background_only else {}
+        try:
+            if completed_row:
+                if file is not None:
+                    raise ValueError('完成表的组合读回只适用于整个母文件夹')
+                if task.get('intake_layout') == UNIFIED_INTAKE_LAYOUT:
+                    options['intake_binding'] = auth['intake_binding']
+                pane_result = signed_completed_transfer_observation(client, expected, attempt['reserved_at'], **options)
+            else:
+                pane_result = signed_visible_transfer_observation(client, expected, **options)
+        except NativeObservationUnavailable as unavailable:
+            return {'task_id': task_id, 'attempt_ref': attempt_ref, 'state': 'awaiting_client_display',
+                    'reason': str(unavailable)}
         row_identity = 'signed-absolute-path\0' + os.path.normcase(str(target))
     else:
         if not all(value is not None for value in (pane, row, state, local_path)):
@@ -2671,6 +2679,8 @@ def main(argv=None):
     observation_mode = observe_folder.add_mutually_exclusive_group()
     observation_mode.add_argument('--visible-row', action='store_true')
     observation_mode.add_argument('--completed-row', action='store_true')
+    observe_folder.add_argument('--background-only', action='store_true',
+                                help='仅使用后台控件，未读到时保留原任务且不录入进度')
     observe_folder.add_argument('--progress')
     observe_folder.add_argument('--file')
     receive_folder = commands.add_parser('receive-download-folder', help='接收已由同一正式传输明确完成的本机实物')
@@ -2738,7 +2748,8 @@ def main(argv=None):
             record = registered_baidu_browser_handoff()
         elif args.action == 'observe-download-folder':
             record = observe_download_folder(args.task_id, args.pane, args.row, args.state, args.path, args.progress,
-                                             args.file, visible_row=args.visible_row, completed_row=args.completed_row)
+                                             args.file, visible_row=args.visible_row, completed_row=args.completed_row,
+                                             background_only=args.background_only)
         elif args.action == 'receive-download-folder':
             record = receive_download_folder(args.task_id, args.observation_id, args.closed_file)
         elif args.action == 'finalize-download-file':

@@ -691,6 +691,50 @@ def rollback_version(*, revision, workspace=BASE):
     return _switch_version(workspace, revision, "rollback")
 
 
+def relocation_plan(source_workspace, *, workspace=BASE):
+    """Propose an explicitly rechecked future binding without copying either registry."""
+    target = Path(workspace).absolute()
+    source = Path(source_workspace)
+    if (not source.is_absolute() or source.resolve(strict=True) != source
+            or target.resolve(strict=True) != target or overlaps(source, target)):
+        raise ValueError("请分别使用不重叠的原项目根和新项目根")
+    original = read_path_config(source)
+    source_state, categories = read_bindings(source)
+    if source_state != "observed" or any(row["state"] != "observed" for row in categories):
+        raise ValueError("原项目正式目录尚待核实")
+    active, _ = active_versions(original)
+    version = original["versions"].get(active, {})
+    overrides = version.get("overrides", {})
+    if not overrides:
+        raise ValueError("原项目没有需要重绑的自定义本地位置")
+    proposal = {key: (target / Path(value).relative_to(source)).as_posix() for key, value in overrides.items()}
+    current = snapshot(target)
+    minimum = version.get("minimum_free_bytes")
+    preflight_result = preflight(proposal, workspace=target, revision=current["revision"],
+                                 minimum_free_bytes=minimum)
+    for key, value in overrides.items():
+        if inspect_path(Path(value), "directory")[0] != "observed":
+            raise ValueError(f"原项目的{PROPOSAL_ROLES[key]}尚不可读")
+    blockers = formal_path_blocks(target, {"overrides": proposal})
+    state = "ready_to_save" if not blockers and all(
+        row["state"] == "observed" for row in preflight_result["paths"]) else "prepare_target"
+    identity = {"source_workspace": source.as_posix(), "source_version_id": active,
+                "source_config_sha256": digest(original), "target_workspace": target.as_posix(),
+                "target_revision": preflight_result["revision"], "paths": proposal,
+                "minimum_free_bytes": minimum}
+    return {**identity, "migration_id": digest(identity), "proposal_id": preflight_result["proposal_id"],
+            "state": state, "target_checks": preflight_result["paths"], "blocked_roles": blockers,
+            "existing_tasks_continue_at_source": True, "cloud_authorization_migrated": False}
+
+
+def save_relocated_version(source_workspace, *, migration_id, workspace=BASE):
+    plan = relocation_plan(source_workspace, workspace=workspace)
+    if plan["migration_id"] != migration_id or plan["state"] != "ready_to_save":
+        raise ValueError("迁移预检已变化或目标未就绪，请重新核对")
+    return save_version(plan["paths"], workspace=workspace, revision=plan["target_revision"],
+                        proposal_id=plan["proposal_id"], minimum_free_bytes=plan["minimum_free_bytes"])
+
+
 def verify_cloud_destination(*, path, revision, workspace=BASE):
     """Check or request a read-only check, leaving all configured destinations unchanged."""
     workspace = Path(workspace).absolute()
@@ -718,6 +762,8 @@ def main(argv=None):
     modes.add_argument("--bindings", action="store_true", help="读取新任务当前可用的保存位置")
     modes.add_argument("--target", choices=PROPOSAL_ROLES, help="读取该任务可直接使用的位置")
     modes.add_argument("--rollback", action="store_true", help="按当前核对版本恢复上一套路径设置")
+    modes.add_argument("--relocate-from", type=Path, help="只读核对原项目根到当前项目根的未来位置迁移")
+    parser.add_argument("--save-relocation", help="匹配迁移预检后保存为待启用的位置版本")
     parser.add_argument("--revision", help="当前路径登记的核对版本")
     parser.add_argument("--min-free-bytes", type=int, help="要求的最低可用空间")
     parser.add_argument("--path-version", help="按已启用的旧版本读回任务绑定")
@@ -725,11 +771,18 @@ def main(argv=None):
     parser.add_argument("--name", help="分析项目名或历史记录文件名")
     args = parser.parse_args(argv)
     try:
+        if args.save_relocation and not args.relocate_from:
+            raise ValueError("请同时提供原项目根及本次迁移预检编号")
         if (args.path_version or args.category) and not (args.bindings or args.target):
             raise ValueError("请同时选择读取任务绑定")
         if args.name is not None and not args.target:
             raise ValueError("请同时选择任务位置")
-        if args.propose:
+        if args.relocate_from:
+            if args.revision or args.min_free_bytes is not None:
+                raise ValueError("迁移使用两端登记和原位置容量要求，请先预检")
+            result = (save_relocated_version(args.relocate_from, migration_id=args.save_relocation)
+                      if args.save_relocation else relocation_plan(args.relocate_from))
+        elif args.propose:
             proposal = dict(args.propose)
             if len(proposal) != len(args.propose):
                 raise ValueError("同一用途只能提议一个目录")

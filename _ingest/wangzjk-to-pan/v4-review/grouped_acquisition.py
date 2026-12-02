@@ -5,6 +5,7 @@ import re
 import sys
 
 from catalog_model import digest
+from processing_round import project_round, round_state
 from transfer_requests import (
     ACQUISITION_GROUP_ID, REQUESTS, REQUEST_ID, TASKS, base_record, batch_control_status,
     delivery_helper, payload, prepare_request, protocol_path, publish_record,
@@ -87,6 +88,12 @@ def active_group_for(workspace, resource_version_ids):
     return None
 
 
+def groups_allow_submission(workspace):
+    prior = max((bound_group(workspace, group_id)[0] for group_id in group_paths(workspace)),
+                key=lambda group: (group["draft_revision"], group["observed_at"], group["record_id"]), default=None)
+    return prior is None or group_status(workspace, prior["record_id"], verify_bytes=True)["next_group_eligible"]
+
+
 def submitted_member(workspace, request, expected_ref):
     request_id = request["record_id"]
     installed, ref = read_record(workspace, REQUESTS, request_id, missing=True)
@@ -130,6 +137,8 @@ def submit_group(workspace, reviews, snapshot_id):
         require(previous == group_id, "取得组已存在，请从原申请继续。")
     else:
         require(active_group_for(workspace, versions) is None, "所选资料已有尚未结束的取得组。")
+        require(groups_allow_submission(workspace),
+                "请先完成前一组已收到的资料、独立验收和正式阅读核对。")
         requests = [prepare_request(workspace, review, snapshot_id, transport_first=True,
                                     acquisition_group_id=group_id) for review in reviews]
         require(all(request["receive_target"] == requests[0]["receive_target"]
@@ -192,7 +201,7 @@ def group_progress(workspace, group):
     return [member_progress(workspace, request, ref) for request, ref in pairs]
 
 
-def group_status(workspace, group_id):
+def group_status(workspace, group_id, *, verify_bytes=False):
     group, _ = bound_group(workspace, group_id)
     item_count = len(group["requests"])
     members = group_progress(workspace, group)
@@ -201,14 +210,27 @@ def group_status(workspace, group_id):
     if not members:
         state = "prepare_pending"
         items = [{"article_id": req["items"][0]["article_id"], "resource_version_id": req["items"][0]["resource_version_id"],
-                  "request_id": req["record_id"], "state": "prepare_pending"} for req in group["requests"]]
+                  "request_id": req["record_id"], "state": "prepare_pending",
+                  **round_state("waiting_transport", "transport_incomplete")} for req in group["requests"]]
     else:
-        items = [
-            {**{key: member[key] for key in ("article_id", "resource_version_id", "request_id", "state")},
-             "continuation_paused": not member["delivered"]
-             and batch_control_status(workspace, member["request_id"])["paused"]}
-            for member in members
-        ]
+        items = []
+        for member, request, ref in zip(members, group["requests"], group["request_refs"], strict=True):
+            try:
+                outcome = project_round(workspace, request, ref, member, verify_bytes=verify_bytes)
+            except PROOF_ERRORS:
+                outcome = round_state("repair_required", "received_content_unresolved")
+            items.append({**{key: member[key] for key in ("article_id", "resource_version_id", "request_id", "state")},
+                          **outcome, "continuation_paused": not member["delivered"]
+                          and batch_control_status(workspace, member["request_id"])["paused"]})
+            if member["received"] and outcome["processing_round_status"] != "finished" and not verify_bytes:
+                from course_auto_queue import request_offer_status
+
+                try:
+                    offer = request_offer_status(workspace, member["request_id"])
+                    if offer:
+                        items[-1]["analysis_offer"] = offer
+                except PROOF_ERRORS:
+                    items[-1]["analysis_offer"] = {"state": "queue_result_unknown"}
         if counts["delivered_count"] == item_count:
             state = "projects_delivered"
         elif any(member["state"] in TRANSFER_STOPS for member in members):
@@ -219,7 +241,29 @@ def group_status(workspace, group_id):
             state = "downloads_pending"
         else:
             state = "transfers_pending"
-    return {"group_id": group_id, "state": state, "item_count": item_count, **counts, "items": items}
+    round_statuses = {item["processing_round_status"] for item in items}
+    if round_statuses == {"finished"}:
+        round_status = "finished"
+    elif "repair_required" in round_statuses:
+        round_status = "repair_required"
+    else:
+        round_status = "in_progress"
+    return {"group_id": group_id, "observed_at": group["observed_at"], "state": state,
+            "item_count": item_count, **counts, "items": items,
+            "processing_round_status": round_status, "next_group_eligible": round_status == "finished"
+            and not any(item.get("continuation_paused") for item in items)}
+
+
+def group_summaries(workspace):
+    items = []
+    complete = True
+    for group_id in group_paths(workspace):
+        try:
+            items.append(group_status(workspace, group_id))
+        except PROOF_ERRORS:
+            complete = False
+    items.sort(key=lambda item: (item["observed_at"], item["group_id"]), reverse=True)
+    return {"sync_state": "live" if complete else "partial", "items": items}
 
 
 def allows_group_transfer(workspace, request_id):

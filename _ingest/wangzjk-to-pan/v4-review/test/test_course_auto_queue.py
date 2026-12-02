@@ -1,11 +1,14 @@
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import sqlite3
-from subprocess import CompletedProcess, TimeoutExpired
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import course_auto_queue as queue
 
@@ -22,9 +25,9 @@ class CourseAutoQueue(unittest.TestCase):
         self.config = {"group_id": "group", "thread_id": self.thread, "model": "gpt-6.2-sol",
                        "reasoning_effort": "ultra"}
         self.request = {"record_id": "request", "items": [{"queue_item_id": "item",
-                        "resource_version_id": "version"}]}
+                        "resource_version_id": "version", "item_rank": 1}]}
         self.second_request = {"record_id": "second", "items": [{"queue_item_id": "other",
-                               "resource_version_id": "second-version"}]}
+                               "resource_version_id": "second-version", "item_rank": 1}]}
         self.intake = {"record_type": "local_intake", "state": "matched", "producer": "codex-course",
                        "queue_item_id": "item", "resource_version_id": "version", "analysis_ready": True,
                        "download_complete": True, "download_receipt_ref": {"sha256": "receipt"},
@@ -84,10 +87,12 @@ class CourseAutoQueue(unittest.TestCase):
     def test_actual_queue_result_and_restart_do_not_resend(self):
         pending = self.candidates()
         output = f"Queued message {self.queue_id} for thread {self.thread}.\n"
+        process = MagicMock(returncode=0)
+        process.communicate.return_value = (output, None)
         with (patch.object(queue, "configuration", return_value=self.config),
               patch.object(queue, "candidates", side_effect=lambda *_: (self.candidates_without_patch(pending), ())),
               patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
-              patch.object(queue.subprocess, "run", return_value=CompletedProcess([], 0, output)) as run):
+              patch.object(queue.subprocess, "Popen", return_value=process) as run):
             self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
             self.assertEqual("changed", queue.enqueue(self.workspace, self.config, pending, self.selection))
             run.assert_called_once()
@@ -103,16 +108,187 @@ class CourseAutoQueue(unittest.TestCase):
 
     def test_timeout_keeps_same_version_reserved_even_if_intake_updates(self):
         pending = self.candidates()
+        process = MagicMock()
+        process.communicate.side_effect = [TimeoutExpired("codex", 20), ("", None)]
         with (patch.object(queue, "configuration", return_value=self.config),
               patch.object(queue, "candidates", return_value=(pending, ())),
               patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
-              patch.object(queue.subprocess, "run", side_effect=TimeoutExpired("codex", 20))):
+              patch.object(queue.subprocess, "Popen", return_value=process) as launch):
             self.assertEqual("queue_result_unknown", queue.enqueue(self.workspace, self.config, pending, self.selection))
+            self.assertEqual("already_reserved", queue.enqueue(self.workspace, self.config, pending, self.selection))
+            launch.assert_called_once()
+            process.kill.assert_called_once()
         self.intake["files"] = [{"file": "lesson.mp4"}, {"file": "new.pdf"}]
         self.row["metadata"] = self.intake["files"]
         self.assertFalse(self.candidates())
         self.row["history"] = [{"status": "待补原件", "last_changed": "2026-12-02T14:50:00+08:00"}]
         self.assertIn("item", self.candidates())
+
+    def test_unstarted_process_recovers_one_original_offer_without_erasing_attempt(self):
+        pending = self.candidates()
+        output = f"Queued message {self.queue_id} for thread {self.thread}.\n"
+        process = MagicMock(returncode=0)
+        process.communicate.return_value = (output, None)
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
+              patch.object(queue.subprocess, "Popen", side_effect=[FileNotFoundError(), process]) as launch):
+            self.assertEqual(queue.NO_EFFECT, queue.enqueue(self.workspace, self.config, pending, self.selection))
+            self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
+            self.assertEqual("already_reserved", queue.enqueue(self.workspace, self.config, pending, self.selection))
+        self.assertEqual(2, launch.call_count)
+        offer_id = pending["item"][0]
+        first, first_ref = queue.read_record(self.workspace, queue.OFFERS, offer_id)
+        retry, _ = queue.read_record(self.workspace, queue.OFFERS, offer_id + "-attempt-2")
+        self.assertEqual(first_ref, retry["prior_offer_ref"])
+        self.assertNotEqual(first["attempt_id"], retry["attempt_id"])
+        self.assertEqual(first["course"], retry["course"])
+
+    def test_dependency_failure_does_not_cache_and_same_candidate_recovers(self):
+        pending = self.candidates()
+        first = Mock(poll=Mock(return_value=queue.RETRY_LATER))
+        second = Mock(poll=Mock(return_value=0))
+
+        def start(*_):
+            server.course_worker = first if launch.call_count == 1 else second
+            return True
+
+        launch = Mock(side_effect=start)
+        server = SimpleNamespace(path_workspace=self.workspace, start_course_worker=launch)
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "missing_complete_intake", return_value=False),
+              patch.object(queue, "monotonic", return_value=100) as clock):
+            self.assertTrue(queue.start_due(server))
+            self.assertFalse(queue.start_due(server))
+            self.assertEqual(queue.RETRY_LATER, server.course_worker_last_exit)
+            self.assertIsNone(getattr(server, "course_queue_checked", None))
+            clock.return_value += queue.CHECK_AGAIN
+            self.assertTrue(queue.start_due(server))
+            self.assertFalse(queue.start_due(server))
+            self.assertEqual(2, launch.call_count)
+
+    def test_local_tick_is_independent_of_desktop_worker_and_catalog_pending(self):
+        from server import LocalServer
+
+        tick = Mock()
+        server = SimpleNamespace(course_local_enabled=True, transfer_desktop_enabled=True, transfer_worker=None,
+                                 snapshot=SimpleNamespace(lock=MagicMock(),
+                                                          get=lambda: (None, None, SimpleNamespace(crawl={}), True)))
+        with patch.object(queue, "start_due", tick):
+            LocalServer.recover_transfer_dispatch(server)
+            server.transfer_worker = Mock(poll=Mock(return_value=None))
+            LocalServer.recover_transfer_dispatch(server)
+            server.transfer_desktop_enabled = False
+            LocalServer.recover_transfer_dispatch(server)
+        self.assertEqual(3, tick.call_count)
+
+    def test_codec_observes_the_original_queued_turn_and_its_actual_model(self):
+        moment = datetime.now(timezone.utc).replace(microsecond=0)
+        pending = self.candidates()
+        offer_id = pending["item"][0]
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
+              patch.object(queue, "send_queue", return_value=(queue.UNKNOWN, None))):
+            self.assertEqual(queue.UNKNOWN, queue.enqueue(self.workspace, self.config, pending, self.selection))
+        offer, ref = queue.acquire_offer(self.workspace, self.config, offer_id)
+        path = self.workspace / "rollout.jsonl"
+        next_moment = moment + timedelta(seconds=5)
+        turn = {"turn_id": self.queue_id}
+        stamp = next_moment.isoformat()
+
+        def record(kind, payload):
+            return {"timestamp": stamp, "type": kind, "payload": payload}
+
+        events = [record("session_meta", {"id": self.thread}),
+                  record("event_msg", {**turn, "type": "task_started",
+                                       "turn_attribution": {"turn_trigger": "manual"}}),
+                  record("turn_context", {**turn, "cwd": str(self.workspace), "model": "other",
+                                           "effort": "low"}),
+                  record("event_msg", {**turn, "type": "item_completed", "thread_id": self.thread,
+                                       "item": {"type": "UserMessage", "id": "message", "client_id": "client",
+                                                "content": [{"type": "text", "text": queue.offer_message(offer)}]}})]
+        path.write_text("\n".join(map(json.dumps, events)) + "\n", encoding="utf-8")
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "codex_rollout", return_value=path)):
+            self.assertIsNone(queue.consumer_ack(self.workspace, self.config, offer, ref))
+            self.assertEqual(queue.UNKNOWN, queue.request_offer_status(self.workspace, "request")["state"])
+            events[1]["payload"]["turn_attribution"]["turn_trigger"] = "queue"
+            path.write_text("\n".join(map(json.dumps, events)) + "\n", encoding="utf-8")
+            ack = queue.consumer_ack(self.workspace, self.config, offer, ref)
+            self.assertEqual(self.queue_id, ack["turn_id"])
+            self.assertFalse(ack["model_matches"])
+            self.assertEqual("model_mismatch", queue.request_offer_status(self.workspace, "request")["state"])
+
+    def test_work_product_must_exist_in_the_original_course_work_and_follow_start(self):
+        package = self.workspace / "package"
+        work = package / ".course/work/资料/document"
+        work.mkdir(parents=True)
+        early = datetime.now(timezone.utc) - timedelta(seconds=5)
+        product = work / "f000001-native-text.txt"
+        product.write_text("原件逐页提取的内容", encoding="utf-8")
+        proof = queue.verified_product(package, product, started_at=early.isoformat())
+        self.assertEqual(".course/work/资料/document/f000001-native-text.txt", proof["path"])
+        self.assertRegex(proof["sha256"], r"^[a-f0-9]{64}$")
+        with self.assertRaises(ValueError):
+            queue.verified_product(package, product, started_at=(early + timedelta(minutes=1)).isoformat())
+        scaffold = work / "inventory.json"
+        scaffold.write_text("{}", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            queue.verified_product(package, scaffold, started_at=early.isoformat())
+
+    def test_consumption_claim_and_work_require_separate_actual_evidence(self):
+        pending = self.candidates()
+        offer_id = pending["item"][0]
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
+              patch.object(queue, "send_queue", return_value=("queued", self.queue_id))):
+            self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
+        offer, ref = queue.acquire_offer(self.workspace, self.config, offer_id)
+        ack = {"turn_id": "actual-turn"}
+        package = self.workspace / "package"
+        batch = {"source": str(self.workspace)}
+        row = {"status": queue.PENDING, "name": "source"}
+        source = self.workspace / "source"
+        source.mkdir()
+
+        def formal_claim(*_, **_unused):
+            row.update(status=queue.ACTIVE, package=str(package), source_sha256="a" * 64,
+                       last_changed=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+        def write_product():
+            work = package / ".course/work/资料/document"
+            work.mkdir(parents=True)
+            (work / "f000001-native-text.txt").write_text("原件正文", encoding="utf-8")
+
+        work_process = MagicMock(pid=42, returncode=0)
+        work_process.__enter__.return_value = work_process
+        work_process.wait.side_effect = write_product
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "consumer_ack", return_value=None) as consume,
+              patch.object(queue, "course_row", return_value=(self.manifest, batch, row)),
+              patch.object(queue, "next_course", return_value=self.selection),
+              patch.object(queue, "course_command", return_value=(["original-course"], self.workspace)) as course,
+              patch.object(queue.subprocess, "run", side_effect=formal_claim) as claim,
+              patch.object(queue.subprocess, "Popen", return_value=work_process) as spawn):
+            self.assertEqual("queued", queue.request_offer_status(self.workspace, "request")["state"])
+            self.assertRaisesRegex(ValueError, "消费回证", queue.consume_claim,
+                                   self.workspace, self.config, offer, ref, package)
+            claim.assert_not_called()
+            consume.return_value = ack
+            receipt = queue.consume_claim(self.workspace, self.config, offer, ref, package)
+            self.assertEqual("claimed", queue.request_offer_status(self.workspace, "request")["state"])
+            self.assertEqual("a" * 64, receipt["source_sha256"])
+            self.assertEqual(receipt, queue.consume_claim(self.workspace, self.config, offer, ref, package))
+            claim.assert_called_once()
+            proof = queue.consume_work(self.workspace, self.config, offer, ref, receipt, batch, row)
+            self.assertEqual("first_artifact", proof["state"])
+            self.assertEqual("first_artifact", queue.request_offer_status(self.workspace, "request")["state"])
+            self.assertEqual(proof, queue.consume_work(self.workspace, self.config, offer, ref, receipt, batch, row))
+            self.assertEqual("start", course.call_args.args[1])
+            spawn.assert_called_once()
 
     def test_configuration_rejects_changed_formal_role(self):
         config = {**self.config, "enabled": True}

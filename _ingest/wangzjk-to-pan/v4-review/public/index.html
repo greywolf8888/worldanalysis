@@ -14,24 +14,23 @@
   <script defer src="/priority.js"></script>
 </head>
 <body class="catalog-page">
-<a class="skip" href="#results">跳到资料列表</a>
+<a class="skip" id="skip-link" href="#results">跳到主要内容</a>
 <header class="masthead">
   <div class="shell masthead-inner">
     <a class="brand" href="/" aria-label="Worldanalysis 资源库">
       <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span>
       <span>Worldanalysis</span>
     </a>
-    <nav class="masthead-nav" aria-label="资源库导航">
-      <a href="/" aria-current="page">资源库</a>
-      <a href="/courses" id="catalog-calendar-link">课程表</a>
-      <button id="playbooks-open" type="button" aria-haspopup="dialog" aria-controls="playbooks" hidden>玩法专题</button>
-      <a href="/control">控制台</a>
-      <button id="progress" type="button">资料来源</button>
-      <button id="local-open" type="button">处理进度</button>
-      <button id="local-library-open" type="button">我的教材</button>
-      <button id="analysis-open" type="button" aria-haspopup="dialog" aria-controls="analysis-order">分析顺序</button>
+    <nav class="masthead-nav" aria-label="主要导航">
+      <a id="resource-link" href="/" aria-current="page">资源库</a>
+      <a id="textbooks-link" href="/?panel=textbooks">我的教材</a>
+      <a id="progress-link" href="/?panel=progress">进行中</a>
+      <a id="cleanup-link" href="/?panel=cleanup">资料与空间</a>
     </nav>
-    <button id="queue" class="queue-button" type="button">转存清单 <b id="chosen">0</b></button>
+    <div class="library-utilities">
+      <button id="progress" class="quiet-button" type="button">资料来源</button>
+      <a id="queue" class="queue-button" href="/?panel=transfer">转存清单 <b id="chosen"></b></a>
+    </div>
   </div>
 </header>
 <main class="shell library" id="results">
@@ -43,6 +42,10 @@
       <button class="primary" type="submit">搜索</button>
     </form>
   </div>
+  <nav class="library-subnav" aria-label="资源浏览方式">
+    <a href="/courses" id="catalog-calendar-link">按发布日期</a>
+    <button id="playbooks-open" type="button" aria-haspopup="dialog" aria-controls="playbooks" hidden>主题比较</button>
+  </nav>
   <nav class="topics category-facets" aria-label="业务分类" id="topics"></nav>
   <nav class="topics platform-facets" aria-label="适用平台" id="platforms"></nav>
   <nav class="topics subcategory-facets" aria-label="业务细分" id="subcategories" hidden></nav>
@@ -111,21 +114,30 @@
     </nav>
   </div>
 </main>
-
-<dialog id="reader" class="drawer reader" aria-labelledby="reader-title">
-  <div class="drawer-frame">
-    <header class="drawer-top reader-top">
-      <div class="reader-nav" role="group" aria-label="阅读导航"><button type="button" id="reader-prev" disabled>上篇</button><button type="button" id="reader-next" disabled>下篇</button></div>
-      <div id="reader-selection"></div>
-      <button type="button" class="close-button" aria-label="关闭详情" data-close autofocus>关闭</button>
-    </header>
-    <div class="drawer-scroll" id="reader-scroll">
-      <div class="reading">
-        <header class="article-heading"><p id="reader-meta" class="muted" hidden></p><h2 id="reader-title">资料详情</h2><p id="reader-state" class="reader-state" hidden></p></header>
-        <div id="reader-body"></div>
-      </div>
+<main id="workspace-view" class="shell workspace-view" hidden>
+  <header class="workspace-heading">
+    <h1 id="workspace-title" tabindex="-1"></h1>
+    <div id="workspace-actions" class="project-actions" hidden>
+      <button id="analysis-open" type="button" aria-haspopup="dialog" aria-controls="analysis-order">分析顺序</button>
     </div>
-  </div>
+  </header>
+  <div id="workspace-body"></div>
+</main>
+
+<main id="reader" class="shell article-reader" aria-labelledby="reader-title" hidden>
+  <header class="article-toolbar">
+    <button type="button" id="reader-back" class="quiet-button">返回列表</button>
+    <div class="reader-nav" role="group" aria-label="阅读导航"><button type="button" id="reader-prev" disabled>上篇</button><button type="button" id="reader-next" disabled>下篇</button></div>
+    <div id="reader-selection"></div>
+  </header>
+  <article class="reading">
+    <header class="article-heading"><p id="reader-meta" class="muted" hidden></p><h1 id="reader-title" tabindex="-1">资料详情</h1><p id="reader-state" class="reader-state" hidden></p></header>
+    <div id="reader-body"></div>
+  </article>
+</main>
+<dialog id="article-image-dialog" class="modal article-image-dialog" aria-labelledby="article-image-title">
+  <header class="drawer-top"><h2 id="article-image-title">资料图片</h2><button type="button" data-close autofocus>关闭</button></header>
+  <div id="article-image-body"></div>
 </dialog>
 
 <dialog id="draft" class="drawer selection-drawer" aria-labelledby="draft-title">
@@ -138,7 +150,7 @@
     </div>
     <footer class="drawer-bottom" id="draft-actions" hidden>
       <p id="review" class="muted" role="status" hidden></p>
-      <div class="queue-actions"><label for="mode">处理顺序</label><select id="mode"><option value="ready_ordered">就绪项优先</option><option value="strict">按所选顺序</option></select><button id="freeze" type="button">保存顺序</button><button id="preconfirm-open" class="primary" type="button">核对转存</button></div>
+      <div class="queue-actions"><p class="muted">按清单顺序取得资料</p><button id="freeze" type="button">保存顺序</button><button id="preconfirm-open" class="primary" type="button">核对转存</button></div>
     </footer>
   </div>
 </dialog>
@@ -165,12 +177,6 @@
   <div class="drawer-frame">
     <header class="drawer-top"><h2 id="overview-title">资料来源</h2><button type="button" class="close-button" data-close autofocus>关闭</button></header>
     <div class="drawer-scroll dialog-body" id="overview-body"></div>
-  </div>
-</dialog>
-<dialog id="local-status" class="drawer progress-drawer" aria-labelledby="local-title">
-  <div class="drawer-frame">
-    <header class="drawer-top"><h2 id="local-title">处理进度</h2><button type="button" class="close-button" id="local-close" autofocus>关闭</button></header>
-    <div class="drawer-scroll dialog-body" id="local-body"></div>
   </div>
 </dialog>
 <dialog id="preconfirmation" class="drawer compact-drawer" aria-labelledby="preconfirmation-title">
