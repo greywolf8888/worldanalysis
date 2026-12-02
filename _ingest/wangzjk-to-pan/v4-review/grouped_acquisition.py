@@ -19,6 +19,7 @@ GROUP_SIZE = 2
 GROUPS = "_exchange/control/acquisition-groups/"
 INTAKES = "_exchange/codex/intake/"
 DRAFT_TAIL_FIELDS = ("prior_group_ref", "draft_order_sha256", "draft_adjacent_version_ids", "draft_offset")
+PRIOR_DRAFT_REVISION = "prior_draft_revision"
 PROOF_ERRORS = (OSError, ValueError, KeyError, TypeError, ImportError)
 TRANSFER_STOPS = {
     "reconcile_required", "execution_reconcile_required", "execution_scope_blocked",
@@ -39,7 +40,7 @@ def group_paths(workspace):
 
 
 def draft_tail_binding(workspace, group):
-    if not any(field in group for field in DRAFT_TAIL_FIELDS):
+    if not any(field in group for field in (*DRAFT_TAIL_FIELDS, PRIOR_DRAFT_REVISION)):
         return None
     tail = {field: group[field] for field in DRAFT_TAIL_FIELDS}
     ref, order_sha, adjacent, offset = (tail[field] for field in DRAFT_TAIL_FIELDS)
@@ -52,14 +53,20 @@ def draft_tail_binding(workspace, group):
     prior_id = Path(ref["path"]).stem
     require(GROUP_ID.fullmatch(prior_id) and ref["path"] == GROUPS + prior_id + ".json"
             and prior_id != group["record_id"], "后组缺少原前组身份。")
+    revision = group["draft_revision"]
+    prior_revision = revision
+    if PRIOR_DRAFT_REVISION in group:
+        prior_revision = group[PRIOR_DRAFT_REVISION]
+        require(type(prior_revision) is int and 0 <= prior_revision < revision, "后组前序草稿版本不符。")
+        tail[PRIOR_DRAFT_REVISION] = prior_revision
     prior, actual = read_record(workspace, GROUPS, prior_id)
     require(ref == actual and prior.get("record_id") == prior_id
             and prior.get("record_type") == "grouped_acquisition" and prior.get("producer") == "codex-control"
             and prior.get("state") == "prepared" and prior.get("execution_allowed") is False
-            and prior["draft_revision"] == group["draft_revision"]
+            and prior["draft_revision"] == prior_revision
             and prior["resource_version_ids"] == adjacent[:GROUP_SIZE]
             and prior.get("draft_offset", 0) == offset - GROUP_SIZE
-            and (offset == GROUP_SIZE or prior.get("draft_order_sha256") == order_sha),
+            and (offset == GROUP_SIZE or prior_revision < revision or prior.get("draft_order_sha256") == order_sha),
             "后组前序与原清单顺位不符。")
     return tail
 
@@ -111,35 +118,43 @@ def saved_group(workspace, draft_revision, resource_version_ids):
 
 
 def draft_group_window(workspace, draft, rows, snapshot):
-    """Read the next exact group in one unchanged draft, keeping saved groups recoverable."""
+    """Advance only past an exact completed prefix, retaining each original request."""
     ids, revision = draft["ids"], draft["revision"]
     windows = [tuple(ids[offset:offset + GROUP_SIZE]) for offset in range(0, len(ids), GROUP_SIZE)]
-    available_windows = set(windows)
+    positions = {versions: index * GROUP_SIZE for index, versions in enumerate(windows)}
+    selected = set(ids)
     order_sha = digest([revision, ids, draft["bindings"]])
     saved = {}
     for group_id in group_paths(workspace):
         group, ref = bound_group(workspace, group_id)
-        if group["draft_revision"] != revision:
-            continue
         versions = tuple(group["resource_version_ids"])
-        require(versions in available_windows and versions not in saved, "已保存的组与原清单顺位不符，请查看原组进度。")
+        if group["draft_revision"] != revision and selected.isdisjoint(versions):
+            continue
+        require(group["draft_revision"] <= revision and versions in positions and versions not in saved
+                and group.get("draft_offset", 0) == positions[versions], "已保存的组与原清单顺位不符，请查看原组进度。")
         saved[versions] = group, ref
 
-    history, prior_ref = [], None
+    history, prior, prior_ref = [], None, None
     for index, versions in enumerate(windows):
         identity = [draft["bindings"].get(key) for key in versions]
         proof = digest([snapshot, order_sha, index, prior_ref])
         tail = ({"prior_group_ref": prior_ref, "draft_order_sha256": order_sha,
                  "draft_adjacent_version_ids": list(windows[index - 1] + versions), "draft_offset": index * GROUP_SIZE}
                 if index else None)
+        if tail and prior["draft_revision"] != revision:
+            tail[PRIOR_DRAFT_REVISION] = prior["draft_revision"]
         window = {"offset": index * GROUP_SIZE, "resource_version_ids": list(versions), "proof": proof,
                   "saved": history, "saved_group_id": None, "draft_tail": tail}
         if versions not in saved:
             require(not any(later in saved for later in windows[index + 1:]), "后组已保存，请核对原组顺位。")
             return window
-        group, prior_ref = saved[versions]
+        group, ref = saved[versions]
         if index:
-            require(all(group.get(key) == value for key, value in tail.items()), "已保存的后组与原清单不符。")
+            # A prior submission keeps its original full-order proof. A new one freezes today's proof.
+            keys = DRAFT_TAIL_FIELDS if group["draft_revision"] == revision else (
+                "prior_group_ref", "draft_adjacent_version_ids", "draft_offset")
+            require(all(group.get(key) == tail[key] for key in keys), "已保存的后组与原清单不符。")
+        prior, prior_ref = group, ref
         group_id = group["record_id"]
         window["saved_group_id"] = group_id
         history.append({"proof": proof, "group_id": group_id})
@@ -201,7 +216,8 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
             and re.fullmatch(r"[a-f0-9]{64}", snapshot_id)
             and all(review.get("order_mode") == "strict" and len(review.get("items", ())) == 1 for review in reviews),
             "请选择一至两项按顺序整项取得的资料。")
-    require(draft_tail is None or (isinstance(draft_tail, dict) and draft_tail.keys() == set(DRAFT_TAIL_FIELDS)),
+    require(draft_tail is None or (isinstance(draft_tail, dict) and
+            set(draft_tail) in (set(DRAFT_TAIL_FIELDS), {*DRAFT_TAIL_FIELDS, PRIOR_DRAFT_REVISION})),
             "后组缺少原清单接续记录。")
     revision = reviews[0]["revision"]
     require(type(revision) is int and all(review["revision"] == revision for review in reviews),

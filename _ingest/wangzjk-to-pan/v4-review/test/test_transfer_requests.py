@@ -523,6 +523,80 @@ class TransferRequestsTests(unittest.TestCase):
             self.assertEqual(changed['saved_group_id'], first['group_id'])
             self.assertIsNone(changed['destination'])
 
+    def test_same_order_at_a_new_draft_revision_reuses_the_finished_prefix(self):
+        import course_auto_queue as queue
+        from grouped_acquisition import bound_group, draft_tail_binding, group_status
+        from workspace_paths import CLOUD_DESTINATION, UNIFIED_INTAKE_LAYOUT
+
+        old, first, choice = self.submit_grouped_selection(3, verified_destination=True)
+        binding = {'version_id': 'a' * 64, 'paths': {'intake': str(self.root / 'unified')},
+                   'intake_layout': UNIFIED_INTAKE_LAYOUT, 'cloud_destination': CLOUD_DESTINATION}
+        first_id = first['group_id']
+        _, first_ref = bound_group(self.root, first_id)
+        decisions = {'processing_round_status': 'finished', 'next_group_eligible': False}
+
+        def live_status(workspace, group_id, **kwargs):
+            outcome = group_status(workspace, group_id, **kwargs)
+            return {**outcome, **decisions} if group_id == first_id else outcome
+
+        with (patch('workspace_paths.path_bindings', return_value=binding),
+              patch('grouped_acquisition.group_status', side_effect=live_status)):
+            for revision in range(choice['revision'], choice['revision'] + 2):
+                self.assertEqual(self.request('/api/draft', {'revision': revision, 'action': 'prefs', 'prefs': {}})[0], 200)
+            _, paused = self.request('/api/preconfirmation')
+            self.assertEqual(paused['saved_group_id'], first_id)
+            self.assertIsNone(paused['destination'])
+            decisions['next_group_eligible'] = True
+            original = self.lib.by_id[choice['ids'][0]]['article_revision']
+            self.lib.by_id[choice['ids'][0]]['article_revision'] = 'changed-article-revision'
+            _, changed_source = self.request('/api/preconfirmation')
+            self.assertEqual(changed_source['saved_group_id'], first_id)
+            self.assertIsNone(changed_source['destination'])
+            self.lib.by_id[choice['ids'][0]]['article_revision'] = original
+            _, current = self.request('/api/preconfirmation')
+            self.assertEqual(current['draft_revision'], choice['revision'] + 2)
+            self.assertTrue(current['platform_hold_present'])
+            self.assertFalse(current['execution_allowed'])
+            self.assertEqual(current['group_window']['resource_version_ids'], choice['ids'][2:])
+            self.assertEqual(self.request('/api/confirm', old)[0], 409)
+            body = {**old, 'revision': current['draft_revision'], 'expected_group': current['group_window']['proof'],
+                    'expected_destination': current['destination']['proof']}
+            code, report = self.request('/api/confirm', body)
+            self.assertEqual(code, 202)
+            tail, _ = bound_group(self.root, report['group_id'])
+            self.assertEqual(tail['prior_group_ref'], first_ref)
+            self.assertEqual(tail['prior_draft_revision'], choice['revision'])
+            self.assertEqual(tail['draft_revision'], current['draft_revision'])
+            with self.assertRaisesRegex(ValueError, '前序'):
+                draft_tail_binding(self.root, {**tail, 'prior_draft_revision': choice['revision'] - 1})
+            consumer = {'thread_id': '11111111-1111-4111-8111-111111111111', 'model': 'gpt-6.2-sol',
+                        'reasoning_effort': 'ultra'}
+            config = {**consumer, 'group_id': first_id}
+            self.assertEqual(queue.configured_group_ids(self.root, config), (first_id, report['group_id']))
+            offer_id = 'offer-' + 'f' * 40
+            offer = {'record_type': 'course_analysis_offer', 'record_id': offer_id, 'consumer_contract': 2,
+                     'state': 'reserved', 'group_id': report['group_id'], 'consumer': consumer}
+            publish_record(self.root, queue.OFFERS, offer_id, offer)
+            self.assertEqual(queue.acquire_offer(self.root, config, offer_id)[0], offer)
+            with self.assertRaisesRegex(ValueError, '正式角色'):
+                queue.acquire_offer(self.root, {**config, 'reasoning_effort': 'high'}, offer_id)
+            self.assertEqual(self.request('/api/confirm', body), (202, report))
+            self.assertEqual(self.request('/api/draft', {'revision': current['draft_revision'], 'action': 'prefs', 'prefs': {}})[0], 200)
+            _, recovered = self.request('/api/preconfirmation')
+            self.assertEqual(recovered['saved_group_id'], report['group_id'])
+            self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 3)
+
+    def test_reordered_old_prefix_cannot_open_a_new_group(self):
+        old, first, choice = self.submit_grouped_selection(3, verified_destination=True)
+        code, changed = self.request('/api/draft', {'revision': choice['revision'], 'action': 'move',
+                                                   'id': choice['ids'][0], 'position': 2})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.request('/api/preconfirmation')[0], 409)
+        code, refused = self.request('/api/confirm', {**old, 'revision': changed['revision']})
+        self.assertEqual((code, refused['reason']), (409, 'group_window_changed'))
+        self.assertEqual(self.request('/api/confirm?group_id=' + first['group_id'])[0], 200)
+        self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 2)
+
     def test_grouped_confirmation_freezes_one_destination_in_each_exact_child(self):
         _, report, _ = self.submit_grouped_selection(2, verified_destination=True)
         children = [read_record(self.root, REQUESTS, child["request_id"])[0] for child in report["items"]]
