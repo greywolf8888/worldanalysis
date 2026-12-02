@@ -5,6 +5,7 @@ import {runInNewContext} from 'node:vm';
 
 const script = readFileSync(new URL('../public/production.js', import.meta.url), 'utf8');
 const priorityScript = readFileSync(new URL('../public/priority.js', import.meta.url), 'utf8');
+const appScript = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const flatten = node => [node, ...node.children.flatMap(flatten)];
 
 function harness(api, extra = {}) {
@@ -22,11 +23,13 @@ function harness(api, extra = {}) {
     }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
+    remove() {}
     querySelectorAll(selector) {
       const name = selector.includes('review-stage') ? 'reviewStage' : 'batchFolders';
       return flatten(this).filter(node => node.open && node.dataset[name]);
     }
     setAttribute(name, value) { this[name] = value; }
+    removeAttribute(name) { delete this[name]; }
     addEventListener(event, handler) { this.handlers[event] = handler; }
   }
 
@@ -60,6 +63,60 @@ const delivered = (overrides = {}) => ({
 });
 
 function texts(node) { return flatten(node).map(item => item.textContent); }
+
+function startup({panel='textbooks', production=true, priority=true, recoverScripts=false} = {}) {
+  const {get, el} = harness();
+  const reads = [];
+  const events = new Map();
+  const loadView = title => () => { get('workspace-title').textContent = title; };
+  const loaded = {
+    textbookPanel:loadView('同版教材'), localPanel:loadView('进行中'), cleanupPanel:loadView('资料与空间'), preconfirmPanel() {},
+  };
+  const context = {
+    location:{search:'?panel='+panel, reload() { reads.push('reload'); }}, URLSearchParams, setTimeout, clearTimeout,
+    window:{addEventListener() {}, worldanalysisSelection:{subscribe() {}}},
+    document:{getElementById:get, createElement:el, querySelectorAll:()=>[], addEventListener:(name,fn)=>events.set(name,fn),
+      head:{append(script) {
+        reads.push(script.src);
+        queueMicrotask(() => {
+          if (!recoverScripts) { script.onerror(); return; }
+          if (script.src === '/production.js') Object.assign(context, loaded);
+          if (script.src === '/priority.js') context.window.worldanalysisAnalysisPriority = {open() {}};
+          script.onload();
+        });
+      }}},
+  };
+  if (production) Object.assign(context, loaded);
+  if (priority) context.window.worldanalysisAnalysisPriority = {open() {}};
+  runInNewContext(appScript, context);
+  return {get, reads, start:events.get('DOMContentLoaded')};
+}
+
+test('a loaded page starts directly and missing scripts retry only once in order', async () => {
+  const direct = startup();
+  await direct.start();
+  assert.equal(direct.get('workspace-title').textContent, '同版教材');
+  assert.deepEqual(direct.reads, []);
+
+  const recovered = startup({production:false, priority:false, recoverScripts:true});
+  await recovered.start();
+  assert.deepEqual(recovered.reads, ['/production.js','/priority.js']);
+  assert.equal(recovered.get('workspace-title').textContent, '同版教材');
+});
+
+test('a failed retry shows an actionable reload in each production view', async () => {
+  for (const [panel,title] of [['textbooks','我的教材'],['progress','进行中'],['cleanup','资料与空间']]) {
+    const page = startup({panel, production:false});
+    await page.start();
+    assert.deepEqual(page.reads, ['/production.js']);
+    assert.equal(page.get('workspace-view').hidden, false);
+    const [status, reload] = page.get('workspace-body').children;
+    assert.equal(status.textContent, title+'暂时无法加载。请重新加载页面。');
+    assert.equal(reload.textContent, '重新加载页面');
+    reload.handlers.click();
+    assert.deepEqual(page.reads, ['/production.js','reload']);
+  }
+});
 
 function followProgressTimers() {
   let nextId = 0;

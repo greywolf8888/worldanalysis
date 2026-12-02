@@ -106,6 +106,20 @@ function isPicked(row) {
 function priorityAction(row) {
   return !row.action_pending && typeof analysisArticleAction === 'function' ? analysisArticleAction(row) : null;
 }
+function availableTextbook(href) {
+  return typeof textbook === 'function' ? textbook({obsidian_href:href}) : null;
+}
+function catalogFacts(entries) {
+  if (typeof factTable === 'function') return factTable(entries);
+  const list = el('dl', null, 'fact-list');
+  for (const [label, value] of entries) {
+    if (value == null || value === '' || (typeof value === 'number' && !Number.isFinite(value))) continue;
+    const row = el('div', null, 'fact-row');
+    row.append(el('dt', label), el('dd', typeof value === 'number' ? fmt(value) : value));
+    list.append(row);
+  }
+  return list;
+}
 function imageURL(value) {
   try {
     const u = new URL(value);
@@ -753,7 +767,7 @@ function decisionEvidence(version) {
     completed:'已有同版教材', completed_received_scope:'已有实收教材',
     same_source_reuse:'已有同源教材', local_result_available:'已有本地分析',
   })[version.analysis_state];
-  return factTable([
+  return catalogFacts([
     ['简介', version.introduction],
     ['简介署名', version.author],
     ['学习方向', version.objective],
@@ -766,7 +780,7 @@ function decisionEvidence(version) {
 function decisionDifference(record, focus = '当前版', peer = '对照版') {
   const difference = record.comparison || {};
   const describe = part => part?.count ? [`${part.count} 项`, ...part.examples].join(' · ') : '';
-  return factTable([
+  return catalogFacts([
     ['共同列出的课程条目', difference.shared_outline_count],
     [focus + '目录独列', describe(difference.focus_only)],
     [peer + '目录独列', describe(difference.peer_only)],
@@ -806,7 +820,7 @@ function decisionSection(decision) {
       if (label) entry.append(el('span', label, 'muted'));
       entry.append(decisionEvidence(version));
       if (record.comparison) entry.append(decisionDifference(record));
-      const openBook = textbook({obsidian_href:version.textbook_href});
+      const openBook = availableTextbook(version.textbook_href);
       if (openBook) entry.append(openBook);
       list.append(entry);
     }
@@ -828,14 +842,14 @@ function playbookProfile(entry) {
   const caption = [entry.site_label, release ? '原站发布 ' + release : '', entry.version_label];
   const join = values => Array.isArray(values) ? values.join('；') : '';
   row.append(playbookRoute(entry), el('small', caption.filter(Boolean).join(' · '), 'muted'), decisionEvidence(entry));
-  row.append(factTable([
+  row.append(catalogFacts([
     ['适用平台', join(entry.platforms)], ['原文所列版次时间', join(entry.version_dates)],
     ['简介所述变现方式', join(entry.monetization)], ['简介所述费用与投入', join(entry.costs)],
     ['简介所列独有配套线索', join(entry.materials)], ['待核实', join(entry.pending)],
   ]));
   if (entry.formal) {
     if (entry.formal.received) row.append(el('p', '同版实收资料已验收。', 'muted'));
-    const book = textbook({obsidian_href:entry.formal.href});
+    const book = availableTextbook(entry.formal.href);
     if (book) row.append(book);
   }
   if (entry.lineage?.length) {
@@ -847,13 +861,13 @@ function playbookProfile(entry) {
       const label = [decisionRelations[record.relation], version.version_label, shortDate(version.published_at)];
       history.append(el('small', label.filter(Boolean).join(' · '), 'muted'));
       if (record.comparison) history.append(decisionDifference(record, '当前版', record.relation === 'older' ? '旧版' : '对照版'));
-      const book = textbook({obsidian_href:version.textbook_href});
+      const book = availableTextbook(version.textbook_href);
       if (book) history.append(book);
     }
     row.append(history);
   }
   if (entry.recommendation) {
-    row.append(factTable([['分析建议', entry.recommendation.action], ['依据', entry.recommendation.reason]]));
+    row.append(catalogFacts([['分析建议', entry.recommendation.action], ['依据', entry.recommendation.reason]]));
   }
   for (const quote of entry.quotes || []) row.append(el('blockquote', quote));
   return row;
@@ -913,14 +927,14 @@ function renderReader(row) {
   article.replaceChildren();
   const analysis = priorityAction(row);
   const textbookHref = row.textbook_href;
-  const textbookLink = row.action_pending ? null : textbook({obsidian_href:textbookHref});
+  const textbookLink = row.action_pending ? null : availableTextbook(textbookHref);
   const shareLinks = baiduActions(row);
   const projectLinks = projectActions(row);
-  const completion = courseCompletionRows(row);
+  const completion = typeof courseCompletionRows === 'function' ? courseCompletionRows(row) : [];
   if (row.card_summary || row.excerpt) article.append(el('p', row.card_summary || row.excerpt, 'article-excerpt'));
   if (completion.length) {
     const material = el('section', null, 'detail-section');
-    material.append(el('h2', '材料与使用范围'), factTable(completion));
+    material.append(el('h2', '材料与使用范围'), catalogFacts(completion));
     article.append(material);
   }
   const actions = el('div', null, 'article-actions');
@@ -1073,7 +1087,7 @@ async function showOverview() {
     settings.href = '/control#control-paths';
     target.replaceChildren(heading, sites, list, settings);
     const discovery = await api('/api/discovery-readiness').catch(() => null);
-    if (discovery && $('overview').open) target.append(collectionStatus(discovery));
+    if (discovery && $('overview').open && typeof collectionStatus === 'function') target.append(collectionStatus(discovery));
   } catch {
     target.replaceChildren(el('p', '未能加载资料来源，请重试。', 'notice'));
   }
@@ -1262,6 +1276,36 @@ selection.subscribe(value => {
   if (filter.selected === '1') void query();
 });
 
+function retryPageScript(path) {
+  return new Promise(resolve => {
+    const script = el('script');
+    script.src = path;
+    function finish() {
+      clearTimeout(deadline);
+      script.onload = script.onerror = null;
+      script.remove();
+      resolve();
+    }
+    const deadline = setTimeout(finish, 3000);
+    script.onload = script.onerror = finish;
+    document.head.append(script);
+  });
+}
+
+function unavailableFeature(body, title) {
+  const message = el('p', `${title}暂时无法加载。请重新加载页面。`, 'status-note notice');
+  message.setAttribute('role', 'status');
+  const reload = button('重新加载页面', 'quiet-button');
+  reload.addEventListener('click', () => location.reload());
+  body.replaceChildren(message, reload);
+}
+
+function unavailableConfirmation(title) {
+  $('preconfirmation-title').textContent = title;
+  unavailableFeature($('preconfirm-body'), title);
+  openDialog('preconfirmation');
+}
+
 async function openLinkedView() {
   const link = new URLSearchParams(location.search);
   const resource = link.get('resource');
@@ -1277,7 +1321,8 @@ async function openLinkedView() {
       $('analysis-open').click();
       break;
     case 'confirmation':
-      await preconfirmPanel();
+      if (typeof preconfirmPanel === 'function') await preconfirmPanel();
+      else unavailableConfirmation('核对转存');
       break;
   }
 }
@@ -1285,14 +1330,43 @@ async function openLinkedView() {
 document.addEventListener('DOMContentLoaded', async () => {
   const params = new URLSearchParams(location.search);
   const panel = params.get('panel');
-  const views = {textbooks:textbookPanel, progress:localPanel, cleanup:cleanupPanel};
+  if (typeof textbookPanel !== 'function' || typeof localPanel !== 'function' ||
+      typeof cleanupPanel !== 'function' || typeof preconfirmPanel !== 'function') await retryPageScript('/production.js');
+  if (typeof window.worldanalysisAnalysisPriority?.open !== 'function') await retryPageScript('/priority.js');
+  if (typeof preconfirmPanel !== 'function') {
+    $('preconfirm-open').addEventListener('click', () => {
+      if (typeof preconfirmPanel !== 'function') unavailableConfirmation('核对转存');
+    });
+    $('preconfirm-close').addEventListener('click', () => closeDialog($('preconfirmation')));
+    if (/^acquisition-group-[a-f0-9]{40}$/.test(params.get('group') || '')) unavailableConfirmation('本组进度');
+    else if (/^transfer-[a-f0-9]{40}$/.test(params.get('batch') || '')) unavailableConfirmation('批次进度');
+  }
+  if (typeof window.worldanalysisAnalysisPriority?.open !== 'function') {
+    $('analysis-open').addEventListener('click', () => {
+      if (typeof window.worldanalysisAnalysisPriority?.open === 'function') return;
+      unavailableFeature($('analysis-body'), '分析顺序');
+      openDialog('analysis-order');
+    });
+  }
+  const views = {
+    textbooks: ['我的教材', typeof textbookPanel === 'function' ? textbookPanel : null],
+    progress: ['进行中', typeof localPanel === 'function' ? localPanel : null],
+    cleanup: ['资料与空间', typeof cleanupPanel === 'function' ? cleanupPanel : null]
+  };
   if (Object.hasOwn(views, panel) && !params.has('resource')) {
     $('results').hidden = true;
     $('resource-link').removeAttribute('aria-current');
     $(panel + '-link').setAttribute('aria-current', 'page');
     $('workspace-actions').hidden = panel !== 'progress';
     $('skip-link').href = '#workspace-title';
-    const reading=views[panel]();
+    const [title, open] = views[panel];
+    let reading;
+    if (open) reading = open();
+    else {
+      $('workspace-title').textContent = title;
+      $('workspace-view').hidden = false;
+      unavailableFeature($('workspace-body'), title);
+    }
     document.title = 'Worldanalysis · ' + $('workspace-title').textContent;
     await reading;
     return;
