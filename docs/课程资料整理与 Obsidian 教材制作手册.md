@@ -1,10 +1,10 @@
 # Worldanalysis 课程教材生产开发文档
 
-给定一个已经下载的课程文件夹，Worldanalysis 对原件做独立入库，准备转写、附件和观察画面，由整理者逐集对照原视频、撰写教材、走查实际步骤，再由脚本验收和发布。每个项目在日常 Obsidian 库沿用原项目目录，只有一篇以项目名命名的教材 `课件/<项目名>.md`。项目入口和交付边界见[项目规则](../AGENTS.md)。
+给定已经收件的课程文件夹，Worldanalysis 对原件独立入库，准备转写、附件和观察画面，由整理者逐集逐件核对资料并撰写详细教案，再走独立验收和发布。每个项目在日常 Obsidian 库沿用原项目目录，保存一篇以项目名命名的教案 `课件/<项目名>.md`。项目入口和交付边界见[项目规则](../AGENTS.md)。
 
 教材保留原课讲次，讲内按学习问题组织。直接说明方法和适用条件，自然引导学习者操作，给讲师亲历或课堂主张明确归属，整理者新增的演算注明示例。图片紧跟它能解释的动作或关系。段落与原图的出处保存在 Markdown 注释里，原片和附件入口放在文末默认折叠的「原课与配套资料」。本地入口由现有的[课程整理 Skill](../.agents/skills/course-material-archive/SKILL.md) 接续，编辑判定见[写作流程](../.agents/skills/course-material-archive/workflow.md#本地教材工作流)和[验收说明](../.agents/skills/course-material-archive/acceptance.md#本地教材验收)。
 
-先由实收原件建立独立教学要点，再对应正文、原图与必要配套。关键动作的隐藏时码贴近动作文字和邻图。独立测试先从原件查漏，再逐项核本版事实、跟做路径和附件。历史修订方法见[教材覆盖与局部修订](../.agents/skills/course-material-archive/references/teaching-and-coverage.md)。
+先由实收原件建立独立教学要点，再对应正文、原图与必要配套。关键动作的隐藏时码贴近动作文字和邻图。独立测试先从原件查漏，再按[六项教案验收](../.agents/skills/course-material-archive/acceptance.md#教案验收六项)只读核对本版事实、步骤、配套和正式入口。读取真实原件、图文、既有媒体和历史结果，保留结果来源及证据范围。收到的软件、插件和包内代码只作只读盘点。教案验收不下载、安装或启动课中软件、插件和替代软件，不执行包内程序，也不登录或开通课中业务。练习产物、业务效果和收益不作为验收条件。获授权的正常取材及 Worldanalysis 自身的工程实测照常。历史修订方法见[教材覆盖与局部修订](../.agents/skills/course-material-archive/references/teaching-and-coverage.md)。
 
 ~~~mermaid
 flowchart TD
@@ -12,7 +12,7 @@ flowchart TD
     B --> I["read · 对照音画 · 记录逐段要点"]
     I --> C["编写教材与取原图"]
     C --> D["preview · 编译带图预览"]
-    D --> E["只读跟做并填写验收记录"]
+    D --> E["只读核对教案并填写验收记录"]
     E --> F["accept · 核验同版证据和隔离阅读"]
     F --> G["deliver · 在原项目目录更新项目名.md"]
     G --> H["verify-reader · 重开同版 · verify --require-vault"]
@@ -227,7 +227,7 @@ PDF 的 URI 链接注释离线保存到提取结果的 `metadata.pdf_hyperlinks`
 & $courseTool verify $course
 ~~~
 
-写稿前用 `coverage` 根据入库指纹、原始时长、附件结构和可定位作者线索核对范围。独立从实收内容填写要点草稿，字段及位置见[本地教材工作流](../.agents/skills/course-material-archive/workflow.md#本地教材工作流)。新课程锁定原件教学要点后再用 `preview` 编译图文稿，生成对应的 `验收填写模板.json`。另存为 `验收记录.json` 并填实查结果。`source_scope` 是当前原件范围，`source_coverage` 是检查结果。教学要点和确认应保留的渠道需要可见正文及同段隐藏出处。固定模板后，由具名测试从原件查漏、复核对应正文、实际走查关键步骤和配套。原件或要点发生变更时，处理变化的材料并重新锁定、预览和生成同版待查清单。仍有待核来源时，用 `check-review` 定位后继续补查。
+写稿前用 `coverage` 根据入库指纹、原始时长、附件结构和可定位作者线索核对范围。独立从实收内容填写要点草稿，字段及位置见[本地教材工作流](../.agents/skills/course-material-archive/workflow.md#本地教材工作流)。新课程锁定原件教学要点后再用 `preview` 编译图文稿，生成对应的 `验收填写模板.json`。另存为 `验收记录.json` 并填实查结果。`source_scope` 是当前原件范围，`source_coverage` 是检查结果。教学要点和确认应保留的渠道需要可见正文及同段隐藏出处。固定模板后，由具名测试从原件查漏，逐步只读核对正文及步骤依据，实际检查已有配套的可读性。原件或要点发生变更时，处理变化的材料并重新锁定、预览和生成同版待查清单。仍有待核来源时，用 `check-review` 定位后继续补查。
 
 编译时用原片时戳和裁切框重新取图，逐张核对真实像素。视频原图最多并行检查 6 张，PDF、PowerPoint 和整理示意图逐张检查。配图、裁切或源帧不一致时修复后再生成预览。
 
@@ -259,7 +259,7 @@ PDF 的 URI 链接注释离线保存到提取结果的 `metadata.pdf_hyperlinks`
 | `audio_checks` | 每个候选回听后记录「已补正文」「正文已涵盖」「非教学声音」「听辨缺口」之一及理由。遇到参数等关键缺口时写清可核实的值和适用条件。 |
 | `checked_sources` | 可登记实际核查的局部观察、原图或复识证据。每项含工作区相对 `path` 与 `sha256`。 |
 | `documents` | 每件附件有用途和实际核对说明。可用「引用」「用作转写」「参考」「重复」「原样存档」「提取缺口」。引用的附件回到相应页、表或章节。 |
-| `follow_along` | 只读预览完成关键任务。每条填所在二级标题、准备/入口/设置/结果/纠错五项可见文字的定位、同章节隐藏出处、实际看到的 PNG 文件名。附件出处填原文件名和位置，验收按原标点读取正文中的 HTML 转义。可用 `visual_note` 说明纯文字依据。 |
+| `follow_along` | 逐步只读走查教案中的关键任务。每条填所在二级标题、准备/入口/设置/预期或已有结果/纠错五项可见文字的定位、同章节隐藏出处、实际看到的 PNG 文件名。附件出处填原文件名和位置，验收按原标点读取正文中的 HTML 转义。可用 `visual_note` 说明纯文字依据。 |
 
 单个讲次的记录可以按下面的结构扩展。`watched` 的 `note` 写原片的实际观察。`anchor` 用预览中与配图紧邻、能唯一定位到这一步的原样短句。有多个片段时，为整集的各段补上对应观察。
 
@@ -283,7 +283,7 @@ PDF 的 URI 链接注释离线保存到提取结果的 `metadata.pdf_hyperlinks`
 }
 ~~~
 
-`accept` 用同一版预览比对逐集时间、关键步骤邻图、附件去向和跟做证据，再在隔离的 Obsidian 阅读视图从开头滚到底，检查每个二级标题、全部图像加载、跳转、横向溢出、折叠资料和引文隐藏。巡查时限按正文长度和图片数调整，读到页尾前继续记录尚未核阅的章节与图片。验收逐个对应显示出的原件链接，兼容 Obsidian 已解码的路径及文件名中的 `%`、`&`、英文逗号和 `@`。通过后写入课程包。源码定位与结构检查由脚本完成，是否忠实于原课、学员能否按内容做出产物由逐集核对和读者走查负责。
+`accept` 用同一版预览比对逐集时间、关键步骤邻图、附件去向和只读走查证据，再在隔离的 Obsidian 阅读视图从开头滚到底，检查每个二级标题、全部图像加载、跳转、横向溢出、折叠资料和引文隐藏。巡查时限按正文长度和图片数调整，读到页尾前继续记录尚未核阅的章节与图片。验收逐个对应显示出的原件链接，兼容 Obsidian 已解码的路径及文件名中的 `%`、`&`、英文逗号和 `@`。通过后写入课程包。脚本负责来源定位和结构检查。独立验收逐集逐件核对教案是否忠实、详细和易读。
 
 ### 交付到用户日常 Obsidian 库
 
@@ -381,7 +381,7 @@ Word 字段中的链接可能和显示网址不同，核对两者及所在段落
 | [speech.py](../_tools/course_no_subtitles/speech.py)、[gpu_asr.py](../_tools/course_production/gpu_asr.py) | CPU 转写、SenseVoice Vulkan 转写与 Qwen3-ASR 或 Whisper 复识。 |
 | [transcript.py](../_tools/course_production/transcript.py)、[visual.py](../_tools/course_production/visual.py) | 原字幕差异、采用稿和分窗读取、按呈现时间留下原帧及 OCR 轨。 |
 | [review_media.py](../_tools/course_production/review_media.py)、[frames.py](../_tools/course_production/frames.py) | 全片画音扫描、同版有声对照、小窗和真帧取图。 |
-| [publish.py](../_tools/course_production/publish.py)、[reader_review.py](../_tools/course_production/reader_review.py)、[acceptance.py](../_tools/course_production/acceptance.py) | 同篇编译、隐藏出处、跟做校验、逐集门槛、发布与回读。 |
+| [publish.py](../_tools/course_production/publish.py)、[reader_review.py](../_tools/course_production/reader_review.py)、[acceptance.py](../_tools/course_production/acceptance.py) | 同篇编译、隐藏出处、只读走查记录校验、逐集门槛、发布与回读。 |
 | [verify_obsidian.cjs](../_tools/course_production/verify_obsidian.cjs) | 在独立 Obsidian 环境验证课程包和日常入口的同版文件，检查全部二级标题、页尾、图片与折叠。 |
 | [vault_delivery.py](../_tools/course_production/vault_delivery.py) | 更新日常库的项目名入口，保留旧版正文，生成直达链接，核对重开回执及现存文件。 |
 | [batch.py](../_tools/course_production/batch.py) 和 [test_course_batch.py](../tests/test_course_batch.py) | 批次续作、同课补料校验、保留原入口及同版回读验收。 |

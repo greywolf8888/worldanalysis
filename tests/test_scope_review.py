@@ -202,18 +202,37 @@ class ScopeReviewTest(unittest.TestCase):
         validate_scope_review(body, review)
         receipt = approved(body, review)
         proof = receipt["reader_task"]
-        proof.update(decision="通过", method="理论推演", source_comparison="复查原题尺寸以及讲师给出的条件",
+        proof.update(decision="通过", source_comparison="复查原题尺寸以及讲师给出的条件",
                      steps=["按练习先算原图比例，再计算等比缩放后的长宽比"], result="两张图的比例相等",
                      result_check="分子与分母乘相同倍数，约分后相同")
         with self.assertRaisesRegex(ValueError, "必要附件实际打开"):
             validate_independent_receipt(body, review, receipt)
         proof["attachments"][0].update(opened=True, observation="已打开等比练习，两个尺寸均可读取")
         validate_independent_receipt(body, review, receipt)
+        proof["method"] = "理论推演"
+        validate_independent_receipt(body, review, receipt)
 
-    def test_v2_receipt_requires_actual_reader_result_and_binds_task_identity(self):
+    def test_v2_reader_walkthrough_uses_source_and_expected_result_without_practice_output(self):
         body, review = self.v2_reader_fixture()
         receipt = approved(body, review)
-        with self.assertRaisesRegex(ValueError, "按读者任务完成"):
+        proof = receipt["reader_task"]
+        self.assertEqual(proof["method"], "教材走查")
+        proof.update(decision="通过", source_comparison="逐句核对原讲和讲义中的设置顺序",
+                     steps=["从正文定位入口，依次核对输入、设置和预览说明"],
+                     result="按讲义应用设置后，预期输出尺寸应与示例相同",
+                     result_check="按正文说明对照预览尺寸和讲义的示例数值")
+        proof["core_inputs"][0].update(usable=True, observation="正文完整保留两行可复制的设置")
+        proof.pop("evidence_files")
+        validate_scope_review(body, review)
+        validate_independent_receipt(body, review, receipt)
+        proof["result_check"] = ""
+        with self.assertRaisesRegex(ValueError, "预期结果与判断标准"):
+            validate_independent_receipt(body, review, receipt)
+
+    def test_v2_receipt_preserves_legacy_methods_and_binds_task_identity(self):
+        body, review = self.v2_reader_fixture()
+        receipt = approved(body, review)
+        with self.assertRaisesRegex(ValueError, "预期结果与判断标准"):
             validate_independent_receipt(body, review, receipt)
         proof = receipt["reader_task"]
         proof.update(decision="通过", method="只读跟做", source_comparison="对照了原课画板设置和讲义结果",

@@ -1,6 +1,6 @@
 ---
 name: course-material-archive
-description: Turns a local course folder into one verified Obsidian textbook by reading the original audio, captions, screen actions and attachments in order.
+description: Analyzes received course materials and writes one detailed Obsidian teaching guide grounded in the original audio, captions, screen actions and attachments.
 ---
 
 # 本地课程教材制作
@@ -17,14 +17,14 @@ description: Turns a local course folder into one verified Obsidian textbook by 
 
 整项运输完成后按实收范围制作。来源本来没有的正文或配套登记为来源限制，默认不启动站外追补。单独获准的飞书等外部来件交专用 DSH，实质材料到达后沿原项目补件。本地收到却漏读、提取失败或漏讲先定向修复。课程范围与本轮处理结果分别记录。
 
-- 先从实收原件提取独立教学要点，再对应正文、关键图及可用配套。录屏或音画冲突读[媒体回查](references/media-understanding.md)，复杂课件或模板读[资料保全](references/material-preservation.md)，写稿、跟做与历史增补读[教材覆盖](references/teaching-and-coverage.md)。
+- 先从实收原件提取独立教学要点，再对应正文、关键图及可用配套。录屏或音画冲突读[媒体回查](references/media-understanding.md)，复杂课件或模板读[资料保全](references/material-preservation.md)，写稿、只读走查与历史增补读[教材覆盖](references/teaching-and-coverage.md)。
 
 - 写稿前用 `coverage <课程包> --write` 建立原件范围和教学要点草稿。从实际原件取出每条可单独核验的要点，先用 `coverage <课程包> --freeze-points` 锁定，再预览并把各要点对应到正文与同段出处。逐集检查原音、字幕和画面，逐件检查附件内部结构与作者渠道。遇到讲师邀请关注频道、留言或找课程负责人领资料，回看相邻原画、名片和附件，核清公开或课内入口、适用学员及资料是否随包。附件截图里换行或截断的项目链接，回到原页和署名复核，再核对同一作者的公开仓库及版本。把独立音频、档内录像和幻灯片内嵌视频纳入核对。先核实同版或重复关系，再复用取材。无法解码时保留原件、登记故障，继续处理可读材料。详见[工作流](workflow.md#本地教材工作流)。
 - 有声件核对实际解码的起止和长轨分段相接的样本。从容器开头连续解码，分块交给模型。抽查第一句、最后一句和分块处的已采用转写。
 - 遇到缺讲、缺文件或编号不连续，先在获授权的本地来源中查同课版本。核对共有原片的音画、时长和讲次关系。确认同课的新增原件按工作流建立补料包，从当前顺位继续验收。把未收到的核心讲次/教学配套与非核心外部参考、练习、支持和未证宣传结果分级记录，均不停止已收到原件的取材和编写。全部收到的教学原件仍须完整通过双向核对和独立事实、阅读验收。非核心外部缺件按「配套待补」发布，核心实质未到按「核心待补」发布收到范围版，不冒充整课；原件、范围、缺项和收录状态都可追溯。只有指引、没有独立实质教学内容不造教材，登记后接续下一项。
 - 逐集查教师提示截图、保存、看屏幕前后的短时画面。只显示在画面里的指令、规则和补充讲义也进入取材，核对原字与页面位置。
 - PDF 中的按钮、参数和署名用原页或局部放大图核实。检查按页登记的链接注释，把同一地址的多处点击区域合并成一个阅读入口。
-- 写成一篇可跟做的教材。操作面向学习者，讲师亲历具名，新增演算标明示例。关键图贴对应动作，文末收起原课和资料链接。逐条核对原件是否写进正文，再逐段反查正文出处、案例条件与结论。发现缺项先补查并修正文。
+- 写成一篇面向学习者的详细教案。讲清输入、入口、关键动作、参数、判断方法和适用条件。讲师亲历具名，新增演算标明示例。关键图贴对应动作，文末收起原课和资料链接。逐条核对原件是否写进正文，再逐段反查正文出处、案例条件与结论。发现缺项先补查并修正文。
 - 按原课串起方法、适用条件、具体输入、连续操作、真实案例与商业判断。已收到的提示词、字段和模板保留可复制形式，配图与时码对应具体步骤。站务和纯推广留原件。缺件只在影响读者操作的位置说明，机器范围登记继续逐项保留。
-- 用 `preview` 生成同版模板，按[验收说明](acceptance.md#本地教材验收)填写后运行 `accept`。首次绑定用 `deliver`，已有绑定由 `accept` 更新。用 `verify-reader` 重开原入口同版读到文末，再运行 `verify --require-vault`。详细参数见[开发手册](../../../docs/课程资料整理与%20Obsidian%20教材制作手册.md)。
+- 用 `preview` 生成同版模板，按[六项教案验收](acceptance.md#教案验收六项)只读核资料和教案，填写后运行 `accept`。首次绑定用 `deliver`，已有绑定由 `accept` 更新。用 `verify-reader` 重开原入口同版读到文末，再运行 `verify --require-vault`。详细参数见[开发手册](../../../docs/课程资料整理与%20Obsidian%20教材制作手册.md)。
 - 发布时同步刷新日常库的 `00 入口/00 项目总览.md`，入口按 Obsidian 名称升序排列。同名正文、验收范围与具体缺口同步展示，完整验收、配套待补、核心待补和历史版本明确区分。不将同源复用、留档或真正待原件计入新教材；补件更新原入口。

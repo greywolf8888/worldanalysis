@@ -488,9 +488,11 @@ class CourseProductionTest(unittest.TestCase):
                 row.update(decision="通过", review_observation="隔离夹具确认原件内容、缺件边界及可见正文")
             if "reader_task" in receipt:
                 task = receipt["reader_task"]
-                task.update(decision="通过", method="只读跟做", source_comparison="对照讲义中的画板比例与预览设置",
-                            steps=["复制比例参数并沿入口检查预览选项"], result="核对预览使用的画板比例",
-                            result_check="示例参数与原始讲义一致")
+                self.assertEqual(task["method"], "教材走查")
+                task.update(decision="通过", source_comparison="对照讲义中的画板比例与预览设置",
+                            steps=["核对正文可复制的比例参数、菜单入口及预览说明"],
+                            result="按讲义设置后，预期预览采用相同比例",
+                            result_check="按原始讲义的示例检查预览比例")
                 for item in task["core_inputs"]:
                     item.update(usable=True, observation="正文设置的比例可直接复制到练习")
                 for item in task["attachments"]:

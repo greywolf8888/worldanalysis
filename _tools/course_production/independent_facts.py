@@ -23,6 +23,7 @@ SEMANTIC_RISKS = {
     "F7": ("原图、实际时码、附件及可用性", set(), set()),
     "F8": ("独立从原件查漏及正文事实反查", set(), set()),
 }
+READER_WALKTHROUGH = "教材走查"
 READER_METHODS = {
     "操作": {"本地操作", "隔离演示", "只读跟做"},
     "理论": {"理论推演", "只读跟做"},
@@ -160,7 +161,8 @@ def review_request(body, review):
                 for row in review["scope_resolutions"]]}
     if review.get("scope_review_schema") == TEACHING_SCHEMA:
         task = review["reader_task"]
-        request["reader_task"] = {"kind": task["kind"], "goal": task["goal"], "decision": "", "method": "",
+        request["reader_task"] = {"kind": task["kind"], "goal": task["goal"], "decision": "",
+            "method": READER_WALKTHROUGH,
             "source_comparison": "", "steps": [], "result": "", "result_check": "", "evidence_files": [],
             "core_inputs": [{"name": row["name"], "usable": None, "observation": ""} for row in task["core_inputs"]],
             "attachments": [{"path": row["path"], "opened": None, "observation": ""} for row in task["attachments"]]}
@@ -174,14 +176,15 @@ def valid_evidence_files(files):
 
 
 def validate_reader_receipt(task, proof):
+    methods = READER_METHODS.get(task["kind"])
     if (not isinstance(proof, dict) or any(proof.get(key) != task[key] for key in ("kind", "goal"))
             or proof.get("decision") != "通过" or not isinstance(proof.get("method"), str)
-            or proof["method"] not in READER_METHODS.get(task["kind"], set())
+            or not methods or proof["method"] not in methods | {READER_WALKTHROUGH}
             or any(not substantive_note(proof.get(key)) for key in ("source_comparison", "result", "result_check"))):
-        raise ValueError("具名测试须按读者任务完成适合本课的尝试，记录原件对照、结果和判断")
+        raise ValueError("具名测试须记录原件对照、教材步骤、原文支持的预期结果与判断标准")
     steps = proof.get("steps")
     if not isinstance(steps, list) or not steps or any(not substantive_note(step) for step in steps):
-        raise ValueError("具名测试须记录实际走查步骤")
+        raise ValueError("具名测试须记录已核对的教材步骤")
     for field, key, checked in (("core_inputs", "name", "usable"), ("attachments", "path", "opened")):
         rows = proof.get(field)
         expected = task[field]
@@ -190,9 +193,11 @@ def validate_reader_receipt(task, proof):
             or not substantive_note(row.get("observation")) for row, reference in zip(rows, expected)
         ):
             raise ValueError("具名测试须验证每项核心输入可用及必要附件实际打开")
-    files = proof.get("evidence_files")
-    if not valid_evidence_files(files) or (proof["method"] in {"本地操作", "隔离演示"} and not files):
-        raise ValueError("实际操作或隔离演示须保留其可核产物或过程证据")
+    files = proof.get("evidence_files", [])
+    if not valid_evidence_files(files):
+        raise ValueError("附带走查证据须登记本地相对路径和 SHA-256")
+    if proof["method"] in {"本地操作", "隔离演示"} and not files:
+        raise ValueError("声称已有实际操作或隔离演示须保留其可核证据")
 
 
 def validate_independent_receipt(body, review, receipt, *, expected_reviewer=None):
