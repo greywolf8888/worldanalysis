@@ -15,7 +15,8 @@ from time import monotonic
 from uuid import uuid4
 
 from course_queue_evidence import codex_rollout, observed_moment, queued_turn, verified_product
-from grouped_acquisition import GROUPS, PROOF_ERRORS, bound_group, group_paths
+from grouped_acquisition import (CONSUMER_KEYS, CONSUMER_SETTING, CONSUMER_THREAD, GROUPS, PROOF_ERRORS,
+                                 bound_group, group_paths, valid_analysis_consumer)
 from transfer_requests import (REQUESTS, batch_control_status, base_record, download_status, publish_record,
                                protocol_path, ranked_task_id, read_record)
 from workspace_paths import BASE, REGISTRY, digest, dispatch_paths, read_bindings, read_object
@@ -27,7 +28,7 @@ INTAKE = "_exchange/codex/intake/"
 PRODUCTION = "整理结果/生产控制/上线状态.json"
 PENDING = "待处理"
 CLOSED_FOR_INTAKE = {"待补原件", "已验收", "已验收（配套待补）", "已分析（核心待补）"}
-UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+UUID = CONSUMER_THREAD
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CHECK_AGAIN = 60
 RETRY_LATER = 75
@@ -35,7 +36,6 @@ ACTIVE = "处理中"
 NO_EFFECT = "failed_known_no_effect"
 UNKNOWN = "queue_result_unknown"
 OFFER_ID = r"offer-[a-f0-9]{40}"
-CONSUMER_KEYS = ("thread_id", "model", "reasoning_effort")
 
 
 def configuration(workspace):
@@ -48,6 +48,14 @@ def configuration(workspace):
             or thread != roles.get("analysis_thread") or thread != roles.get("continuous_goal_thread")):
         raise ValueError("分析会话与正式角色登记不符")
     return config
+
+
+def consumer_settings(config):
+    return {key: config[key] for key in CONSUMER_KEYS}
+
+
+def matches_group_consumer(group, config):
+    return "analysis_consumer" not in group or group["analysis_consumer"] == consumer_settings(config)
 
 
 def configured_group_ids(workspace, config):
@@ -78,11 +86,38 @@ def configured_group_ids(workspace, config):
     return tuple(groups)
 
 
+def verified_consumer(workspace, config):
+    exact = consumer_settings(config)
+    if not valid_analysis_consumer(exact):
+        raise ValueError("正式分析配置无效")
+    bound_codex(workspace, config)
+    return exact
+
+
+def approved_consumer(workspace):
+    config = configuration(workspace)
+    return verified_consumer(workspace, config) if config else None
+
+
+def planned_group_consumer(workspace, prior_group_id):
+    if prior_group_id is None:
+        return None
+    config = configuration(workspace)
+    if not config or prior_group_id not in configured_group_ids(workspace, config):
+        return None
+    prior, _ = bound_group(workspace, prior_group_id)
+    if not matches_group_consumer(prior, config):
+        raise ValueError("前一组的分析配置与当前正式配置不符")
+    return verified_consumer(workspace, config)
+
+
 def active_group_requests(workspace, config, *, group_id=None):
     for current_group in configured_group_ids(workspace, config):
         if group_id is not None and current_group != group_id:
             continue
         group, _ = bound_group(workspace, current_group)
+        if not matches_group_consumer(group, config):
+            continue
         for request, expected in zip(group["requests"], group["request_refs"], strict=True):
             request_id = request["record_id"]
             current, ref = read_record(workspace, REQUESTS, request_id, missing=True)
@@ -287,7 +322,7 @@ def enqueue(workspace, config, pending, selection):
     if attempt is None:
         return "already_reserved"
     moment = datetime.now(timezone.utc).isoformat()
-    consumer = {key: config[key] for key in CONSUMER_KEYS}
+    consumer = consumer_settings(config)
     offer = {**base_record("course_analysis_offer", offer_id, "reserved", moment),
              "attempt_id": str(uuid4()), "group_id": group_id, "course": identity, "consumer": consumer,
              "consumer_contract": 2}
@@ -314,9 +349,12 @@ def acquire_offer(workspace, config, offer_id, *, group_ids=None):
     if (offer.get("consumer_contract") != 2 or offer.get("record_type") != "course_analysis_offer"
             or offer.get("record_id") != offer_id or offer.get("state") != "reserved"
             or offer.get("group_id") not in allowed_groups or original.get("group_id") != offer.get("group_id")
-            or offer.get("consumer") != {key: config[key] for key in CONSUMER_KEYS}
+            or offer.get("consumer") != consumer_settings(config)
             or (retry and (retry.get("prior_offer_ref") != original_ref or retry["course"] != original["course"]))):
         raise ValueError("原交接与正式角色或项目版本不符")
+    group, _ = bound_group(workspace, offer["group_id"])
+    if not matches_group_consumer(group, config):
+        raise ValueError("原交接与取得组冻结的分析配置不符")
     return offer, ref
 
 
@@ -476,7 +514,10 @@ def configured_offers(workspace, config, *, group_ids=None):
             continue
         original, _ = read_record(workspace, OFFERS, path.stem)
         if (original.get("group_id") not in group_ids or original.get("consumer_contract") != 2
-                or original.get("consumer") != {key: config[key] for key in CONSUMER_KEYS}):
+                or original.get("consumer") != consumer_settings(config)):
+            continue
+        group, _ = bound_group(workspace, original["group_id"])
+        if not matches_group_consumer(group, config):
             continue
         yield acquire_offer(workspace, config, path.stem, group_ids=group_ids)
 
@@ -536,7 +577,7 @@ def request_offer_status(workspace, request_id, *, group_id=None):
             result["state"] = "model_mismatch" if phase == "consumer_ack" and not receipt["model_matches"] else phase
             if phase == "consumer_ack":
                 model, effort = receipt.get("model"), receipt.get("reasoning_effort")
-                if all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", value)
+                if all(isinstance(value, str) and re.fullmatch(CONSUMER_SETTING, value)
                        for value in (model, effort)):
                     result.update(actual_model=model, actual_reasoning_effort=effort)
     if (result.get("work_started_at") and (exited := read_phase(workspace, offer, ref, "work_exit"))

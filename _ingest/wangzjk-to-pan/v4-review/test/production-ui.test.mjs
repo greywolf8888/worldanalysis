@@ -4,6 +4,7 @@ import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 const script = readFileSync(new URL('../public/production.js', import.meta.url), 'utf8');
+const priorityScript = readFileSync(new URL('../public/priority.js', import.meta.url), 'utf8');
 const flatten = node => [node, ...node.children.flatMap(flatten)];
 
 function harness(api, extra = {}) {
@@ -36,10 +37,10 @@ function harness(api, extra = {}) {
   };
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
-  const document = Object.assign(new EventTarget(), {hidden: false});
-  const view = runInNewContext(`${script}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
+  const document = Object.assign(new EventTarget(), {hidden: false, getElementById: () => null});
+  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
-    location: {pathname: '/', search: ''}, history: {replaceState(){}}, URLSearchParams, AbortController, setTimeout, clearTimeout, document,
+    location: {pathname: '/', search: ''}, history: {replaceState(){}}, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {},
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
     ...extra,
   });
@@ -378,6 +379,8 @@ test('review progress keeps the last result read-only across failure and rejects
 });
 
 const transferDestination = {cloud_parent:'/apps/confirmed',local_root:'G:/收件',proof:'0'.repeat(64)};
+const analysisSetup = {engine:'codex',model:'gpt-6.2-sol',reasoning_effort:'ultra',proof:'a'.repeat(64)};
+const setupLabel = '指定 Codex · Sol 6.2 · Ultra';
 
 test('one grouped confirmation uses the existing draft and follows the group by a read-only link', async () => {
   const groupId = 'acquisition-group-' + 'a'.repeat(40);
@@ -385,13 +388,13 @@ test('one grouped confirmation uses the existing draft and follows the group by 
     items:[{title:'项目甲',state:'received',request_id:'transfer-'+'b'.repeat(40)},
       {title:'项目乙',state:'received',request_id:'transfer-'+'c'.repeat(40)}]};
   const input = {revision:42,snapshot_id:'d'.repeat(64),order_mode:'strict',transport_first:true,
-    expected_destination:transferDestination.proof,grouped:true};
+    expected_destination:transferDestination.proof,grouped:true,expected_analysis:analysisSetup.proof};
   const calls = [];
   const timers = {setTimeout() { return 1; }, clearTimeout() {}};
   const {get,view} = harness(async (path,body) => {
     calls.push([path,body]);
     if (path === '/api/preconfirmation') return {draft_revision:42,snapshot_id:input.snapshot_id,
-      request_available:true,maximum_request_items:4,maximum_group_items:2,destination:transferDestination,
+      request_available:true,maximum_request_items:4,maximum_group_items:2,destination:transferDestination,analysis_setup:analysisSetup,
       ordered_items:[{title:'项目甲'},{title:'项目乙'},{title:'项目丙'}]};
     if (path === '/api/confirm' || path === '/api/confirm?group_id=' + groupId) return report;
     throw new Error('unexpected request');
@@ -399,6 +402,8 @@ test('one grouped confirmation uses the existing draft and follows the group by 
   await view.preconfirmPanel();
   const area = get('preconfirm-body');
   assert.ok(texts(area).includes('本组办理清单前 2 项。其他资料留在清单。'));
+  assert.ok(texts(area).includes(setupLabel));
+  assert.ok(!texts(area).includes(analysisSetup.proof));
   const action = flatten(area).find(node => node.textContent === '保存并制作教材');
   assert.equal(action.disabled,false);
   await action.handlers.click();
@@ -415,7 +420,7 @@ test('next group confirms only the original tail and recovers its own saved grou
   const priorId='acquisition-group-'+'a'.repeat(40), tailId='acquisition-group-'+'b'.repeat(40);
   const firstProof='c'.repeat(64), tailProof='d'.repeat(64), snapshot='e'.repeat(64);
   const status={draft_revision:36,snapshot_id:snapshot,request_available:true,recovery_available:true,
-    maximum_request_items:4,maximum_group_items:2,destination:transferDestination,
+    maximum_request_items:4,maximum_group_items:2,destination:transferDestination,analysis_setup:analysisSetup,
     ordered_items:[{resource_version_id:'first',title:'首项'},{resource_version_id:'second',title:'第二项'},
       {resource_version_id:'tail',title:'尾项'}]};
   const tailWindow={offset:2,proof:tailProof,resource_version_ids:['tail'],saved:[{proof:firstProof,group_id:priorId}]};
@@ -448,9 +453,10 @@ test('next group confirms only the original tail and recovers its own saved grou
   await flatten(area).find(node=>node.textContent==='刷新核对状态').handlers.click();
   assert.equal(get('preconfirmation-title').textContent,'本组进度');
   assert.ok(texts(area).includes('尾项'));
+  assert.ok(!texts(area).includes(setupLabel));
   assert.deepEqual(JSON.parse(JSON.stringify(calls.filter(([,body])=>body))),[['/api/confirm',{
     revision:36,snapshot_id:snapshot,order_mode:'strict',transport_first:true,expected_destination:transferDestination.proof,
-    grouped:true,expected_group:tailProof}]]);
+    grouped:true,expected_group:tailProof,expected_analysis:analysisSetup.proof}]]);
   assert.ok(!calls.some(([path])=>path==='/api/confirm?group_id='+priorId));
 });
 
@@ -461,7 +467,7 @@ test('the selected full scope matches the saved POST and the original request is
   const {get,view} = harness(async (path,body) => {
     calls.push([path,body]);
     if (path === '/api/preconfirmation') return {draft_revision:9,snapshot_id:snapshot,request_available:true,
-      recovery_available:true,maximum_request_items:4,maximum_group_items:2,destination:transferDestination,
+      recovery_available:true,maximum_request_items:4,maximum_group_items:2,destination:transferDestination,analysis_setup:analysisSetup,
       ordered_items:[{title:'项目甲'},{title:'项目乙'},{title:'项目丙'}]};
     if (path === '/api/confirm?order_mode=recover') return {request_id:null};
     if (path === '/api/confirm') return {request_id:requestId};
@@ -474,6 +480,7 @@ test('the selected full scope matches the saved POST and the original request is
   strategy.value = 'all';
   strategy.handlers.change();
   assert.ok(texts(area).includes('本次办理清单全部 3 项。'));
+  assert.equal(flatten(area).find(node=>node.children[0]?.textContent==='分析设置')?.hidden,true);
   await flatten(area).find(node => node.textContent==='保存并制作教材').handlers.click();
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
     ['/api/preconfirmation',null],['/api/confirm?order_mode=recover',null],
@@ -527,6 +534,57 @@ test('the destination conflict requires an explicit fresh check and leaves the o
   assert.ok(texts(area).includes('G:/新收件'));
   assert.equal(requests.filter(([,body])=>body!==undefined).length,1);
   assert.equal(requests[1][1].expected_destination,transferDestination.proof);
+});
+
+test('changed or unavailable analysis setup prevents replay and requires the new proof on a fresh submit', async () => {
+  const requests=[];
+  const newSetup={...analysisSetup,proof:'b'.repeat(64)};
+  const groupId='acquisition-group-'+'d'.repeat(40);
+  const previews=[analysisSetup,null,newSetup];
+  const {get,view}=harness(async (path,body)=>{
+    requests.push([path,body]);
+    if(path==='/api/preconfirmation')return {draft_revision:1,snapshot_id:'c'.repeat(64), ordered_items:[{title:'项目甲'}],
+      maximum_request_items:4,maximum_group_items:2,request_available:true,destination:transferDestination,analysis_setup:previews.shift()};
+    if(path==='/api/confirm'&&body.expected_analysis===analysisSetup.proof){
+      throw Object.assign(new Error('changed'),{status:409,reason:'analysis_setup_changed'});
+    }
+    if(path==='/api/confirm'||path==='/api/confirm?group_id='+groupId)return {group_id:groupId,state:'projects_delivered',items:[]};
+    throw new Error('unexpected request');
+  });
+  await view.preconfirmPanel();
+  const area=get('preconfirm-body');
+  const find=label=>flatten(area).find(node=>node.textContent===label);
+  const submit=find('保存并制作教材');
+  await submit.handlers.click();
+  assert.equal(submit.disabled,true);
+  assert.ok(find('分析设置已变化或暂不可用，请重新核对。'));
+  await submit.handlers.click();
+  await find('重新核对分析设置').handlers.click();
+  assert.ok(find('分析设置暂不可核对。'));
+  assert.ok(!find(setupLabel));
+  assert.equal(find('保存并制作教材').disabled,true);
+  await find('重新核对分析设置').handlers.click();
+  assert.ok(find(setupLabel));
+  assert.deepEqual(requests.filter(([,body])=>body).map(([,body])=>body.expected_analysis),[analysisSetup.proof]);
+  await find('保存并制作教材').handlers.click();
+  assert.deepEqual(requests.filter(([,body])=>body).map(([,body])=>body.expected_analysis),[analysisSetup.proof,newSetup.proof]);
+});
+
+test('an existing saved group is opened without showing or resubmitting current analysis settings', async () => {
+  const groupId='acquisition-group-'+'f'.repeat(40);
+  const calls=[];
+  const {get,view}=harness(async (path,body)=>{
+    calls.push([path,body]);
+    if(path==='/api/preconfirmation')return {draft_revision:3,snapshot_id:'c'.repeat(64), ordered_items:[{title:'原项目'}],
+      maximum_request_items:4,maximum_group_items:2,request_available:true,saved_group_id:groupId,analysis_setup:analysisSetup};
+    if(path==='/api/confirm?group_id='+groupId)return {group_id:groupId,state:'projects_delivered',items:[]};
+    throw new Error('unexpected request');
+  });
+  await view.preconfirmPanel();
+  const area=get('preconfirm-body');
+  assert.equal(flatten(area).find(node=>node.children[0]?.textContent==='分析设置').hidden,true);
+  await flatten(area).find(node=>node.textContent==='查看本组进度').handlers.click();
+  assert.deepEqual(calls,[['/api/preconfirmation',undefined],['/api/confirm?group_id='+groupId,undefined]]);
 });
 
 test('group page distinguishes processing outcome, source limits and authoritative eligibility', () => {

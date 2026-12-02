@@ -74,6 +74,8 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 const project = (id, title) => ({id: `rv_${id.repeat(64)}`, site_id: 'example.com', article_id: id, title});
 const ranked = row => ({kind: 'article', key: `article:${row.site_id}:${row.article_id}`, resource_id: row.id,
   site_id: row.site_id, article_id: row.article_id, title: row.title, state: 'awaiting_intake'});
+const verifiedSetup = {engine:'codex', model:'gpt-6.2-sol', reasoning_effort:'ultra', proof:'d'.repeat(64)};
+const setupLabel = '指定 Codex · Sol 6.2 · Ultra';
 
 test('standalone calendar entry edits the draft, reuses rows, and submits only after confirmation', async () => {
   const first = ranked(project('a', '项目甲'));
@@ -94,7 +96,7 @@ test('standalone calendar entry edits the draft, reuses rows, and submits only a
       if (update.action === 'remove') entries = entries.filter(entry => entry.key !== update.key);
       if (update.action === 'submit') submitted = {revision, entries: entries.slice()};
     }
-    return [200, {revision, entries: entries.slice(), submitted}];
+    return [200, {revision, entries: entries.slice(), submitted, ...(!update ? {analysis_setup:verifiedSetup} : {})}];
   });
   const api = window.worldanalysisAnalysisPriority;
   assert.equal(api.articleAction, window.analysisArticleAction);
@@ -104,6 +106,7 @@ test('standalone calendar entry edits the draft, reuses rows, and submits only a
   trigger.click();
   await settle();
   assert.deepEqual(calls, [null]);
+  assert.ok(find(setupLabel, 'p'));
   const firstRow = find('项目甲').parentElement.parentElement;
   const secondRow = find('项目乙').parentElement.parentElement;
   find('放第 2 位').click();
@@ -125,9 +128,25 @@ test('standalone calendar entry edits the draft, reuses rows, and submits only a
   find('提交分析顺序').click();
   find('确认提交').click();
   await settle();
-  assert.equal(calls.at(-1).action, 'submit');
+  assert.deepEqual(calls.at(-1), {action:'submit', revision:revision-1});
   assert.deepEqual(submitted.entries.map(row => row.title), ['项目甲', '项目丙']);
   assert.ok(find('分析顺序已提交。', 'p'));
+  assert.ok(find(setupLabel, 'p'));
+});
+
+test('the analysis order shows only a verified configuration and never sends it on a read', async () => {
+  let config=verifiedSetup;
+  const {window,calls,find}=harness(()=>[200,{revision:0,entries:[],submitted:null,analysis_setup:config}]);
+  window.worldanalysisAnalysisPriority.open();
+  await settle();
+  assert.ok(find(setupLabel,'p'));
+  for(const unavailable of [null,{...verifiedSetup,model:'other'},{...verifiedSetup,reasoning_effort:'high'},{...verifiedSetup,proof:'bad'}]){
+    config=unavailable;
+    window.worldanalysisAnalysisPriority.open();
+    await settle();
+    assert.ok(!find(setupLabel,'p'));
+  }
+  assert.ok(calls.every(call=>call===null));
 });
 
 test('a revision conflict rereads the draft without replaying the action', async () => {

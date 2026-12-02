@@ -460,15 +460,21 @@ class TransferRequestsTests(unittest.TestCase):
         first_id = first['group_id']
         _, first_ref = bound_group(self.root, first_id)
         decisions = {'processing_round_status': 'finished', 'next_group_eligible': True}
+        consumer = {'thread_id': 'a' * 8 + '-aaaa-aaaa-aaaa-' + 'a' * 12,
+                    'model': 'gpt-6.2-sol', 'reasoning_effort': 'ultra'}
 
         def live_status(workspace, group_id, **kwargs):
             result = group_status(workspace, group_id, **kwargs)
             return {**result, **decisions} if group_id == first_id else result
 
         with (patch('workspace_paths.path_bindings', return_value=binding),
-              patch('grouped_acquisition.group_status', side_effect=live_status)):
+              patch('grouped_acquisition.group_status', side_effect=live_status),
+              patch('course_auto_queue.planned_group_consumer', return_value=consumer) as plan):
             status, preview = self.request('/api/preconfirmation')
             self.assertEqual(status, 200)
+            plan.assert_called_once_with(self.root, first_id)
+            self.assertEqual(preview['analysis_setup'], {'engine': 'codex', 'model': 'gpt-6.2-sol',
+                                                         'reasoning_effort': 'ultra', 'proof': digest(consumer)})
             self.assertEqual(preview['draft_revision'], choice['revision'])
             self.assertTrue(preview['platform_hold_present'])
             self.assertFalse(preview['execution_allowed'])
@@ -486,19 +492,34 @@ class TransferRequestsTests(unittest.TestCase):
             self.assertEqual(self.request('/api/confirm', {**fields, 'grouped': False, 'expected_group': None})[0], 400)
             self.assertEqual(self.request('/api/confirm', {key: value for key, value in fields.items()
                                                             if key != 'expected_group'} | {'grouped': False})[0], 409)
-            status, tail = self.request('/api/confirm', fields)
+            confirmed = {**fields, 'expected_analysis': preview['analysis_setup']['proof']}
+            with patch.object(draft, 'freeze', wraps=draft.freeze) as freeze:
+                for wrong in (fields, {**confirmed, 'expected_analysis': '0' * 64}):
+                    code, rejected = self.request('/api/confirm', wrong)
+                    self.assertEqual((code, rejected['reason']), (409, 'analysis_setup_changed'))
+                plan.side_effect = ValueError('Model unavailable')
+                self.assertIsNone(self.request('/api/preconfirmation')[1]['analysis_setup'])
+                code, rejected = self.request('/api/confirm', confirmed)
+                self.assertEqual((code, rejected['reason']), (409, 'analysis_setup_changed'))
+                freeze.assert_not_called()
+                self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 2)
+            plan.side_effect = None
+            status, tail = self.request('/api/confirm', confirmed)
             self.assertEqual(status, 202)
             self.assertEqual([row['resource_version_id'] for row in tail['items']], choice['ids'][2:])
             request, _ = read_record(self.root, REQUESTS, tail['items'][0]['request_id'])
             self.assertEqual(request['draft_revision'], choice['revision'])
             self.assertFalse(request['execution_allowed'])
             record, _ = bound_group(self.root, tail['group_id'])
+            self.assertEqual(record['analysis_consumer'], consumer)
             self.assertEqual(record['prior_group_ref'], first_ref)
             self.assertEqual(record['draft_offset'], 2)
             self.assertEqual(record['draft_adjacent_version_ids'], choice['ids'])
             self.assertEqual(configured_group_ids(self.root, {'group_id': first_id}), (first_id, tail['group_id']))
             self.assertEqual(self.request('/api/confirm?group_id=' + first_id)[0], 200)
-            self.assertEqual(self.request('/api/confirm', fields), (202, tail))
+            plan.side_effect = ValueError('Model changed after original save')
+            self.assertEqual(self.request('/api/confirm', confirmed), (202, tail))
+            self.assertNotIn('analysis_setup', self.request('/api/preconfirmation')[1])
             self.assertEqual(self.request('/api/draft?view=selection')[1], choice)
             self.assertEqual(len(list((self.root / REQUESTS).glob('transfer-*.json'))), 3)
             self.assertEqual(bound_group(self.root, first_id)[1], first_ref)

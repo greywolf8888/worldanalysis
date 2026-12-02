@@ -28,6 +28,7 @@
   ]);
 
   let snapshot = null;
+  let currentSetup = null;
   let entries = new Map();
   let loaded = false;
   let selection = null;
@@ -82,13 +83,20 @@
       new Set(values.map(entry => entry.key)).size === values.length;
   }
 
-  function applySnapshot(value) {
+  function verifiedSetup(value) {
+    if (value?.engine !== 'codex' || value.model !== 'gpt-6.2-sol' || value.reasoning_effort !== 'ultra' ||
+        typeof value.proof !== 'string' || !localId.test(value.proof)) return null;
+    return {label: '指定 Codex · Sol 6.2 · Ultra', proof: value.proof};
+  }
+
+  function applySnapshot(value, fresh = false) {
     const revisionOk = value && Number.isSafeInteger(value.revision) && value.revision >= 0;
     const submissionOk = value?.submitted === null || (value?.submitted &&
       Number.isSafeInteger(value.submitted.revision) && value.submitted.revision <= value.revision &&
       validEntries(value.submitted.entries));
     if (!revisionOk || !validEntries(value.entries) || !submissionOk) throw new Error();
     snapshot = value;
+    if (fresh || Object.hasOwn(value, 'analysis_setup')) currentSetup = verifiedSetup(value.analysis_setup);
     entries = new Map(value.entries.map((entry, index) => [entry.key, {...entry, rank: index + 1}]));
     loaded = true;
     if (!entries.has(activeKey)) activeKey = value.entries[0]?.key ?? null;
@@ -144,6 +152,7 @@
     status.setAttribute('role', 'status');
     const retry = button('重新读取', () => void refresh());
     const loading = el('p', '正在读取分析顺序…', 'analysis-muted');
+    const setup = el('p', '', 'analysis-muted');
     const editable = el('fieldset', '', 'analysis-editable');
     editable.setAttribute('aria-label', '分析顺序草稿');
     const selected = el('section', '', 'analysis-selection');
@@ -171,7 +180,7 @@
     const empty = el('p', '草稿为空。可从课程表、资源库或本地项目加入。', 'analysis-empty');
     board.append(heading, toolbar, list, empty);
     editable.append(selected, board);
-    body.replaceChildren(status, retry, loading, editable);
+    body.replaceChildren(status, retry, loading, setup, editable);
 
     const footer = el('footer', '', 'analysis-submission');
     const summary = el('p', '', 'analysis-muted');
@@ -202,7 +211,7 @@
       cancelConfirmation();
     });
 
-    view = {dialog, body, status, retry, loading, editable, selected, count, toolbar,
+    view = {dialog, body, status, retry, loading, setup, editable, selected, count, toolbar,
       current, top, up, down, last, position, list, empty, footer, summary,
       previous, previousList, submit, confirm, instruction, cancel, accept,
       lastSelection: null, lastSnapshot: null, previousRevision: null, highlighted: null};
@@ -366,6 +375,8 @@
     view.status.classList.toggle('analysis-error', failure);
     view.retry.hidden = loaded || busy;
     view.loading.hidden = !!snapshot || !busy;
+    view.setup.textContent = currentSetup?.label || '';
+    view.setup.hidden = !loaded || !currentSetup;
     view.editable.hidden = !snapshot;
     view.editable.disabled = !canEdit();
     view.editable.setAttribute('aria-busy', String(busy));
@@ -423,7 +434,7 @@
     failure = false;
     render();
     try {
-      applySnapshot(await request());
+      applySnapshot(await request(), true);
       if (selection && entries.has(keyOf(selection.target))) activeKey = keyOf(selection.target);
       notice = afterConflict;
       failure = !!afterConflict;
@@ -516,7 +527,7 @@
   }
 
   const open = origin => show(null, origin);
-  window.worldanalysisAnalysisPriority = Object.freeze({articleAction, localAction, open});
+  window.worldanalysisAnalysisPriority = Object.freeze({articleAction, localAction, open, verifiedSetup});
   window.analysisArticleAction = articleAction;
   window.analysisLocalAction = localAction;
   const launch = document.getElementById('analysis-open');

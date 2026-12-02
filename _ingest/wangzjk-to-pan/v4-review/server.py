@@ -59,13 +59,36 @@ MAX_ID=5000
 DRAFT_ENTRY_LIMIT=60
 MAX_MULTI_REMOVE_BODY=(len('rv_')+64+3) * MAX_ID + 256
 CATALOG_PAGE_LIMITS=(16,20,24,28,32)
-PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-033'
+PRODUCTION_INTEGRATION = 'v4-unified-intake-20261203-034'
 RESOURCE_FILTERS=('q','category','subcategory','platform','status','site','from','to','order','baidu','versions')
 RESOURCE_CACHE_SIZE=12
 RESOURCE_CACHE_ROWS=48_000
 
 class RequestError(Exception):
     def __init__(self, code, msg, *, reason=None): self.code=code; self.msg=msg; self.reason=reason
+
+
+def analysis_setup(consumer):
+    if consumer is None:
+        return None
+    return {'engine': 'codex', 'model': consumer['model'], 'reasoning_effort': consumer['reasoning_effort'],
+            'proof': digest(consumer)}
+
+
+def planned_analysis(workspace, window):
+    from course_auto_queue import planned_group_consumer
+
+    tail = window.get('draft_tail') if window and not window['saved_group_id'] else None
+    return planned_group_consumer(workspace, Path(tail['prior_group_ref']['path']).stem) if tail else None
+
+
+def approved_analysis_setup(workspace):
+    from course_auto_queue import approved_consumer
+
+    try:
+        return analysis_setup(approved_consumer(workspace))
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return None
 
 
 def filters(a, library):
@@ -544,7 +567,9 @@ class Handler(BaseHTTPRequestHandler):
     def request_transfer_confirmation(self):
         body = self.transfer_body()
         expected_destination, expected_group = body.get('expected_destination'), body.get('expected_group')
-        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped', 'expected_destination', 'expected_group'}
+        expected_analysis = body.get('expected_analysis')
+        if (set(body) - {'revision', 'snapshot_id', 'order_mode', 'transport_first', 'grouped',
+                         'expected_destination', 'expected_group', 'expected_analysis'}
                 or type(body.get('transport_first', False)) is not bool
                 or type(body.get('grouped', False)) is not bool
                 or type(body.get('revision')) is not int
@@ -561,6 +586,9 @@ class Handler(BaseHTTPRequestHandler):
         if 'expected_group' in body and (not grouped or not isinstance(expected_group, str)
                                          or not re.fullmatch(r'[a-f0-9]{64}', expected_group)):
             raise RequestError(400, '请重新核对本组办理范围。')
+        if 'expected_analysis' in body and (not grouped or not isinstance(expected_analysis, str)
+                                            or not re.fullmatch(r'[a-f0-9]{64}', expected_analysis)):
+            raise RequestError(400, '请重新核对本组分析设置。')
         from grouped_acquisition import active_group_for, draft_group_window, group_status, submit_group
 
         def current_destination(workspace):
@@ -606,9 +634,18 @@ class Handler(BaseHTTPRequestHandler):
                         if window['offset'] and expected_destination is None:
                             raise RequestError(409, '请重新核对本组保存位置。', reason='destination_changed')
                         destination = current_destination(workspace)
+                        try:
+                            consumer = planned_analysis(workspace, window)
+                            preview = analysis_setup(consumer)
+                        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                            raise RequestError(409, '分析设置暂不可核，请重新打开确认页。',
+                                               reason='analysis_setup_changed') from None
+                        if expected_analysis != (preview['proof'] if preview else None):
+                            raise RequestError(409, '分析设置已变化，请重新打开确认页。',
+                                               reason='analysis_setup_changed')
                         reviews = [draft.freeze(selection, single_resource=key) for key in ids]
                         result = submit_group(workspace, reviews, lib.snapshot_id, confirmed_destination=destination,
-                                              draft_tail=window['draft_tail'])
+                                              draft_tail=window['draft_tail'], analysis_consumer=consumer)
                     return self.send(202, self.group_view(lib, result))
                 existing = saved_request(workspace, choice['revision'], body['order_mode'], ids,
                                          transport_first=transport_first)
@@ -812,7 +849,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not u.query:
                     return self.send(200,draft.show(selection))
                 raise RequestError(400,'清单页码无效')
-            if p=='/api/analysis-priority' and not u.query:return self.send(200,analysis.read(lib,local))
+            if p=='/api/analysis-priority' and not u.query:
+                return self.send(200, {**analysis.read(lib, local),
+                                       'analysis_setup': approved_analysis_setup(self.server.path_workspace)})
             if p=='/api/local-status' and not u.query:return self.send(200,local.overview())
             if p in ('/api/textbook/content', '/api/textbook/asset'):
                 if self.headers.get('Sec-Fetch-Site', 'same-origin') not in ('same-origin', 'none'):
@@ -854,18 +893,25 @@ class Handler(BaseHTTPRequestHandler):
                         raise RequestError(409, '本组范围暂不可核，请从原组进度查看。', reason='group_window_changed') from None
                 group_id = window['saved_group_id'] if window else None
                 destination = None
+                analysis_fields = {}
                 if window and window['resource_version_ids'] and group_id is None:
                     try:
                         destination, _ = transfer_destination_snapshot(self.server.path_workspace)
                     except (OSError, ValueError, KeyError, TypeError):
                         pass
+                    try:
+                        setup = analysis_setup(planned_analysis(self.server.path_workspace, window))
+                        if setup is not None:
+                            analysis_fields['analysis_setup'] = setup
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                        analysis_fields['analysis_setup'] = None
                 return self.send(200, {**readiness(lib, local, choice),
                                        'request_available': self.server.confirmation_enabled and not pending,
                                        'recovery_available': self.server.confirmation_enabled,
                                        'maximum_group_items': GROUP_SIZE,
                                        **({'group_window': {key: value for key, value in window.items()
                                                             if key != 'draft_tail'}} if window else {}),
-                                       'destination': destination,
+                                       'destination': destination, **analysis_fields,
                                        **({'saved_group_id': group_id} if group_id else {}),
                                        'maximum_request_items': MAX_BATCH})
             if p == '/api/acquisition-groups' and not u.query and self.server.confirmation_enabled:
@@ -1052,7 +1098,9 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.snapshot.lock:
                 lib,draft,local,pending=self.server.snapshot.get()
                 if pending and not removing:raise RequestError(409,'公开快照正在重新校验，未写草稿')
-                if p=='/api/analysis-priority':return self.send(200,analysis.mutate(o,lib,local))
+                if p=='/api/analysis-priority':
+                    return self.send(200, {**analysis.mutate(o, lib, local),
+                                           'analysis_setup': approved_analysis_setup(self.server.path_workspace)})
                 return self.send(200,draft.mutate(o) if p=='/api/draft' else draft.freeze(o))
         raise RequestError(404,'找不到此操作')
     def serve(self,method):

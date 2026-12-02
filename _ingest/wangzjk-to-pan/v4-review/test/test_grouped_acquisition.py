@@ -73,6 +73,7 @@ class GroupedAcquisitionTests(unittest.TestCase):
 
     def test_group_retry_keeps_two_exact_request_refs_and_original_draft_discovery_separate(self):
         report, group, ref = self.submit()
+        self.assertNotIn("analysis_consumer", group)
         self.assertEqual(report["state"], "transfers_pending")
         self.assertEqual(grouped.saved_group(self.root, 9, group["resource_version_ids"]), group["record_id"])
         self.assertEqual(grouped.submit_group(self.root, self.reviews, self.snapshot), report)
@@ -88,6 +89,35 @@ class GroupedAcquisitionTests(unittest.TestCase):
         ordinary = submit_request(self.root, self.reviews[0], self.snapshot, transport_first=True)
         self.assertNotEqual(ordinary["request_id"], report["items"][0]["request_id"])
         self.assertEqual(saved_request(self.root, 9, "strict", group["resource_version_ids"][:1]), ordinary["request_id"])
+
+    def test_group_freezes_only_exact_analysis_settings_and_preserves_retry_identity(self):
+        consumer = {"thread_id": "11111111-1111-4111-8111-111111111111", "model": "gpt-6.2-sol",
+                    "reasoning_effort": "ultra"}
+        report = grouped.submit_group(self.root, self.reviews, self.snapshot, analysis_consumer=consumer)
+        group_id = report["group_id"]
+        group, ref = grouped.bound_group(self.root, group_id)
+        self.assertEqual(consumer, group["analysis_consumer"])
+        legacy = grouped.group_identity(self.snapshot, 9, [r["event_id"] for r in self.reviews],
+                                        group["resource_version_ids"])
+        self.assertNotEqual(legacy, group_id)
+        self.assertEqual(report, grouped.submit_group(self.root, self.reviews, self.snapshot, analysis_consumer=consumer))
+        for different in (None, {**consumer, "reasoning_effort": "high"}):
+            with self.assertRaisesRegex(ValueError, "取得组已存在"):
+                grouped.submit_group(self.root, self.reviews, self.snapshot, analysis_consumer=different)
+        for invalid in ({**consumer, "extra": "secret"}, {**consumer, "thread_id": "someone"},
+                        {**consumer, "model": "bad/model"}):
+            with self.assertRaisesRegex(ValueError, "分析配置"):
+                grouped.submit_group(self.root, self.reviews, self.snapshot, analysis_consumer=invalid)
+        self.assertEqual(ref, grouped.bound_group(self.root, group_id)[1])
+
+        path = self.root / grouped.GROUPS / (group_id + ".json")
+        altered = dict(group, analysis_consumer={**consumer, "reasoning_effort": "high"})
+        path.write_bytes(grouped.payload(altered))
+        with self.assertRaisesRegex(ValueError, "顺序或来源"):
+            grouped.bound_group(self.root, group_id)
+        path.write_bytes(grouped.payload({**group, "analysis_consumer": None}))
+        with self.assertRaisesRegex(ValueError, "分析配置"):
+            grouped.bound_group(self.root, group_id)
 
     def test_received_group_members_retain_verified_offer_after_round_finishes(self):
         _, group, _ = self.submit()

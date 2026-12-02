@@ -28,6 +28,11 @@ class CourseAutoQueue(unittest.TestCase):
                         "resource_version_id": "version", "item_rank": 1}]}
         self.second_request = {"record_id": "second", "items": [{"queue_item_id": "other",
                                "resource_version_id": "second-version", "item_rank": 1}]}
+        self.group = {"requests": [self.request, self.second_request],
+                      "request_refs": [{"sha256": "request"}, {"sha256": "second"}]}
+        registered = patch.object(queue, "bound_group", return_value=(self.group, {}))
+        registered.start()
+        self.addCleanup(registered.stop)
         self.intake = {"record_type": "local_intake", "state": "matched", "producer": "codex-course",
                        "queue_item_id": "item", "resource_version_id": "version", "analysis_ready": True,
                        "download_complete": True, "download_receipt_ref": {"sha256": "receipt"},
@@ -40,7 +45,7 @@ class CourseAutoQueue(unittest.TestCase):
                          "local_project_id": "project", "manifest": str(self.manifest), "sequence": 4,
                          "intake_ref": {"sha256": "intake"}}
 
-    def candidates(self, *, paused=False, group_id=None):
+    def candidates(self, *, paused=False, group_id=None, config=None):
         original = queue.read_record
 
         def read(workspace, prefix, record_id, **kwargs):
@@ -52,10 +57,8 @@ class CourseAutoQueue(unittest.TestCase):
                 return (self.intake, {"sha256": "intake"}) if record_id == "item" else (None, None)
             return original(workspace, prefix, record_id, **kwargs)
 
-        group = {"requests": [self.request, self.second_request],
-                 "request_refs": [{"sha256": "request"}, {"sha256": "second"}]}
         group_id = group_id or self.config["group_id"]
-        groups = {self.config["group_id"]: {"requests": [], "request_refs": []}, group_id: group}
+        groups = {self.config["group_id"]: {"requests": [], "request_refs": []}, group_id: self.group}
         binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest}
         with (patch.object(queue, "read_record", side_effect=read),
               patch.object(queue, "bound_group", side_effect=lambda _, name: (groups[name], {})),
@@ -63,7 +66,7 @@ class CourseAutoQueue(unittest.TestCase):
               patch.object(queue, "batch_control_status", return_value={"paused": paused}),
               patch.object(queue, "read_bindings", return_value=("observed", [binding])),
               patch.object(queue, "read_object", return_value={"projects": [self.row]})):
-            return queue.candidates(self.workspace, self.config)[0]
+            return queue.candidates(self.workspace, config or self.config)[0]
 
     def test_only_exact_complete_ready_item_while_partner_has_no_intake(self):
         self.assertIn("item", self.candidates())
@@ -130,6 +133,54 @@ class CourseAutoQueue(unittest.TestCase):
             self.assertEqual(self.thread, offer["consumer"]["thread_id"])
             self.assertEqual("ultra", offer["consumer"]["reasoning_effort"])
             self.assertEqual([tail], [found["group_id"] for found, _ in queue.configured_offers(self.workspace, self.config)])
+
+    def test_frozen_consumer_holds_candidates_and_offers_until_the_exact_setting_returns(self):
+        exact = {k: self.config[k] for k in queue.CONSUMER_KEYS}
+        for changed in ({**self.config, "reasoning_effort": "high"}, {**self.config, "model": "different-model"},
+                        {**self.config, "thread_id": "33333333-3333-4333-8333-333333333333"}):
+            with self.subTest(changed=changed):
+                self.group["analysis_consumer"] = exact
+                self.assertEqual({}, self.candidates(config=changed))
+                self.assertIn("item", self.candidates())
+
+        selected = self.candidates()["item"]
+        offer_id, identity, group_id = selected
+        original = {**queue.base_record("course_analysis_offer", offer_id, "reserved", "2026-12-01T00:00:00Z"),
+                    "consumer_contract": 2, "group_id": group_id, "course": identity, "consumer": exact}
+        incompatible = {**self.config, "reasoning_effort": "high"}
+        other_consumer = {**exact, "reasoning_effort": "high"}
+        path = queue.protocol_path(self.workspace, queue.OFFERS, offer_id)
+        queue.publish_record(self.workspace, queue.OFFERS, offer_id, {**original, "consumer": other_consumer})
+        self.assertEqual([], list(queue.configured_offers(self.workspace, incompatible)))
+        with self.assertRaisesRegex(ValueError, "取得组冻结的分析配置不符"):
+            queue.acquire_offer(self.workspace, incompatible, offer_id, group_ids=(group_id,))
+        path.unlink()
+        queue.publish_record(self.workspace, queue.OFFERS, offer_id, original)
+        self.assertEqual([], list(queue.configured_offers(self.workspace, incompatible)))
+        restored, _ = queue.acquire_offer(self.workspace, self.config, offer_id)
+        self.assertEqual(exact, restored["consumer"])
+        self.assertEqual([original], [offer for offer, _ in queue.configured_offers(self.workspace, self.config)])
+
+    def test_approved_and_planned_consumer_require_the_original_host_and_authorized_group_chain(self):
+        exact = {k: self.config[k] for k in queue.CONSUMER_KEYS}
+        with (patch.object(queue, "configuration", return_value=self.config) as configured,
+              patch.object(queue, "configured_group_ids", return_value=(self.config["group_id"], "continuation")),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")) as host):
+            self.assertIsNone(queue.planned_group_consumer(self.workspace, None))
+            self.assertIsNone(queue.planned_group_consumer(self.workspace, "unrelated"))
+            host.assert_not_called()
+            self.assertEqual(exact, queue.approved_consumer(self.workspace))
+            self.assertEqual(exact, queue.planned_group_consumer(self.workspace, "continuation"))
+            self.assertEqual(host.call_count, 2)
+            self.group["analysis_consumer"] = {**exact, "reasoning_effort": "high"}
+            with self.assertRaisesRegex(ValueError, "前一组的分析配置"):
+                queue.planned_group_consumer(self.workspace, "continuation")
+            host.side_effect = ValueError("原会话无法核对")
+            with self.assertRaisesRegex(ValueError, "原会话无法核对"):
+                queue.approved_consumer(self.workspace)
+            configured.return_value = None
+            self.assertIsNone(queue.approved_consumer(self.workspace))
+            self.assertIsNone(queue.planned_group_consumer(self.workspace, "continuation"))
 
     def test_actual_queue_result_and_restart_do_not_resend(self):
         pending = self.candidates()

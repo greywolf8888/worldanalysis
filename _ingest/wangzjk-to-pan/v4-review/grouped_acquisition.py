@@ -20,6 +20,9 @@ GROUPS = "_exchange/control/acquisition-groups/"
 INTAKES = "_exchange/codex/intake/"
 DRAFT_TAIL_FIELDS = ("prior_group_ref", "draft_order_sha256", "draft_adjacent_version_ids", "draft_offset")
 PRIOR_DRAFT_REVISION = "prior_draft_revision"
+CONSUMER_KEYS = ("thread_id", "model", "reasoning_effort")
+CONSUMER_THREAD = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+CONSUMER_SETTING = r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}"
 PROOF_ERRORS = (OSError, ValueError, KeyError, TypeError, ImportError)
 TRANSFER_STOPS = {
     "reconcile_required", "execution_reconcile_required", "execution_scope_blocked",
@@ -27,10 +30,19 @@ TRANSFER_STOPS = {
 }
 
 
-def group_identity(snapshot, revision, review_ids, versions, draft_tail=None):
+def valid_analysis_consumer(consumer):
+    return (isinstance(consumer, dict) and set(consumer) == set(CONSUMER_KEYS)
+            and all(isinstance(consumer[key], str) for key in CONSUMER_KEYS)
+            and bool(re.fullmatch(CONSUMER_THREAD, consumer["thread_id"]))
+            and all(re.fullmatch(CONSUMER_SETTING, consumer[key]) for key in ("model", "reasoning_effort")))
+
+
+def group_identity(snapshot, revision, review_ids, versions, draft_tail=None, analysis_consumer=None):
     identity = [snapshot, revision, review_ids, versions]
     if draft_tail:
         identity.append(draft_tail)
+    if analysis_consumer is not None:
+        identity.append({"analysis_consumer": analysis_consumer})
     return "acquisition-group-" + digest(identity)[:40]
 
 
@@ -100,8 +112,11 @@ def bound_group(workspace, group_id):
         request_ids.add(request_id)
         source_items.add((items[0]["site_id"], items[0]["article_id"]))
     tail = draft_tail_binding(workspace, group)
+    consumer = group.get("analysis_consumer")
+    require("analysis_consumer" not in group or valid_analysis_consumer(consumer), "取得组的分析配置无效。")
     require(len(source_items) == len(requests)
-            and group_id == group_identity(snapshot, revision, [r["review_id"] for r in requests], versions, tail),
+            and group_id == group_identity(snapshot, revision, [r["review_id"] for r in requests],
+                                            versions, tail, consumer),
             "取得组的顺序或来源已变化。")
     return group, group_ref
 
@@ -210,7 +225,7 @@ def ensure_members(workspace, group):
         publish_submitted_request(workspace, request)
 
 
-def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None, draft_tail=None):
+def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None, draft_tail=None, analysis_consumer=None):
     """Persist ownership and exact child requests before either child becomes visible."""
     require(isinstance(reviews, (tuple, list)) and 1 <= len(reviews) <= GROUP_SIZE and isinstance(snapshot_id, str)
             and re.fullmatch(r"[a-f0-9]{64}", snapshot_id)
@@ -219,6 +234,7 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
     require(draft_tail is None or (isinstance(draft_tail, dict) and
             set(draft_tail) in (set(DRAFT_TAIL_FIELDS), {*DRAFT_TAIL_FIELDS, PRIOR_DRAFT_REVISION})),
             "后组缺少原清单接续记录。")
+    require(analysis_consumer is None or valid_analysis_consumer(analysis_consumer), "取得组的分析配置无效。")
     revision = reviews[0]["revision"]
     require(type(revision) is int and all(review["revision"] == revision for review in reviews),
             "各项资料应来自同一已保存清单。")
@@ -228,7 +244,7 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
     require(len(set(versions)) == len(set(review_ids)) == len(items)
             and len({(item["site_id"], item["article_id"]) for item in items}) == len(items),
             "取得组内的资料须来自不同项目。")
-    group_id = group_identity(snapshot_id, revision, review_ids, versions, draft_tail)
+    group_id = group_identity(snapshot_id, revision, review_ids, versions, draft_tail, analysis_consumer)
     if previous := saved_group(workspace, revision, versions):
         require(previous == group_id, "取得组已存在，请从原申请继续。")
     else:
@@ -245,6 +261,8 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
         record = {**base_record("grouped_acquisition", group_id, "prepared", reviews[0]["created_at"]),
                   "snapshot_id": snapshot_id, "draft_revision": revision, "resource_version_ids": versions,
                   "request_refs": refs, "requests": requests, **(draft_tail or {})}
+        if analysis_consumer is not None:
+            record["analysis_consumer"] = dict(analysis_consumer)
         if draft_tail:
             draft_tail_binding(workspace, record)
         publish_record(workspace, GROUPS, group_id, record)

@@ -1236,6 +1236,10 @@ async function preconfirmPanel(savedRequest){
   const groupWindow=status.group_window;
   const groupOffset=Number.isSafeInteger(groupWindow?.offset)&&groupWindow.offset>0?groupWindow.offset:0;
   const groupProof=/^[a-f0-9]{64}$/.test(groupWindow?.proof||'')?groupWindow.proof:null;
+  const hasAnalysisSetup=Object.hasOwn(status,'analysis_setup');
+  const analysisSetup=window.worldanalysisAnalysisPriority?.verifiedSetup?.(status.analysis_setup);
+  const analysis=progressSection('分析设置');
+  analysis.append(el('p',analysisSetup?.label||'分析设置暂不可核对。','status-note'));
   let savedGroup=acquisitionGroupId.test(status.saved_group_id||'')?status.saved_group_id:null;
   const groupItems=Array.isArray(groupWindow?.resource_version_ids)
    ?status.ordered_items.slice(groupOffset,groupOffset+groupWindow.resource_version_ids.length)
@@ -1268,17 +1272,24 @@ async function preconfirmPanel(savedRequest){
   let readFailed=false,reading=false,followsStatus=false;
   let submitting=false,outcomeUnknown=false,resumable=false,previewChanged=false,submittedGroupProof=null;
   let recoveryChecked=!status.recovery_available||Boolean(savedGroup||savedRequest);
+  const usesGroupAnalysisSetup=()=>hasAnalysisSetup&&strategy.value==='grouped'&&!savedGroup&&!requestId;
   function updatePlan(){
    const grouped=Boolean(savedGroup)||strategy.value==='grouped';
+   const analysisUnavailable=usesGroupAnalysisSetup()&&!analysisSetup;
    const leave=grouped?status.ordered_items.length-groupOffset-groupItems.length:0;
    for(const [index,item] of orderedRows.entries())item.hidden=grouped&&(index<groupOffset||index>=groupOffset+groupItems.length);
    plan.textContent=grouped?(groupOffset?'本组继续办理 ':'本组办理清单前 ')+groupItems.length+' 项。'+(leave?'其他资料留在清单。':''):
     '本次办理清单全部 '+status.ordered_items.length+' 项。';
    plan.hidden=Boolean(savedRequest||requestId);
    locations.hidden=Boolean(savedRequest||requestId||savedGroup);
+   analysis.hidden=!usesGroupAnalysisSetup()||!recoveryChecked;
+   if(!previewChanged&&!outcomeUnknown&&!readFailed&&!requestId){
+    refresh.hidden=!analysisUnavailable||!recoveryChecked;
+    if(analysisUnavailable)refresh.textContent='重新核对分析设置';
+   }
    strategy.disabled=submitting||outcomeUnknown||previewChanged||Boolean(savedGroup||requestId)||!recoveryChecked;
    confirm.textContent=resumable?'恢复原申请':savedGroup?'查看本组进度':'保存并制作教材';
-   confirm.disabled=submitting||outcomeUnknown||previewChanged||readFailed||!recoveryChecked
+   confirm.disabled=submitting||outcomeUnknown||previewChanged||readFailed||analysisUnavailable||!recoveryChecked
     ||(!resumable&&!savedGroup&&(grouped?!groupAvailable:!available));
   }
   strategy.addEventListener('change',updatePlan);
@@ -1372,7 +1383,7 @@ async function preconfirmPanel(savedRequest){
    return reply;
   }
   refresh.addEventListener('click',async()=>{
-   if(previewChanged){
+   if(previewChanged||(usesGroupAnalysisSetup()&&!analysisSetup)){
     controller.abort();
     await preconfirmPanel();
     return;
@@ -1389,6 +1400,7 @@ async function preconfirmPanel(savedRequest){
    if(confirm.disabled)return;
    if(savedGroup){rememberAcquisition('group',savedGroup);await acquisitionGroupPanel(savedGroup);return;}
    const grouped=!resumable&&strategy.value==='grouped';
+   const analysisProof=grouped&&usesGroupAnalysisSetup()?analysisSetup?.proof:null;
    submittedGroupProof=grouped?groupProof:null;
    submitting=true;
    updatePlan();
@@ -1396,6 +1408,7 @@ async function preconfirmPanel(savedRequest){
     const saved=await api('/api/confirm',{
      revision:status.draft_revision,snapshot_id:status.snapshot_id,order_mode:'strict',transport_first:true,
      ...(resumable?{}:{expected_destination:destination.proof}),
+     ...(analysisProof?{expected_analysis:analysisProof}:{}),
      ...(grouped?{grouped:true,...(groupProof?{expected_group:groupProof}:{})}:{})
     });
     if(grouped){
@@ -1417,17 +1430,19 @@ async function preconfirmPanel(savedRequest){
     }
    }catch(error){
     if(k===reviewSeq&&$('preconfirmation').open){
-     const destinationChanged=error.reason==='destination_changed';
-     const groupChanged=error.reason==='group_window_changed';
-     previewChanged=destinationChanged||groupChanged;
+     const reasons={
+      destination_changed:['保存位置已变化或暂不可用，请重新核对。','重新核对保存位置'],
+      group_window_changed:['本组办理范围已变化，请重新核对。','重新核对本组'],
+      analysis_setup_changed:['分析设置已变化或暂不可用，请重新核对。','重新核对分析设置']
+     };
+     const change=Object.hasOwn(reasons,error.reason)?reasons[error.reason]:null;
+     previewChanged=Boolean(change);
      outcomeUnknown=!Number.isInteger(error.status)||error.status>=500;
-     readNotice.textContent=destinationChanged?'保存位置已变化或暂不可用，请重新核对。':
-      groupChanged?'本组办理范围已变化，请重新核对。':
-      outcomeUnknown?'上次提交结果还未确认，请检查原申请。':selectionFailure(error);
+     readNotice.textContent=change?.[0]||
+      (outcomeUnknown?'上次提交结果还未确认，请检查原申请。':selectionFailure(error));
      readNotice.hidden=false;
      refresh.hidden=!(outcomeUnknown||previewChanged);
-     if(destinationChanged)refresh.textContent='重新核对保存位置';
-     if(groupChanged)refresh.textContent='重新核对本组';
+     if(change)refresh.textContent=change[1];
     }
    }finally{
     submitting=false;
@@ -1435,7 +1450,7 @@ async function preconfirmPanel(savedRequest){
    }
   });
   checks.append(readNotice,state,confirm,refresh);
-  if(!savedRequest)box.append(strategyRow,plan,order,locations);
+  if(!savedRequest)box.append(strategyRow,plan,order,locations,analysis);
   box.append(checks);
   if(status.recovery_available&&!savedGroup)await refreshStatus().catch(showReadError);
  }catch{if(k===reviewSeq&&$('preconfirmation').open)box.replaceChildren(el('p','未能加载转存信息，请重试。','status-note notice'));}
