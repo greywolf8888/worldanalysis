@@ -422,6 +422,7 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
             held.add(row["id"])
             warnings.append({"record": item_id, "reason": "同一实收目录对应多个确认项，待核资料身份"})
             continue
+        complete = receipt["download_complete"] if receipt else True
         intake = {
             **{key: item[key] for key in ("queue_item_id", "resource_version_id", "source_id",
                                          "source_revision", "range_manifest_ref")},
@@ -431,8 +432,7 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
             "execution_allowed": True, "batch_id": plan["batch_id"],
             "accepted_order_revision": plan["order_revision"], "local_project_id": row["id"],
             "source_folder": (Path(binding["source"]) / row["name"]).relative_to(workspace).as_posix(),
-            "files": row["metadata"], "download_complete": receipt["download_complete"] if receipt else True,
-            "analysis_ready": True,
+            "files": row["metadata"], "download_complete": complete, "analysis_ready": complete,
         }
         if receipt:
             intake.update({key: receipt[key] for key in ("download_authorization_ref", "download_receipt_ref")})
@@ -456,6 +456,7 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
 
 
 def actual_intake(workspace, binding, row, intake, remote_shapes):
+    """Validate stable metadata and supported course files."""
     source = handoff.workspace_file(workspace, intake["source_folder"])
     handoff.require(source == Path(binding["source"]) / row["name"], "本地目录与正式项目身份不一致")
     actual = batch.metadata(source)
@@ -466,7 +467,7 @@ def actual_intake(workspace, binding, row, intake, remote_shapes):
                    and all(remote.get(name) == size for name, size in received.items())]
         handoff.require(len(matches) == 1, "实收路径与确认资料范围不一致或根位置有歧义")
         handoff.require(intake["download_complete"] == (received == matches[0]), "下载齐全标记与实际范围不一致")
-    if not intake["analysis_ready"] or not batch.eligible_pending(row):
+    if not batch.eligible_pending(row):
         return False
     if any(size == 0 or name.endswith(PARTIAL_SUFFIXES) for name, size in received.items()):
         return False
@@ -529,6 +530,7 @@ def planned_work(info, pairs):
                     continue
                 handoff.require(intake["accepted_order_revision"] == plan["order_revision"],
                                 "等待本地接收最新顺序修订")
+                handoff.require(intake["download_complete"] is True, "等待项目完整下载")
                 if "receive_target" in item:
                     handoff.require(intake.get("download_receipt_ref") is not None, "等待专用 DSH 的下载实收回执")
                     handoff.verify_intake_download(workspace, plan, item, intake)
@@ -536,7 +538,7 @@ def planned_work(info, pairs):
                 if plan.get("acquisition_scope") != handoff.PROJECT_FOLDER:
                     scope, remote_shapes = handoff.load_range(workspace, item, local_shapes=True)
                     handoff.require(scope == "recursive", "只有根级网盘读回，待实质文件清单")
-                ready = actual_intake(workspace, binding, row, intake, remote_shapes)
+                ready = intake["analysis_ready"] and actual_intake(workspace, binding, row, intake, remote_shapes)
                 blocker = "" if ready else "等待稳定且可分析的实收范围"
             except (OSError, ValueError) as error:
                 ready, blocker = False, str(error).splitlines()[0]
@@ -546,6 +548,28 @@ def planned_work(info, pairs):
     return [handoff.Planned(value.plan, value.item, value.binding, value.row, False, "计划项存在本地身份冲突")
             if value.row is not None and (counts[value.row["id"]] > 1 or value.row["id"] in held)
             else value for value in result]
+
+
+def legacy_partial_holds(workspace, pairs, planned):
+    """Keep recognized fragments of an unbound multi-root plan out of the local queue."""
+    unbound = [value.item for value in planned if value.row is None
+               and value.plan.get("acquisition_scope") != handoff.PROJECT_FOLDER]
+    if not unbound:
+        return set()
+    bound = {value.row["id"] for value in planned if value.row is not None}
+    local = {row["id"]: handoff.files_by_path(row["metadata"], local=True).items() for _, row in pairs
+             if row["id"] not in bound and batch.eligible_pending(row) and row["metadata"]}
+    held = set()
+    for item in unbound:
+        try:
+            layouts = handoff.multi_root_download_layouts(workspace, item)
+        except (OSError, ValueError):
+            continue  # The original plan stays waiting for verifiable scope evidence.
+        if layouts:
+            wrapped, roots = layouts
+            held.update(key for key, files in local.items()
+                        if files < wrapped.items() or any(files <= root.items() for root in roots))
+    return held
 
 
 def local_priority_ready(workspace, binding, row):
@@ -586,6 +610,8 @@ def dispatch_selection(bound, info=None, *, preparing=False):
     active = bool(running) and not preparing
     planned = planned_work(info, pairs) if info and info.get("v4_handoff") and not active else ()
     held = set((info or {}).get("v4_handoff", {}).get("held", ()))
+    if planned:
+        held.update(legacy_partial_holds(Path(info["root"]).parent, pairs, planned))
     verified_intakes = {item.row["id"] for item in planned if item.ready and item.row is not None}
     held.update(row["id"] for binding, row in pairs if binding.get("layout") == UNIFIED_LAYOUT
                 and row["status"] == batch.PENDING and row["id"] not in verified_intakes)
@@ -679,7 +705,11 @@ def require_global_turn(registry, manifest, row, user_order_reason=None):
             for binding, item in course_pairs(bound) if item["status"] == batch.PENDING})
         if target_row["id"] not in pending_assignments and len(pending_assignments) >= settings["limit"]:
             raise ValueError("分析席位已满，请先接续已分配项目")
-        matched = [value for value in planned_work(info, course_pairs(bound)) if value.row is target_row]
+        pairs = course_pairs(bound)
+        planned = planned_work(info, pairs)
+        if target_row["id"] in legacy_partial_holds(Path(info["root"]).parent, pairs, planned):
+            raise ValueError("用户指定项须先完成整项下载")
+        matched = [value for value in planned if value.row is target_row]
         if target.get("dispatch_layout") == UNIFIED_LAYOUT and not matched:
             raise ValueError("统一来件须有同一资料版本的正式实收记录")
         if matched and not matched[0].ready:

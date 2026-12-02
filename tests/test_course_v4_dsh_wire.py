@@ -117,14 +117,21 @@ class DshWireTest(unittest.TestCase):
         plan["authorization_ref"] = self.publish(plan["authorization_ref"]["path"], approval)
         self.publish(f"_exchange/dsh/plans/{plan['batch_id']}.json", plan)
 
-    def dispatch_fixture(self):
+    def local_fixture_project(self, name, files):
+        category = self.root / "分析目标下载地址/02"
+        (category / "分析结果/.obsidian").mkdir(parents=True, exist_ok=True)
+        source = category / "储存" / name
+        for filename in files:
+            target = source / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(self.actual)
+
+    def dispatch_fixture(self, files=("项目附件/讲义.pdf",)):
         inputs = self.root / "分析目标下载地址"
-        category = inputs / "02"
-        source = category / "储存" / "后来人工下载使用的文件夹名"
+        name = "后来人工下载使用的文件夹名"
+        source = inputs / "02/储存" / name
         if not source.exists():
-            (category / "分析结果/.obsidian").mkdir(parents=True)
-            (source / "项目附件").mkdir(parents=True)
-            (source / "项目附件/讲义.pdf").write_bytes(self.actual)
+            self.local_fixture_project(name, files)
         registry = self.root / "调度/索引.json"
         with patch.object(batch_dispatch, "datetime", Clock):
             Clock.current = self.clock
@@ -163,8 +170,51 @@ class DshWireTest(unittest.TestCase):
         plan, approval, _ = self.prepare(rank=False, multiple=True)
         self.publish_contract(plan, approval)
         outcome = self.dispatch_fixture()
-        self.assertIsNone(outcome["next"])
         self.assertEqual(outcome["v4_order"]["waiting"]["queue_item_id"], "wire-item")
+        self.assertFalse((self.root / "_exchange/codex/intake/wire-item.json").exists())
+        self.assertIsNone(outcome["next"])
+        inputs = self.root / "分析目标下载地址"
+        registry = self.root / "调度/索引.json"
+        self.assertIsNone(batch_dispatch.dispatch(inputs, registry)["next"])
+        manifest = Path(read(registry)["bindings"]["02"]["manifest"])
+        row, = read(manifest)["projects"]
+        with self.assertRaisesRegex(ValueError, "整项下载"):
+            batch_dispatch.require_global_turn(registry, manifest, row, user_order_reason="按指定顺序领取")
+
+    def test_multi_root_rejects_wrapped_first_root_download(self):
+        plan, approval, _ = self.prepare(rank=False, multiple=True)
+        self.publish_contract(plan, approval)
+        outcome = self.dispatch_fixture(("课包原始目录/项目附件/讲义.pdf",))
+        self.assertEqual(outcome["v4_order"]["waiting"]["queue_item_id"], "wire-item")
+        self.assertFalse((self.root / "_exchange/codex/intake/wire-item.json").exists())
+        self.assertIsNone(outcome["next"])
+
+    def test_multi_root_complete_download_becomes_eligible(self):
+        plan, approval, _ = self.prepare(rank=False, multiple=True)
+        self.publish_contract(plan, approval)
+        files = ("课包原始目录/项目附件/讲义.pdf", "第二根/素材.pdf")
+        partial = self.dispatch_fixture(files[:1])
+        self.assertEqual(partial["v4_order"]["waiting"]["queue_item_id"], "wire-item")
+        self.local_fixture_project("后来人工下载使用的文件夹名", files[1:])
+        self.clock += timedelta(seconds=3)
+        outcome = self.dispatch_fixture()
+        self.assertEqual(outcome["registered_projects"], 1)
+        self.assertEqual(outcome["next"]["v4_order"]["queue_item_id"], "wire-item")
+        self.assertIsNone(outcome["v4_order"]["waiting"])
+        receipt = read(self.root / "_exchange/codex/intake/wire-item.json")
+        self.assertTrue(receipt["download_complete"])
+        self.assertTrue(receipt["analysis_ready"])
+        self.assertCountEqual([row["file"] for row in receipt["files"]], files)
+
+    def test_multi_root_waiting_does_not_block_an_independent_project(self):
+        plan, approval, _ = self.prepare(rank=False, multiple=True)
+        self.publish_contract(plan, approval)
+        self.local_fixture_project("独立项目", ("独立讲义.pdf",))
+        outcome = self.dispatch_fixture()
+        self.assertEqual(outcome["v4_order"]["waiting"]["queue_item_id"], "wire-item")
+        self.assertFalse((self.root / "_exchange/codex/intake/wire-item.json").exists())
+        self.assertEqual(outcome["next"]["name"], "独立项目")
+        self.assertNotIn("v4_order", outcome["next"])
 
     def dedicated(self, *, successor=True, ranked=False, picked_index=0, scope_rank=1, project_folder=False):
         from transfer_requests import ACTIONS, DISPATCHES, RECEIPTS, REQUESTS, TASKS, scope_successor_id, task_record

@@ -1219,7 +1219,7 @@ def validate_project_folder_range(item, manifest):
     instant(evidence.get("observed_at"))
 
 
-def load_range(workspace, item, *, local_shapes=False, require_dsh=False):
+def _range_files(workspace, item, *, require_dsh=False):
     ref = item["range_manifest_ref"]
     manifest = read_json(workspace_file(workspace, ref["path"]), ref)
     is_project_folder = isinstance(manifest, dict) and manifest.get("acquisition_scope") == PROJECT_FOLDER
@@ -1246,14 +1246,33 @@ def load_range(workspace, item, *, local_shapes=False, require_dsh=False):
     files = files_by_path(manifest["files"])
     if "acquisition_scope" in manifest:
         validate_project_folder_range(item, manifest)
-        return manifest["scope"], (files,) if local_shapes else files
+        return manifest["scope"], files, ()
+    roots = ()
     if require_dsh or DSH_RANGE_FIELDS & manifest.keys():
-        root_names = validate_dsh_range(item, manifest)
-        if local_shapes and len(root_names) == 1:
-            # In a manual single-root download, the native project folder can be
-            # that root itself. A grouped download keeps the original hierarchy.
-            return manifest["scope"], (files, {path.split("/", 1)[1]: size for path, size in files.items()})
-    return manifest["scope"], (files,) if local_shapes else files
+        roots = validate_dsh_range(item, manifest)
+    return manifest["scope"], files, roots
+
+
+def load_range(workspace, item, *, local_shapes=False, require_dsh=False):
+    scope, files, roots = _range_files(workspace, item, require_dsh=require_dsh)
+    if not local_shapes:
+        return scope, files
+    if len(roots) == 1:
+        # A manual single-root download can use that root as the project folder.
+        return scope, (files, {path.split("/", 1)[1]: size for path, size in files.items()})
+    return scope, (files,)
+
+
+def multi_root_download_layouts(workspace, item):
+    """Return the verified wrapped range and the layouts of separately downloaded roots."""
+    scope, files, roots = _range_files(workspace, item)
+    if scope != "recursive" or len(roots) < 2:
+        return None
+    separate = {normalized_file(root): {} for root in roots}
+    for path, size in files.items():
+        root, suffix = path.split("/", 1)
+        separate[root][suffix] = size
+    return files, tuple(separate.values())
 
 
 def historical_files(record, article, root_id):

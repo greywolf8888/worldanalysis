@@ -11,7 +11,8 @@ WORKTREE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKTREE / "_tools/course_production"))
 
 import batch
-from batch_dispatch import UNIFIED_LAYOUT, brief_next, candidates, discover, dispatch_selection, match_intakes, planned_work
+from batch_dispatch import (UNIFIED_LAYOUT, brief_next, candidates, discover, dispatch_selection, load_bound,
+                            match_intakes, planned_work, require_global_turn)
 import handoff_order as handoff
 from project import CourseProject, sha
 
@@ -36,10 +37,12 @@ class CourseHandoffProgress(unittest.TestCase):
 
     def put_partial(self):
         (self.folder / "讲义.pdf").write_bytes(b"%PDF-1.7 fake revision fixture")
-        self.binding = {"source": str(self.folder.parent)}
+        self.manifest = self.root / "整理结果/技术工具批次.json"
+        self.binding = {"source": str(self.folder.parent), "category": "技术工具", "manifest": str(self.manifest)}
         self.row = batch.observe_folder(self.folder.parent, self.folder, 1)
         self.plan = {"batch_id": "batch", "order_revision": 1, "order_mode": "strict", "observed_at": "2026-11-29T12:00:00Z",
-                     "acquisition_scope": "project_folder", "items": [self.item], "confirmation_task_ref": {}}
+                     "acquisition_scope": "project_folder", "items": [self.item], "confirmation_seq": 1,
+                     "confirmation_task_ref": {"path": "_exchange/control/tasks/first.json"}}
         self.proof = {"queue_item_id": "item-1", "source_revision": "revision-1", "acquisition_scope": "project_folder",
                       "source_folder": self.folder.relative_to(self.root).as_posix(), "state": "partial",
                       "stable_scope_verified": True, "download_complete": False, "files": self.row["metadata"],
@@ -49,21 +52,41 @@ class CourseHandoffProgress(unittest.TestCase):
                       "download_receipt_ref": {"path": "_exchange/dsh/download-receipts/fixture.json", "sha256": "3" * 64}}
         self.plans, self.pairs = {"batch": self.plan}, [(self.binding, self.row)]
 
-    def test_partial_stable_is_ready_but_mixed_unverified_and_whole_acceptance_are_blocked(self):
+    def test_stable_partial_progress_does_not_allow_analysis_or_full_acceptance(self):
         self.put_partial()
         self.proof["files"] = [{**entry, "sha256": sha(self.folder / entry["file"])} for entry in self.proof["files"]]
         intakes = {}
         with patch.object(handoff, "download_evidence", return_value={"item-1": self.proof}):
-            self.assertEqual(match_intakes(self.root, self.plans, intakes, self.pairs, {}), ([], set()))
+            warnings, _ = match_intakes(self.root, self.plans, intakes, self.pairs, {})
+            self.assertFalse(warnings)
             intake = intakes["item-1"]
-            self.assertTrue(intake["analysis_ready"])
+            self.assertFalse(intake["analysis_ready"])
             self.assertFalse(intake["download_complete"])
             self.assertEqual(intake["observed_names"], {"strength": "weak", "mother": "转存后实际母文件夹",
                             "children": "local_received_paths"})
-            registry = {"root": str(self.root / "分析目标下载地址"), "v4_handoff": {"plans": self.plans, "intakes": intakes}}
-            self.write(handoff.COURSE_REGISTRY, registry)
+            intake_path = "_exchange/codex/intake/item-1.json"
+            self.assertEqual(json.loads((self.root / intake_path).read_text(encoding="utf-8")), intake)
+            registry = {"root": str(self.root / "分析目标下载地址"), "bindings": {"技术工具": self.binding},
+                        "v4_handoff": {"plans": self.plans, "intakes": intakes}}
+            self.write(self.manifest.relative_to(self.root).as_posix(), {"schema": batch.SCHEMA, "projects": [self.row]})
+            registry_path = self.root / handoff.COURSE_REGISTRY
             with patch.object(handoff, "download_verifier", return_value=(lambda *_args, **_kwargs: self.proof, "session")):
-                self.assertTrue(planned_work(registry, self.pairs)[0].ready)
+                for analysis_ready in (False, True):
+                    with self.subTest(stored_analysis_ready=analysis_ready):
+                        intakes["item-1"] = {**intake, "analysis_ready": analysis_ready}
+                        self.write(intake_path, intakes["item-1"])
+                        self.write(handoff.COURSE_REGISTRY, registry)
+                        self.assertFalse(planned_work(registry, self.pairs)[0].ready)
+                        selection = dispatch_selection(load_bound(registry), registry)
+                        self.assertIsNone(selection.pair)
+                        self.assertEqual(selection.waiting["queue_item_id"], "item-1")
+                        with self.assertRaisesRegex(ValueError, "不可领取"):
+                            require_global_turn(registry_path, self.manifest, self.row)
+                        with self.assertRaisesRegex(ValueError, "实收"):
+                            require_global_turn(registry_path, self.manifest, self.row, "用户明确指定验证项目优先")
+                intakes["item-1"] = intake
+                self.write(intake_path, intake)
+                self.write(handoff.COURSE_REGISTRY, registry)
                 incorrect = {**intake, "observed_names": {**intake["observed_names"], "mother": "别的文件夹"}}
                 with self.assertRaisesRegex(ValueError, "实际转存显示不一致"):
                     handoff.verify_intake_download(self.root, self.plan, self.item, incorrect)
@@ -105,6 +128,49 @@ class CourseHandoffProgress(unittest.TestCase):
             self.assertTrue(intakes["item-1"]["analysis_ready"])
             self.assertTrue(intakes["item-1"]["download_complete"])
 
+    def test_complete_group_member_is_available_while_siblings_partial_intake_waits(self):
+        self.put_partial()
+        other_folder = self.folder.with_name("另一项目")
+        other_folder.mkdir()
+        (other_folder / "另一讲义.pdf").write_bytes(b"%PDF-1.7 other revision fixture")
+        other_row = batch.observe_folder(other_folder.parent, other_folder, 2)
+        other_item = {**self.item, "queue_item_id": "item-2", "resource_version_id": "version-2",
+                      "article_id": "sample-2", "source_id": "source-2", "source_revision": "revision-2"}
+        other_task = {"path": "_exchange/control/tasks/second.json"}
+        other_plan = {**self.plan, "batch_id": "other-batch", "confirmation_seq": 2, "items": [other_item],
+                      "confirmation_task_ref": other_task}
+        complete = {**self.proof, "state": "bytes_verified", "download_complete": True,
+                    "complete_group_download_required": True}
+        partial = {**self.proof, "queue_item_id": "item-2", "source_revision": "revision-2",
+                   "source_folder": other_folder.relative_to(self.root).as_posix(), "files": other_row["metadata"],
+                   "download_authorization_ref": {"path": "_exchange/control/download-authorizations/other.json", "sha256": "4" * 64},
+                   "download_receipt_ref": {"path": "_exchange/dsh/download-receipts/other.json", "sha256": "5" * 64}}
+        downloads = {self.plan["confirmation_task_ref"]["path"]: complete, other_task["path"]: partial}
+
+        def evidence(_workspace, task_ref):
+            proof = downloads[task_ref["path"]]
+            return {proof["queue_item_id"]: proof}
+
+        def verify(_workspace, *, transfer_task_ref, **_refs):
+            return downloads[transfer_task_ref["path"]]
+
+        plans = {**self.plans, "other-batch": other_plan}
+        pairs = [*self.pairs, (self.binding, other_row)]
+        bound = [(self.binding, {"projects": [self.row, other_row]})]
+        intakes = {}
+        info = {"root": str(self.root / "分析目标下载地址"), "v4_handoff": {"plans": plans, "intakes": intakes}}
+        with (patch.object(handoff, "download_evidence", side_effect=evidence),
+              patch.object(handoff, "download_verifier", return_value=(verify, "session"))):
+            match_intakes(self.root, plans, intakes, pairs, {})
+            selection = dispatch_selection(bound, info)
+            self.assertEqual(selection.pair, (self.binding, self.row))
+            self.assertEqual(selection.order["queue_item_id"], "item-1")
+            self.assertEqual(selection.waiting["queue_item_id"], "item-2")
+        self.assertTrue(intakes["item-1"]["download_complete"])
+        self.assertTrue(intakes["item-1"]["analysis_ready"])
+        self.assertFalse(intakes["item-2"]["download_complete"])
+        self.assertFalse(intakes["item-2"]["analysis_ready"])
+
     def test_unified_intake_preserves_original_names_and_requires_exact_version_before_claim(self):
         root = self.root / "分析目标下载地址"
         source = root / "储存"
@@ -136,7 +202,8 @@ class CourseHandoffProgress(unittest.TestCase):
         self.put_partial()
         item = {**self.item, "resource_version_id": version}
         plan = {**self.plan, "confirmation_seq": 1, "items": [item]}
-        proof = {**self.proof, "source_folder": intact.relative_to(self.root).as_posix(), "files": first["metadata"]}
+        proof = {**self.proof, "state": "bytes_verified", "download_complete": True,
+                 "source_folder": intact.relative_to(self.root).as_posix(), "files": first["metadata"]}
         intakes = {}
         with patch.object(handoff, "download_evidence", return_value={"item-1": {
                 **proof, "source_folder": unrelated.relative_to(self.root).as_posix(), "files": second["metadata"]}}):
