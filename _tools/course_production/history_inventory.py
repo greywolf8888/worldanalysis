@@ -8,7 +8,7 @@ import json
 from os import walk
 from pathlib import Path
 import re
-from stat import FILE_ATTRIBUTE_REPARSE_POINT
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISREG
 
 from batch import content_fingerprint, source_fingerprint
 from library_quality import WORKSPACE, private_output, registered_batches
@@ -71,7 +71,11 @@ def scoped_path(workspace, raw):
 
 def marker_json(folder, marker):
     path = local_child(folder, marker)
-    return read(path) if path.is_file() and path.stat().st_size <= 16_000_000 else None
+    try:
+        state = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return read(path) if S_ISREG(state.st_mode) and state.st_size <= 16_000_000 else None
 
 
 def operational_role(rel):
@@ -530,6 +534,13 @@ def exact_historical_binding(workspace, gap, categories, *, require_source=True,
     if not package_path.is_relative_to("整理结果") or package_path == Path("整理结果"):
         raise ValueError(f"历史教材制作包不属于项目整理目录 {entry}")
     package = local_child(workspace, package_path)
+    # Observe the registered note first. A known changed edition must not become a stale reader row.
+    if not S_ISREG(entry.stat().st_mode):
+        raise ValueError(f"历史收件或同版记录已变动 {entry}")
+    digest = sha(entry)
+    if digest != receipt["same_edition_sha256"]:
+        raise ValueError(f"历史收件或同版记录已变动 {entry}")
+
     source = local_child(project, "原始资料")
     marker = marker_json(package, MARKER)
     if (relative(workspace, source) != gap.get("retained_source") or (require_source and not source.is_dir())
@@ -538,14 +549,25 @@ def exact_historical_binding(workspace, gap, categories, *, require_source=True,
         raise ValueError(f"历史原件目录与制作记录对应不上 {entry}")
 
     sources = intake_sources(package)
-    edition = same_edition(package, vault)
-    if not sources or not edition or vault / edition["entry"] != entry:
-        raise ValueError(f"历史收件或同版记录已变动 {entry}")
-    scope = current_scope(package, vault, {edition["entry"]: edition["sha256"]})
-    if scope is None or scope.get("status") != HISTORICAL_STATUS:
-        raise ValueError(f"当前教材不属于历史已发布范围 {entry}")
     delivery = marker_json(package, DELIVERY)
     readback_day = date_at(delivery.get("installed_at")) if isinstance(delivery, dict) else None
+    if not sources or not readback_day:
+        raise ValueError(f"历史收件或同版记录已变动 {entry}")
+    publication_path = Path(receipt["publication_receipt"])
+    publication_root = local_child(package, ".course/ledger/publications")
+    if (not re.fullmatch(r"[a-f0-9]{64}\.json", publication_path.name)
+            or publication_path.parent != publication_root.relative_to(workspace)):
+        raise ValueError(f"历史出版回执不在原制作包 {entry}")
+    # The shared edition checker returns no binding on read errors. Preserve this exact receipt's access error.
+    with local_child(publication_root, publication_path.name).open("rb"):
+        pass
+    current = {entry.relative_to(vault).as_posix(): digest}
+    edition = same_edition(package, vault, current)
+    if not edition or vault / edition["entry"] != entry:
+        raise ValueError(f"历史收件或同版记录已变动 {entry}")
+    scope = current_scope(package, vault, current)
+    if scope is None or scope.get("status") != HISTORICAL_STATUS:
+        raise ValueError(f"当前教材不属于历史已发布范围 {entry}")
     proof = {
         "same_edition_sha256": edition["sha256"],
         "intake_sha256": edition["intake_sha256"],
@@ -553,7 +575,7 @@ def exact_historical_binding(workspace, gap, categories, *, require_source=True,
         "reader_receipt": relative(workspace, edition["delivery_path"]),
         "historical_readback_date": readback_day,
     }
-    if not readback_day or any(receipt.get(key) != value for key, value in proof.items()):
+    if any(receipt.get(key) != value for key, value in proof.items()):
         raise ValueError(f"盘点与同版记录已不一致 {entry}")
 
     source_digest = source_fingerprint(sources)
@@ -633,11 +655,12 @@ def store_historical_bindings(workspace, report):
 
 
 def read_historical_bindings(workspace):
-    """Return only still-current, independently evidenced historical entries."""
+    """Read verified current bindings and identify temporary gaps without supplying old content."""
     target = local_child(workspace, HISTORICAL_BINDINGS)
-    if not target.is_file():
+    try:
+        index = read(target)
+    except (FileNotFoundError, NotADirectoryError):
         return {"schema": 1, "kind": HISTORICAL_KIND, "observed_at": None, "entries": []}
-    index = read(target)
     if (index.get("schema") != 1 or index.get("kind") != HISTORICAL_KIND
             or not isinstance(index.get("entries"), list) or not date_at(index.get("observed_at"))):
         raise ValueError("历史教材关联格式不一致")
@@ -646,7 +669,7 @@ def read_historical_bindings(workspace):
     ids = Counter(row["id"] for row in candidates)
     entries = Counter(Path(row["entry"]) for row in candidates)
     categories, published = vault_categories(workspace)
-    verified = []
+    verified, unavailable = [], []
     for row in candidates:
         if (ids[row["id"]] != 1 or entries[Path(row["entry"])] != 1 or row.get("status") != HISTORICAL_STATE):
             continue
@@ -666,9 +689,18 @@ def read_historical_bindings(workspace):
             )
             if binding == row:
                 verified.append(binding)
-        except (OSError, ValueError, TypeError, KeyError):
+        except (FileNotFoundError, NotADirectoryError):
             continue
-    return {"schema": 1, "kind": HISTORICAL_KIND, "observed_at": index["observed_at"], "entries": verified}
+        except OSError:
+            edition = row.get("edition_sha256")
+            if isinstance(edition, str) and HEX.fullmatch(edition):
+                unavailable.append({key: row[key] for key in ("id", "entry", "edition_sha256")})
+        except (ValueError, TypeError, KeyError):
+            continue
+    result = {"schema": 1, "kind": HISTORICAL_KIND, "observed_at": index["observed_at"], "entries": verified}
+    if unavailable:
+        result["unavailable_entries"] = unavailable
+    return result
 
 
 def main(argv=None):

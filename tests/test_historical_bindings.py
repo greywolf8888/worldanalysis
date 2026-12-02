@@ -58,11 +58,12 @@ class HistoricalBindings(unittest.TestCase):
         put(package / history.MARKER, {"schema": 1, "origin": str(source)})
         put(package / history.INTAKE, {"sources": [{"file": original.name, "bytes": 8,
                                                     "sha256": sha256(b"original").hexdigest()}]})
-        publication = package / ".course/ledger/publication.json"
+        digest = sha256(entry.read_bytes()).hexdigest()
+        publication = package / ".course/ledger/publications" / f"{digest}.json"
         delivery = package / history.DELIVERY
         put(publication, {"schema": 1})
         put(delivery, {"installed_at": self.day})
-        edition = {"entry": entry.relative_to(self.vault).as_posix(), "sha256": sha256(entry.read_bytes()).hexdigest(),
+        edition = {"entry": entry.relative_to(self.vault).as_posix(), "sha256": digest,
                    "intake_sha256": sha256((package / history.INTAKE).read_bytes()).hexdigest(),
                    "publication_path": publication, "delivery_path": delivery}
         self.editions[package] = edition
@@ -117,6 +118,46 @@ class HistoricalBindings(unittest.TestCase):
         package = self.workspace / original["entries"][0]["package"]
         self.editions[package]["sha256"] = "0" * 64
         self.assertEqual(len(history.read_historical_bindings(self.workspace)["entries"]), 3)
+
+    def test_temporary_single_binding_failure_reports_only_its_exact_identity(self):
+        original = history.read_historical_bindings(self.workspace)
+        affected = original["entries"][0]
+        remaining = original["entries"][1:]
+        open_path = Path.open
+        target = self.workspace / history.HISTORICAL_BINDINGS
+        saved = target.read_bytes()
+        for field in ("entry", "reader_receipt", "publication_receipt"):
+            unreadable = self.workspace / affected[field]
+            for error in (PermissionError, FileNotFoundError, NotADirectoryError):
+                def read_one(path, *args, **kwargs):
+                    if path == unreadable:
+                        raise error("test fixture")
+                    return open_path(path, *args, **kwargs)
+
+                with self.subTest(field=field, error=error), patch.object(Path, "open", read_one):
+                    observed = history.read_historical_bindings(self.workspace)
+                self.assertEqual(observed["entries"], remaining)
+                self.assertEqual(observed["observed_at"], original["observed_at"])
+                if error is PermissionError:
+                    self.assertEqual(observed["unavailable_entries"], [
+                        {key: affected[key] for key in ("id", "entry", "edition_sha256")}
+                    ])
+                else:
+                    self.assertNotIn("unavailable_entries", observed)
+        self.assertEqual(history.read_historical_bindings(self.workspace), original)
+        self.assertEqual(target.read_bytes(), saved)
+
+        note = self.workspace / affected["entry"]
+        note.write_text("# 已改成另一版", encoding="utf-8")
+        unreadable = self.workspace / affected["reader_receipt"]
+
+        def read_one(path, *args, **kwargs):
+            if path == unreadable:
+                raise PermissionError("test fixture")
+            return open_path(path, *args, **kwargs)
+
+        with patch.object(Path, "open", read_one):
+            self.assertEqual(history.read_historical_bindings(self.workspace), {**original, "entries": remaining})
 
     def test_source_origin_and_current_scope_remain_required(self):
         original = history.read_historical_bindings(self.workspace)["entries"]

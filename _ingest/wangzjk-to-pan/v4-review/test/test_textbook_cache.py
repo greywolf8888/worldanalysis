@@ -1,15 +1,18 @@
 """A failed observation cannot turn a known textbook page into an empty library."""
 
 from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote
+from urllib.request import urlopen
 
-from production_bridge import LocalProjection
+from production_bridge import LocalProjection, PartialHistoricalReadback
 
 
 class TextbookCache(unittest.TestCase):
@@ -113,12 +116,12 @@ class TextbookCache(unittest.TestCase):
             stale = self.box.textbooks(1)
         self.assertEqual(stale['items'][0]['title'], '课程甲')
 
-    def historical_record(self, title):
+    def historical_record(self, title, identifier='historical-1'):
         entry = self.vault / '商业经营与副业' / title / '课件' / (title + '.md')
         entry.parent.mkdir(parents=True)
         entry.write_text('# ' + title, encoding='utf-8')
         return {
-            'id': 'historical-1', 'title': title, 'category': '来源入库分类',
+            'id': identifier, 'title': title, 'category': '来源入库分类',
             'entry': entry.relative_to(self.workspace).as_posix(),
             'edition_sha256': sha256(entry.read_bytes()).hexdigest(),
             'status': 'historical_same_edition_readback',
@@ -172,6 +175,102 @@ class TextbookCache(unittest.TestCase):
         self.assertEqual(page['visible_count'], 1)
         self.assertIsNone(page['history_observed_at'])
         self.assertTrue(page['items'][0]['obsidian_href'])
+
+    def test_partial_historical_readback_remains_read_only_through_the_http_endpoint(self):
+        from production_bridge import inspect_path
+        from server import make_server
+
+        affected = self.historical_record('历史故障')
+        sibling = self.historical_record('历史正常', 'historical-2')
+        records = [affected, sibling]
+        affected_path = self.workspace / affected['entry']
+        script = self.workspace / 'history_inventory.py'
+        script.touch()
+        wire = {'schema': 1, 'kind': 'worldanalysis_historical_textbook_bindings',
+                'observed_at': '2026-12-01T12:30:00+08:00', 'entries': records}
+
+        def preflight(path, *args, **kwargs):
+            if path == affected_path:
+                raise PermissionError('temporary note read failure')
+            return inspect_path(path, *args, **kwargs)
+
+        with (make_server(SimpleNamespace(), self.workspace / 'draft.sqlite', 0, local=self.box,
+                          path_workspace=self.workspace) as http,
+              patch('production_bridge.HISTORICAL_SCRIPT', script),
+              patch('production_bridge.subprocess.run') as subprocess_run):
+            thread = Thread(target=http.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def fetch(payload):
+                    subprocess_run.return_value = SimpleNamespace(stdout=json.dumps(payload).encode())
+                    self.box.history_at = -float('inf')
+                    with urlopen(f'http://{http.authority}/api/textbooks?page=1', timeout=5) as response:
+                        return json.load(response)
+
+                original = fetch(wire)
+                original_history = {row['title']: row for row in original['items']}
+                self.assertEqual(original['count'], 3)
+                self.assertTrue(original_history[affected['title']]['obsidian_href'])
+                with patch('production_bridge.inspect_path', side_effect=preflight):
+                    web_fault = fetch(wire)
+                unavailable = {key: affected[key] for key in ('entry', 'id', 'edition_sha256')}
+                source_fault = fetch({**wire, 'entries': [sibling], 'unavailable_entries': [unavailable]})
+                for failed in (web_fault, source_fault):
+                    self.assertEqual(failed['sync_state'], 'partial')
+                    self.assertEqual(failed['history_sync_state'], 'pending_sync')
+                    self.assertEqual(failed['history_observed_at'], original['history_observed_at'])
+                    self.assertEqual(failed['count'], 3)
+                    items = {row['title']: row for row in failed['items']}
+                    self.assertTrue(items[affected['title']]['display_only'])
+                    self.assertNotIn('obsidian_href', items[affected['title']])
+                    self.assertNotIn('project_id', items[affected['title']])
+                    self.assertEqual(items[sibling['title']]['obsidian_href'], original_history[sibling['title']]['obsidian_href'])
+                    self.assertTrue(items['课程甲']['obsidian_href'])
+                with self.assertRaises(ValueError):
+                    self.box.textbook_reader(self.workspace, original_history[affected['title']]['obsidian_href'])
+                restored = fetch(wire)
+                live = next(item for item in restored['items'] if item['title'] == affected['title'])
+                self.assertEqual(live['obsidian_href'], original_history[affected['title']]['obsidian_href'])
+                self.assertEqual(restored['history_sync_state'], 'live')
+            finally:
+                http.shutdown()
+                thread.join(timeout=5)
+
+    def test_different_unavailable_edition_cannot_reuse_an_old_page_or_claim_zero(self):
+        record = self.historical_record('旧课程乙')
+        self.box.history_at = -float('inf')
+        with patch('production_bridge.historical_textbooks', return_value=[record]):
+            self.assertEqual(self.box.textbooks(1, q='乙')['count'], 1)
+        self.box.history_at = -float('inf')
+        other = {**record, 'edition_sha256': '0' * 64}
+        with patch('production_bridge.historical_textbooks', return_value=PartialHistoricalReadback([], [other])):
+            page = self.box.textbooks(1, q='乙')
+            self.assertEqual(page['sync_state'], 'partial')
+            self.assertIsNone(page['count'])
+            self.assertEqual(page['items'], [])
+        self.fail_refresh()
+        stale = self.box.textbooks(1, q='乙')
+        self.assertIsNone(stale['count'])
+        self.assertEqual(stale['items'], [])
+
+    def test_known_missing_or_changed_history_is_not_carried_as_a_temporary_fault(self):
+        record = self.historical_record('历史待核')
+        path = self.workspace / record['entry']
+        original = path.read_bytes()
+        self.box.history_at = -float('inf')
+        with patch('production_bridge.historical_textbooks', return_value=[record]):
+            self.assertEqual(self.box.textbooks(1)['count'], 2)
+            path.unlink()
+            missing = self.box.textbooks(1)
+            self.assertEqual(missing['sync_state'], 'live')
+            self.assertEqual(missing['count'], 1)
+            path.write_bytes(original + b'\nchanged')
+            changed = self.box.textbooks(1)
+            self.assertEqual(changed['sync_state'], 'live')
+            self.assertEqual(changed['count'], 1)
+        self.box.history_at = -float('inf')
+        with patch('production_bridge.historical_textbooks', return_value=None):
+            self.assertEqual([item['title'] for item in self.box.textbooks(1)['items']], ['课程甲'])
 
     def test_textbook_filters_use_visible_course_topic_and_do_not_reuse_another_query_cache(self):
         historical = self.historical_record('旧课程乙')

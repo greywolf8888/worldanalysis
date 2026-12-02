@@ -12,6 +12,7 @@ import subprocess
 import sys
 from threading import Lock
 from time import monotonic
+from typing import NamedTuple
 from urllib.parse import unquote
 from course_completion import checked_file, completion_fields, current_received_issue, verified_companion_install
 from course_followups import CourseFollowups
@@ -302,6 +303,11 @@ def projection_snapshot():
     return d
 
 
+class PartialHistoricalReadback(NamedTuple):
+    entries: list
+    unavailable_entries: list
+
+
 def historical_textbooks():
     try:
         try:
@@ -320,11 +326,27 @@ def historical_textbooks():
         if (isinstance(data, dict) and type(data.get('schema')) is int and data['schema'] == 1
                 and data.get('kind') == 'worldanalysis_historical_textbook_bindings'
                 and isinstance(data.get('entries'), list)
-                and all(isinstance(row, dict) for row in data['entries'])
-                and (not data['entries'] or stamp(data.get('observed_at')))):
-            return data['entries']
+                and all(isinstance(row, dict) for row in data['entries'])):
+            unavailable = data.get('unavailable_entries', [])
+            if (isinstance(unavailable, list) and all(isinstance(row, dict) for row in unavailable)
+                    and (not (data['entries'] or unavailable) or stamp(data.get('observed_at')))):
+                return PartialHistoricalReadback(data['entries'], unavailable) if unavailable else data['entries']
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    return None
+
+
+def historical_identity(row, roots, formal_entries):
+    entry, identifier, edition = (row.get(key) for key in ('entry', 'id', 'edition_sha256'))
+    if (not isinstance(entry, str) or not 0 < len(entry) <= 1500 or not isinstance(identifier, str) or not identifier
+            or not isinstance(edition, str) or not HEX.fullmatch(edition)):
+        return None
+    relative = Path(entry)
+    if relative.anchor or '..' in relative.parts or relative.suffix.lower() != '.md':
+        return None
+    path = BASE / relative
+    if path not in formal_entries and any(path.is_relative_to(root) for root in roots):
+        return path, identifier, edition
     return None
 
 
@@ -574,8 +596,8 @@ class LocalProjection:
         self.followups=CourseFollowups(BASE)
         self.last_result=None
         self.history_guard=Lock(); self.history_at=-float('inf'); self.history=[]
-        self.history_observed_at=None; self.history_display={}
-        self.textbook_guard=Lock(); self.textbook_snapshot=None; self.textbook_pages={}
+        self.history_read_at=None; self.history_observed_at=None; self.history_display={}; self.history_count_known=False
+        self.textbook_guard=Lock(); self.textbook_snapshot=None; self.textbook_history_snapshot=None; self.textbook_pages={}
         self.ops={};self.catalog={};self.markers={};self.exact_recycle={}
         if getattr(lib,'provenance',None):
             state=ROOT.parent/'state'; expected=lib.provenance
@@ -949,43 +971,61 @@ class LocalProjection:
                 self.history = historical_textbooks()
                 self.history_at = monotonic()
                 if self.history is not None:
-                    self.history_observed_at = datetime.now(timezone.utc).isoformat()
+                    self.history_read_at = datetime.now(timezone.utc).isoformat()
             if self.history is None:
-                cached = {path: deepcopy(item) for path, item in self.history_display.items()
+                cached = {path: deepcopy(item) for (path, _, _), item in self.history_display.items()
                           if path not in formal_entries and any(path.is_relative_to(root) for root in roots)}
-                return cached, False, self.history_observed_at
-            items = self.verified_historical_items(self.history, roots, formal_entries)
-            self.history_display = {path: display_only_textbook(item) for path, item in items.items()}
-            return items, True, self.history_observed_at
+                return cached, False, self.history_observed_at, self.history_count_known
+            records, source_unavailable = (self.history if isinstance(self.history, PartialHistoricalReadback)
+                                           else (self.history, ()))
+            items, unavailable = self.verified_historical_items(records, roots, formal_entries)
+            unavailable.update(identity for row in source_unavailable
+                               if (identity := historical_identity(row, roots, formal_entries)) is not None)
+            current_paths = {path for path, _, _ in items}
+            retained = {identity: deepcopy(item) for identity, item in self.history_display.items()
+                        if identity in unavailable and identity[0] not in current_paths}
+            self.history_display = {**retained, **{identity: display_only_textbook(item)
+                                                   for identity, item in items.items()}}
+            ready = not unavailable
+            if ready:
+                self.history_observed_at = self.history_read_at
+            self.history_count_known = not (unavailable - items.keys() - retained.keys())
+            ordered = sorted({**retained, **items}.items(), key=lambda pair: (pair[1]['title'], pair[0][1]))
+            return {identity[0]: item for identity, item in ordered}, ready, self.history_observed_at, self.history_count_known
 
     @staticmethod
     def verified_historical_items(records, roots, formal_entries):
         items = {}
-        seen = set(formal_entries)
+        unavailable, seen = set(), set()
         for row in records:
             if row.get('status') != 'historical_same_edition_readback':
                 continue
-            entry = row.get('entry')
-            if not isinstance(entry, str) or Path(entry).is_absolute():
+            identity = historical_identity(row, roots, formal_entries)
+            if identity is None:
                 continue
-            path = file_inside(str(BASE / entry), roots)
-            if not path or path in seen:
+            path, identifier, edition = identity
+            if path in seen:
                 continue
             try:
+                if inspect_path(path, 'file')[0] != 'observed' or path.resolve(strict=True) != path:
+                    continue
                 with path.open('rb') as stream:
                     body = stream.read(12_000_001)
-                if len(body) > 12_000_000 or sha256(body).hexdigest() != row['edition_sha256']:
+                if len(body) > 12_000_000 or sha256(body).hexdigest() != edition:
                     continue
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                continue
             except OSError:
+                unavailable.add(identity)
                 continue
             day = stamp(row.get('historical_readback_timestamp'))
             seen.add(path)
-            items[path] = {'project_id': row['id'], 'title': safe_text(row['title'], 500),
-                          'category': row['category'], 'textbook_state': 'registered_edition_matches',
-                          'course_completion': {'textbook': 'historical_readable'},
-                          'obsidian_href': obsidian_href(path),
-                          'historical_readback_date': row.get('historical_readback_date') if day else None}
-        return dict(sorted(items.items(), key=lambda pair: (pair[1]['title'], pair[1]['project_id'])))
+            items[identity] = {'project_id': identifier, 'title': safe_text(row['title'], 500),
+                              'category': row['category'], 'textbook_state': 'registered_edition_matches',
+                              'course_completion': {'textbook': 'historical_readable'},
+                              'obsidian_href': obsidian_href(path),
+                              'historical_readback_date': row.get('historical_readback_date') if day else None}
+        return items, unavailable
 
     def textbook_index(self, data):
         projects = data.get('projects', [])
@@ -999,8 +1039,8 @@ class LocalProjection:
         roots = self.roots(data)
         formal_entries = {Path(entry) for project in projects
                           if isinstance(entry := (project.get('textbook') or {}).get('entry'), str)}
-        history, history_ready, history_observed_at = (self.historical_items(roots, formal_entries)
-                                                       if roots else ({}, True, None))
+        history, history_ready, history_observed_at, history_count_known = (
+            self.historical_items(roots, formal_entries) if roots else ({}, True, None, True))
         overviews = []
         overview_paths = {}
         for root in sorted(roots):
@@ -1014,7 +1054,7 @@ class LocalProjection:
         entries = dict.fromkeys([*formal, *history, *reused])
         ordered = [path for path in overview_paths if path in entries]
         ordered.extend(path for path in entries if path not in overview_paths)
-        return formal, readers, ordered, overviews, roots, history_ready, history_observed_at
+        return formal, readers, ordered, overviews, roots, history_ready, history_observed_at, history_count_known
 
     def textbooks(self, page, *, q='', scope='', topic=''):
         query = tuple(q.casefold().split())
@@ -1034,7 +1074,7 @@ class LocalProjection:
                         'items': [display_only_textbook(item) for item in cached['items']] if cached else [],
                         'overviews': [display_only_textbook(item) for item in cached['overviews']] if cached else []}
             data = observation['data'] or {}
-            formal, readers, ordered, overviews, roots, history_ready, history_observed_at = self.textbook_index(data)
+            formal, readers, ordered, overviews, roots, history_ready, history_observed_at, history_count_known = self.textbook_index(data)
             selected = []
             active_topics = set()
             for path in ordered:
@@ -1061,25 +1101,26 @@ class LocalProjection:
                       'observed_at': observation['observed_at'], 'display_only': False, 'page': page,
                       'history_sync_state': 'live' if history_ready else 'pending_sync',
                       'history_observed_at': history_observed_at,
-                      'count': len(selected) if history_ready or history_observed_at else None,
+                      'count': len(selected) if history_count_known else None,
                       'visible_count': len(selected),
                       'topics': [{'value': key, 'label': label} for key, label in BUSINESS_CATEGORIES.items()
                                  if key in active_topics],
                       'items': items, 'overviews': overviews}
-            if history_ready:
-                if self.textbook_snapshot is not data:
-                    self.textbook_pages = {}
-                    self.textbook_snapshot = data
-                if page == 1 or 0 <= start < len(selected):
-                    if cache_key not in self.textbook_pages and len(self.textbook_pages) >= 64:
-                        self.textbook_pages.pop(next(iter(self.textbook_pages)))
-                    self.textbook_pages[cache_key] = deepcopy(result)
+            history_snapshot = (history_ready, history_count_known, self.history_display if roots else {})
+            if self.textbook_snapshot is not data or self.textbook_history_snapshot != history_snapshot:
+                self.textbook_pages = {}
+                self.textbook_snapshot = data
+                self.textbook_history_snapshot = history_snapshot
+            if page == 1 or 0 <= start < len(selected):
+                if cache_key not in self.textbook_pages and len(self.textbook_pages) >= 64:
+                    self.textbook_pages.pop(next(iter(self.textbook_pages)))
+                self.textbook_pages[cache_key] = deepcopy(result)
             return result
 
     def textbook_reader(self, workspace, href):
         path = reader_href_path(workspace, href)
         data = self.reader_data()
-        formal, readers, _, overviews, roots, _, _ = self.textbook_index(data)
+        formal, readers, _, overviews, roots, _, _, _ = self.textbook_index(data)
         if path in formal:
             view = self.project_view(formal[path], data, 'independently_registered')
             available = (view.get('obsidian_href') == href
