@@ -478,7 +478,7 @@ def _capture_transfer_window(client):
 
 
 class NativeObservationUnavailable(ValueError):
-    """The exact original row is not readable through background controls."""
+    """The original task still lacks the client or local evidence needed for readback."""
 
 
 def signed_visible_transfer_observation(client, expected_path, *, allow_visible_fallback=True):
@@ -648,22 +648,36 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
 def _staged_folder_metadata(workspace, target):
     from dsh_download_receipt import no_links, require
 
-    info = no_links(workspace, target)
+    try:
+        info = no_links(workspace, target)
+    except FileNotFoundError as error:
+        if not error.filename or Path(error.filename) != target:
+            raise
+        raise NativeObservationUnavailable('原母文件夹尚未落盘，保持原任务等待核对') from error
     born = getattr(info, 'st_birthtime', None)
     require(isinstance(born, (int, float)), '本机暂存母文件夹缺少可核对的创建时间')
     candidates = [entry.name for entry in target.parent.parent.iterdir()]
     stack = [target]
     total = files = 0
+    unfinished = False
     while stack:
         for entry in stack.pop().iterdir():
-            require(not entry.name.casefold().endswith(_UNFINISHED_SUFFIXES), '本机仍有未完成的暂存文件')
+            temporary = entry.name.casefold().endswith(_UNFINISHED_SUFFIXES)
             if stat.S_ISDIR(entry.lstat().st_mode):
                 no_links(workspace, entry)
+                require(not temporary, '本机仍有未完成的暂存文件')
                 stack.append(entry)
             else:
-                total += no_links(workspace, entry, file=True).st_size
-                files += 1
-    require(files > 0 and total > 0, '本机尚无可核对的母文件夹实际来件')
+                size = no_links(workspace, entry, file=True).st_size
+                if temporary:
+                    unfinished = True
+                else:
+                    total += size
+                    files += 1
+    if unfinished:
+        raise NativeObservationUnavailable('本机仍有未完成的暂存文件，保持原任务等待核对')
+    if not files or not total:
+        raise NativeObservationUnavailable('本机尚无可核对的母文件夹实际来件，保持原任务等待核对')
     return candidates, total, files, datetime.fromtimestamp(born, tz=timezone.utc)
 
 

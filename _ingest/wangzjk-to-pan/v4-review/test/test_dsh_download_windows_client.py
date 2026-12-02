@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import stat
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -167,6 +168,62 @@ class WindowsFolderDownloadTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '保持原任务'):
                 signed_visible_transfer_observation(self.client, expected, allow_visible_fallback=False)
         capture.assert_not_called()
+
+    def test_background_completion_waits_for_the_original_folder_write(self):
+        from dsh_baidu_client_download import NativeObservationUnavailable
+
+        target = self.root / ('rv_' + 'b' * 64) / '母目录'
+        target.parent.mkdir()
+        binding = {'layout': UNIFIED_INTAKE_LAYOUT}
+        task = {'staging_folder': target.relative_to(self.root).as_posix(), 'intake_layout': UNIFIED_INTAKE_LAYOUT}
+        attempt = {'reserved_at': self.stamp(30), 'client_identity': self.client}
+        with (patch.object(desktop, 'PROJECT', self.root),
+              patch.object(desktop, 'official_folder_attempt',
+                           return_value=(task, {'intake_binding': binding}, attempt, self.auth_ref, self.attempt_ref)),
+              patch.object(desktop, 'transfer_policy'),
+              patch.object(desktop, 'create_record') as write,
+              patch('dsh_baidu_client_download.windows_client', return_value=self.client),
+              patch('dsh_baidu_client_download._read_accessible_completed_rows', return_value=None),
+              patch('dsh_baidu_client_download._capture_transfer_window') as capture,
+              patch('dsh_baidu_client_download.unified_folder_path', return_value=target),
+              patch('dsh_baidu_client_download.__file__', str(self.root / '_tools/module.py'))):
+
+            def observe():
+                return desktop.observe_download_folder(self.task, None, None, None, None,
+                                                       completed_row=True, background_only=True)
+
+            absent = observe()
+            target.mkdir()
+            empty = observe()
+            unfinished = target / '正文.bdtmp'
+            unfinished.write_bytes(b'writing')
+            partial = observe()
+            for result in (absent, empty, partial):
+                self.assertEqual(result['state'], 'awaiting_client_display')
+                self.assertEqual(result['attempt_ref'], self.attempt_ref)
+                self.assertNotIn('observation_ref', result)
+
+            original_stat = Path.lstat
+            for path, expected in ((target.parent, FileNotFoundError), (target, PermissionError)):
+                def error_at(current, *args, **kwargs):
+                    if current == path:
+                        raise expected(5, 'fixture read failure', str(current))
+                    return original_stat(current, *args, **kwargs)
+
+                with self.subTest(path=path.name), patch.object(Path, 'lstat', error_at), self.assertRaises(expected):
+                    observe()
+
+            def reparse(current, *args, **kwargs):
+                if current == unfinished:
+                    return SimpleNamespace(st_mode=stat.S_IFREG,
+                                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return original_stat(current, *args, **kwargs)
+
+            with patch.object(Path, 'lstat', reparse), self.assertRaisesRegex(ValueError, '重解析点') as rejection:
+                observe()
+            self.assertNotIsInstance(rejection.exception, NativeObservationUnavailable)
+        capture.assert_not_called()
+        write.assert_not_called()
 
     def test_completed_row_binds_selected_tab_exact_attempt_and_rounded_actual_bytes(self):
         from PIL import Image, ImageDraw
