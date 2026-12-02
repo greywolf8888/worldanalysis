@@ -25,7 +25,7 @@ function harness(api, extra = {}) {
       const name = selector.includes('review-stage') ? 'reviewStage' : 'batchFolders';
       return flatten(this).filter(node => node.open && node.dataset[name]);
     }
-    setAttribute() {}
+    setAttribute(name, value) { this[name] = value; }
     addEventListener(event, handler) { this.handlers[event] = handler; }
   }
 
@@ -357,6 +357,25 @@ test('group progress distinguishes a queued offer from actual analysis and holds
   assert.ok(labels.includes('分析已开始'));
   assert.ok(labels.includes('上次安排结果待核对，保留原记录'));
   assert.ok(!labels.some(label=>/重新提交|重新开始/.test(label||'')));
+});
+
+test('original group progress keeps each timed analysis receipt when the project is finished', () => {
+  const {view}=harness();
+  const offer={state:'first_artifact',actual_model:'gpt-6.2-sol',actual_reasoning_effort:'ultra'};
+  const milestones=[['排队', 'queued_at'], ['接收安排', 'consumed_at'], ['领取分析', 'claimed_at'],
+    ['开始分析','work_started_at'], ['生成首份分析材料', 'first_artifact_at']];
+  milestones.forEach(([,key], index)=>offer[key]=`2026-12-02T14:47:${35+index}+08:00`);
+  for(const processing_round_status of ['waiting_review','finished']){
+    const rendered=view.renderAcquisitionGroup({state:'projects_received',items:[
+      {title:'原项目',state:'received',processing_round_status,outcome_type:'received_scope_textbook',analysis_offer:offer},
+      {title:'人工恢复',state:'delivered',processing_round_status:'finished',outcome_type:'received_scope_textbook'},
+    ]});
+    assert.deepEqual(flatten(rendered).filter(node=>node.tag==='time').map(node=>node.datetime),
+      milestones.map(([,key])=>offer[key]));
+    for(const [label] of milestones)assert.ok(texts(rendered).some(text=>text?.startsWith(label+' ')),label);
+    assert.equal(texts(rendered).filter(text=>text==='实际使用 Sol 6.2 · ultra').length,1);
+    if(processing_round_status==='finished')assert.ok(texts(rendered).includes('收到范围教材'));
+  }
 });
 
 const books = (overrides = {}) => ({

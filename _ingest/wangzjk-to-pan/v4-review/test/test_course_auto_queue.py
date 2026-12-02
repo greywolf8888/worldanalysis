@@ -134,6 +134,9 @@ class CourseAutoQueue(unittest.TestCase):
               patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
               patch.object(queue.subprocess, "Popen", side_effect=[FileNotFoundError(), process]) as launch):
             self.assertEqual(queue.NO_EFFECT, queue.enqueue(self.workspace, self.config, pending, self.selection))
+            failed = queue.request_offer_status(self.workspace, "request")
+            self.assertIn("queue_failed_at", failed)
+            self.assertNotIn("queued_at", failed)
             self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
             self.assertEqual("already_reserved", queue.enqueue(self.workspace, self.config, pending, self.selection))
         self.assertEqual(2, launch.call_count)
@@ -213,13 +216,56 @@ class CourseAutoQueue(unittest.TestCase):
         with (patch.object(queue, "configuration", return_value=self.config),
               patch.object(queue, "codex_rollout", return_value=path)):
             self.assertIsNone(queue.consumer_ack(self.workspace, self.config, offer, ref))
-            self.assertEqual(queue.UNKNOWN, queue.request_offer_status(self.workspace, "request")["state"])
+            self.assertEqual({"state": queue.UNKNOWN}, queue.request_offer_status(self.workspace, "request"))
             events[1]["payload"]["turn_attribution"]["turn_trigger"] = "queue"
             path.write_text("\n".join(map(json.dumps, events)) + "\n", encoding="utf-8")
             ack = queue.consumer_ack(self.workspace, self.config, offer, ref)
             self.assertEqual(self.queue_id, ack["turn_id"])
             self.assertFalse(ack["model_matches"])
-            self.assertEqual("model_mismatch", queue.request_offer_status(self.workspace, "request")["state"])
+            self.assertEqual({"state": "model_mismatch", "consumed_at": stamp, "actual_model": "other",
+                              "actual_reasoning_effort": "low"}, queue.request_offer_status(self.workspace, "request"))
+
+    def test_readback_remains_bound_to_the_finished_page_group_after_next_group_is_configured(self):
+        pending = self.candidates()
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
+              patch.object(queue, "send_queue", return_value=("queued", self.queue_id))):
+            self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
+
+        next_config = {**self.config, "group_id": "next-group"}
+        group = {"requests": [self.request, self.second_request]}
+        with (patch.object(queue, "configuration", return_value=next_config),
+              patch.object(queue, "bound_group", return_value=(group, {})),
+              patch.object(queue, "send_queue") as send):
+            self.assertIsNone(queue.request_offer_status(self.workspace, "request"))
+            recorded = queue.request_offer_status(self.workspace, "request", group_id=self.config["group_id"])
+            self.assertEqual("queued", recorded["state"])
+            self.assertIn("queued_at", recorded)
+            self.assertNotIn("actual_model", recorded)
+            self.assertIsNone(queue.request_offer_status(self.workspace, "second", group_id=self.config["group_id"]))
+            self.request["items"][0]["resource_version_id"] = "other-version"
+            self.assertIsNone(queue.request_offer_status(self.workspace, "request", group_id=self.config["group_id"]))
+            send.assert_not_called()
+
+    def test_work_failure_time_requires_the_original_nonzero_exit_receipt(self):
+        pending = self.candidates()
+        offer_id = pending["item"][0]
+        with (patch.object(queue, "configuration", return_value=self.config),
+              patch.object(queue, "candidates", return_value=(pending, ())),
+              patch.object(queue, "bound_codex", return_value=Path("codex.exe")),
+              patch.object(queue, "send_queue", return_value=("queued", self.queue_id))):
+            self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
+            offer, ref = queue.acquire_offer(self.workspace, self.config, offer_id)
+            started = queue.phase_record(self.workspace, offer, ref, "work_started")
+            running = queue.request_offer_status(self.workspace, "request")
+            self.assertEqual(started["observed_at"], running["work_started_at"])
+            self.assertNotIn("work_failed_at", running)
+            failed = queue.phase_record(self.workspace, offer, ref, "work_exit", exit_code=1)
+            report = queue.request_offer_status(self.workspace, "request")
+            self.assertEqual("work_needs_review", report["state"])
+            self.assertEqual(failed["observed_at"], report["work_failed_at"])
+            self.assertEqual(started["observed_at"], report["work_started_at"])
 
     def test_work_product_must_exist_in_the_original_course_work_and_follow_start(self):
         package = self.workspace / "package"

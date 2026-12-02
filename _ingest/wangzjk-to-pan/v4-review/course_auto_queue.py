@@ -467,13 +467,22 @@ def outstanding_artifacts(workspace, config):
             yield offer, ref, claimed
 
 
-def request_offer_status(workspace, request_id):
+def request_offer_status(workspace, request_id, *, group_id=None):
     """Read durable queue and consumer stages for a request without triggering work."""
     config = configuration(workspace)
     if not config:
         return None
+    item = None
+    if group_id is not None:
+        group, _ = bound_group(workspace, group_id)
+        item = next((request["items"][0] for request in group["requests"] if request["record_id"] == request_id), None)
+        if item is None:
+            return None
+        # Use the page's frozen request group for history, with the same verified analysis role.
+        config = {**config, "group_id": group_id}
     offers = [(offer, ref) for offer, ref in configured_offers(workspace, config)
-              if offer["course"]["request_id"] == request_id]
+              if offer["course"]["request_id"] == request_id and (item is None or all(
+                  offer["course"][key] == item[key] for key in ("queue_item_id", "resource_version_id")))]
     if not offers:
         return None
     offer, ref = max(offers, key=lambda pair: observed_moment(pair[0]["observed_at"]))
@@ -482,15 +491,22 @@ def request_offer_status(workspace, request_id):
     if submitted and (submitted.get("offer_ref") != ref or submitted.get("attempt_id") != offer["attempt_id"]):
         raise ValueError("排队回应与原发送不符")
     result = {"state": submitted["state"] if submitted else "reserved"}
-    if submitted and submitted["state"] == "queued":
-        result["queued_at"] = submitted["observed_at"]
+    if submitted and (field := {"queued": "queued_at", NO_EFFECT: "queue_failed_at"}.get(submitted["state"])):
+        result[field] = submitted["observed_at"]
     for phase, field in (("consumer_ack", "consumed_at"), ("claimed", "claimed_at"),
                          ("work_started", "work_started_at"), ("first_artifact", "first_artifact_at")):
         if receipt := read_phase(workspace, offer, ref, phase):
             result[field] = receipt["observed_at"]
             result["state"] = "model_mismatch" if phase == "consumer_ack" and not receipt["model_matches"] else phase
-    if result["state"] == "work_started" and (exited := read_phase(workspace, offer, ref, "work_exit")):
-        if exited["exit_code"]:
+            if phase == "consumer_ack":
+                model, effort = receipt.get("model"), receipt.get("reasoning_effort")
+                if all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", value)
+                       for value in (model, effort)):
+                    result.update(actual_model=model, actual_reasoning_effort=effort)
+    if (result.get("work_started_at") and (exited := read_phase(workspace, offer, ref, "work_exit"))
+            and exited["exit_code"]):
+        result["work_failed_at"] = exited["observed_at"]
+        if result["state"] == "work_started":
             result["state"] = "work_needs_review"
     return result
 

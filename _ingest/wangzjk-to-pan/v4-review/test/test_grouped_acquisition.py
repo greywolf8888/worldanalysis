@@ -89,6 +89,31 @@ class GroupedAcquisitionTests(unittest.TestCase):
         self.assertNotEqual(ordinary["request_id"], report["items"][0]["request_id"])
         self.assertEqual(saved_request(self.root, 9, "strict", group["resource_version_ids"][:1]), ordinary["request_id"])
 
+    def test_received_group_members_retain_verified_offer_after_round_finishes(self):
+        _, group, _ = self.submit()
+        first, second = group["requests"]
+        members = [{"article_id": req["items"][0]["article_id"],
+                    "resource_version_id": req["items"][0]["resource_version_id"], "request_id": req["record_id"],
+                    "state": "delivered", "received": True, "transferred": True, "delivered": True}
+                   for req in group["requests"]]
+        outcome = grouped.round_state("finished", outcome="complete_textbook")
+        actual = {"state": "first_artifact", "first_artifact_at": "2026-12-02T14:47:39+08:00"}
+
+        def lookup(workspace, request_id, **kwargs):
+            self.assertEqual(kwargs["group_id"], group["record_id"])
+            return actual if request_id == first["record_id"] else None
+
+        with (patch.object(grouped, "group_progress", return_value=members),
+              patch.object(grouped, "project_round", return_value=outcome),
+              patch("course_auto_queue.request_offer_status", side_effect=lookup) as read_offer):
+            result = grouped.group_status(self.root, group["record_id"])
+            self.assertEqual(result["processing_round_status"], "finished")
+            self.assertEqual(result["items"][0]["analysis_offer"], actual)
+            self.assertNotIn("analysis_offer", result["items"][1])
+            read_offer.reset_mock()
+            self.assertTrue(grouped.groups_allow_submission(self.root))
+            read_offer.assert_not_called()
+
     def test_crash_before_second_scope_is_reconstructed_from_original_frozen_bytes(self):
         publish = grouped.publish_submitted_request
         observed = []

@@ -757,15 +757,37 @@ const analysisOfferLabels={
  work_needs_review:'分析中断，等待核对',
  first_artifact:'已生成首份分析材料'
 };
+const analysisOfferEvents={
+ queued_at:'排队',queue_failed_at:'安排未送达',consumed_at:'接收安排',claimed_at:'领取分析',
+ work_started_at:'开始分析',first_artifact_at:'生成首份分析材料',work_failed_at:'分析中断'
+};
+const analysisMilestones={claimed:'claimed_at',work_started:'work_started_at',first_artifact:'first_artifact_at'};
 function appendRoundStatus(item,project){
  if(Object.hasOwn(roundGapLabels,project.gap_reason)){
   item.append(el('p',roundGapLabels[project.gap_reason],'status-note'));
  }
  const offer=project.analysis_offer;
- if(project.processing_round_status!=='finished'&&Object.hasOwn(analysisOfferLabels,offer?.state)){
-  const label=analysisOfferLabels[offer.state];
-  const event=batchEvent(label,offer.first_artifact_at||offer.work_started_at||offer.claimed_at||offer.consumed_at||offer.queued_at);
-  item.append(event||el('p',label,'status-note'));
+ if(offer){
+  const events=Object.entries(analysisOfferEvents).flatMap(([field,label])=>{
+   const time=batchEvent(label,offer[field]);
+   return time?[[field,time]]:[];
+  });
+  if(project.processing_round_status!=='finished'&&Object.hasOwn(analysisOfferLabels,offer.state)
+     &&!events.some(([field])=>field===analysisMilestones[offer.state])){
+   item.append(el('p',analysisOfferLabels[offer.state],'status-note'));
+  }
+  if(events.length){
+   const list=el('ul',null,'source-list');
+   list.setAttribute('aria-label','分析进度记录');
+   for(const [,time] of events){
+    const row=el('li');row.append(time);list.append(row);
+   }
+   item.append(list);
+  }
+  if(typeof offer.actual_model==='string'&&typeof offer.actual_reasoning_effort==='string'){
+   const model=offer.actual_model==='gpt-6.2-sol'?'Sol 6.2':offer.actual_model;
+   item.append(el('p','实际使用 '+model+' · '+offer.actual_reasoning_effort,'status-note'));
+  }
  }
  if(Array.isArray(project.gaps)&&project.gaps.length){
   const gaps=el('ul',null,'round-gaps');
@@ -811,7 +833,7 @@ function renderBatchItems(container,result,expanded){
   }
   item.append(el('p',details.join(' · '),'status-note'));
   appendRoundStatus(item,project);
-  const events=[batchEvent('领取',project.claimed_at)];
+  const events=project.analysis_offer?.claimed_at?[]:[batchEvent('领取',project.claimed_at)];
   if(project.phase==='intake')events.push(batchEvent('实收登记',project.intake_at));
   if(project.phase==='awaiting_originals'&&!finished){
    events.push(batchEvent('待原件登记',project.phase_updated_at));

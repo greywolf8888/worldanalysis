@@ -42,6 +42,40 @@ class WorkspacePathsTest(unittest.TestCase):
         options.setdefault("revision", snapshot(self.workspace)["revision"])
         return preflight(roles, workspace=self.workspace, **options)
 
+    def register_source(self, workspace, category, source):
+        registry = workspace / REGISTRY
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        vault = workspace / self.vault.relative_to(self.workspace)
+        vault.mkdir(parents=True, exist_ok=True)
+        source.mkdir(parents=True, exist_ok=True)
+        manifest = registry.with_name(f"{category}-批次.json")
+        binding = {"source": str(source), "vault": str(vault)}
+        manifest.write_text(json.dumps({**binding, "dispatch_registry": str(registry)}), encoding="utf8")
+        index = json.loads(registry.read_text(encoding="utf8")) if registry.exists() else {
+            "schema": 1, "root": str(workspace / INPUT), "bindings": {},
+        }
+        index["bindings"][category] = {**binding, "category": category, "manifest": str(manifest)}
+        registry.write_text(json.dumps(index), encoding="utf8")
+
+    def unified_relocation(self, *, source_role="intake", source_category="统一收件", target_category="统一收件"):
+        relative = INPUT / "储存"
+        source = self.workspace / relative
+        source.mkdir()
+        proposal = {source_role: source.as_posix()}
+        preview = self.verify(proposal)
+        candidate = save_version(proposal, workspace=self.workspace, revision=preview["revision"],
+                                 proposal_id=preview["proposal_id"])
+        source_version = candidate["saved_version_id"]
+        activate_version(source_version, workspace=self.workspace, revision=candidate["revision"])
+        self.register_source(self.workspace, source_category, source)
+
+        other = TemporaryDirectory(dir=self.workspace.parent)
+        self.addCleanup(other.cleanup)
+        target = Path(other.name).resolve()
+        self.register_source(target, "分类", target / self.source.relative_to(self.workspace))
+        self.register_source(target, target_category, target / relative)
+        return target, target / relative, source_version
+
     def test_preflight_preserves_the_current_binding_and_does_not_create_a_directory(self):
         proposal = "未来收件"
         before = self.registry.read_bytes()
@@ -102,6 +136,79 @@ class WorkspacePathsTest(unittest.TestCase):
         self.assertEqual(path_bindings(workspace=self.workspace)["version_id"], version["saved_version_id"])
         restored = rollback_version(workspace=target, revision=active["revision"])
         self.assertEqual(restored["path_config"]["active_version_id"], LEGACY_VERSION)
+
+    def test_relocation_rebinds_registered_unified_intake_for_future_target_jobs_only(self):
+        target, intake, source_version = self.unified_relocation()
+        source_config = (self.workspace / PATH_CONFIG).read_bytes()
+        source_registry = self.registry.read_bytes()
+        old_binding = path_bindings(workspace=self.workspace, version_id=source_version)
+        target_initial = snapshot(target)
+
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            preflight({"intake": intake.as_posix()}, workspace=target, revision=target_initial["revision"])
+        plan = relocation_plan(self.workspace, workspace=target)
+        self.assertEqual(plan["state"], "ready_to_save")
+        self.assertEqual(plan["paths"], {"intake": intake.as_posix()})
+        self.assertTrue(plan["existing_tasks_continue_at_source"])
+        self.assertFalse(plan["cloud_authorization_migrated"])
+        self.assertFalse((target / PATH_CONFIG).exists())
+        saved = save_relocated_version(self.workspace, workspace=target, migration_id=plan["migration_id"])
+        self.assertEqual(path_bindings(workspace=target)["version_id"], LEGACY_VERSION)
+
+        active = activate_version(saved["saved_version_id"], workspace=target, revision=saved["revision"])
+        new_binding = path_bindings(workspace=target)
+        self.assertEqual(new_binding["paths"]["intake"], intake.as_posix())
+        self.assertEqual(new_binding["intake_layout"], UNIFIED_INTAKE_LAYOUT)
+        self.assertEqual(path_bindings(workspace=self.workspace, version_id=source_version), old_binding)
+        self.assertEqual((self.workspace / PATH_CONFIG).read_bytes(), source_config)
+        self.assertEqual(self.registry.read_bytes(), source_registry)
+        rollback_version(workspace=target, revision=active["revision"])
+        self.assertEqual(path_bindings(workspace=target)["version_id"], LEGACY_VERSION)
+        self.assertEqual(path_bindings(workspace=target, version_id=saved["saved_version_id"]), new_binding)
+
+    def test_relocation_rejects_wrong_role_and_protected_registered_paths(self):
+        target, _, _ = self.unified_relocation(source_role="history_backup")
+        with self.assertRaisesRegex(ValueError, "未来历史备份目录预检未通过.*重叠"):
+            relocation_plan(self.workspace, workspace=target)
+
+    def test_relocation_rejects_other_source_category_even_at_the_exact_path(self):
+        target, _, _ = self.unified_relocation(source_category="旧分类")
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            relocation_plan(self.workspace, workspace=target)
+
+    def test_relocation_rejects_other_target_category_even_at_the_exact_path(self):
+        target, _, _ = self.unified_relocation(target_category="旧分类")
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            relocation_plan(self.workspace, workspace=target)
+
+    def test_relocation_preserves_protection_for_nested_sources(self):
+        target, intake, _ = self.unified_relocation()
+        self.register_source(target, "另一正式收件", intake / "独立目录")
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            relocation_plan(self.workspace, workspace=target)
+
+    def test_relocation_rechecks_both_registries_before_save_and_target_before_activation(self):
+        target, intake, _ = self.unified_relocation()
+        plan = relocation_plan(self.workspace, workspace=target)
+        self.register_source(self.workspace, "新增原分类", self.workspace / INPUT / "另一来源")
+        with self.assertRaisesRegex(ValueError, "预检已变化"):
+            save_relocated_version(self.workspace, workspace=target, migration_id=plan["migration_id"])
+        plan = relocation_plan(self.workspace, workspace=target)
+        self.register_source(target, "新增目标分类", target / INPUT / "新来源")
+        with self.assertRaisesRegex(ValueError, "预检已变化"):
+            save_relocated_version(self.workspace, workspace=target, migration_id=plan["migration_id"])
+        plan = relocation_plan(self.workspace, workspace=target)
+        saved = save_relocated_version(self.workspace, workspace=target, migration_id=plan["migration_id"])
+        registry = target / REGISTRY
+        index = json.loads(registry.read_text(encoding="utf8"))
+        del index["bindings"]["统一收件"]
+        registry.write_text(json.dumps(index), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "登记已变化"):
+            activate_version(saved["saved_version_id"], workspace=target, revision=saved["revision"])
+        with self.assertRaisesRegex(ValueError, "统一收件登记已变化"):
+            activate_version(saved["saved_version_id"], workspace=target, revision=snapshot(target)["revision"])
+        self.assertEqual(path_bindings(workspace=target)["version_id"], LEGACY_VERSION)
+        self.assertTrue(intake.is_dir())
 
     def test_preflight_rejects_overlap_traversal_reparse_and_unavailable_capacity(self):
         for target in (self.source, self.vault.parent, self.manifest, "../超出范围"):

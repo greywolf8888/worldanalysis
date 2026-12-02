@@ -223,11 +223,11 @@ def group_status(workspace, group_id, *, verify_bytes=False):
             items.append({**{key: member[key] for key in ("article_id", "resource_version_id", "request_id", "state")},
                           **outcome, "continuation_paused": not member["delivered"]
                           and batch_control_status(workspace, member["request_id"])["paused"]})
-            if member["received"] and outcome["processing_round_status"] != "finished" and not verify_bytes:
+            if member["received"] and not verify_bytes:
                 from course_auto_queue import request_offer_status
 
                 try:
-                    offer = request_offer_status(workspace, member["request_id"])
+                    offer = request_offer_status(workspace, member["request_id"], group_id=group_id)
                     if offer:
                         items[-1]["analysis_offer"] = offer
                 except PROOF_ERRORS:

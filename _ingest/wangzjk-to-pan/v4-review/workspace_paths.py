@@ -35,6 +35,8 @@ LEGACY_VAULT = INPUT / "02_短视频与自媒体/分析结果"
 PATH_CONFIG = INGEST / "state/workspace-path-versions.json"
 LEGACY_VERSION = "legacy"
 UNIFIED_INTAKE_LAYOUT = "unified_version_container"
+UNIFIED_INTAKE_CATEGORY = "统一收件"
+UNIFIED_INTAKE_ROOT = INPUT / "储存"
 CLOUD_DESTINATION = "/apps/教育分析学习/wangzjk.com"
 CLOUD_ROLE = "cloud_destination"
 CLOUD_LABEL = "未来百度网盘收件目录"
@@ -195,6 +197,11 @@ def read_path_config(workspace):
         for value in version["overrides"].values():
             if not isinstance(value, str) or normalize_path(workspace, value).as_posix() != value:
                 raise ValueError("保存位置版本记录含有无效路径")
+        if "unified_intake_rebind" in version and (
+            version["unified_intake_rebind"] is not True
+            or version["overrides"].get("intake") != (workspace / UNIFIED_INTAKE_ROOT).as_posix()
+        ):
+            raise ValueError("保存位置版本记录含有无效统一收件迁移")
         known.add(version_id)
     active, previous = LEGACY_VERSION, None
     for change in config["switches"]:
@@ -536,19 +543,32 @@ def valid_capacity(value):
     return value is None or type(value) is int and 0 <= value < 2**63
 
 
-def validated_paths(proposal, workspace, current, config, minimum_free_bytes):
+def observed_unified_intake(workspace, categories):
+    path = (workspace / UNIFIED_INTAKE_ROOT).as_posix()
+    matches = [row for row in categories if row["source"] == path]
+    if len(matches) == 1 and matches[0]["category"] == UNIFIED_INTAKE_CATEGORY and matches[0]["state"] == "observed":
+        return path
+    return None
+
+
+def validated_paths(proposal, workspace, current, config, minimum_free_bytes, *, unified_intake_rebind=False):
     if current["registry_state"] != "observed" or any(cat["state"] == "unverified" for cat in current["categories"]):
         raise ValueError("正式分类路径尚待核实，暂不能预检改动")
     if not isinstance(proposal, dict) or not proposal or set(proposal) - PROPOSAL_ROLES.keys():
         raise ValueError("请选择受支持的未来业务目录")
     if not valid_capacity(minimum_free_bytes):
         raise ValueError("所需空间须填写有效字节数")
+    intake_to_rebind = None
+    if unified_intake_rebind:
+        intake_to_rebind = observed_unified_intake(workspace, current["categories"])
+        if intake_to_rebind is None or intake_to_rebind != proposal.get("intake"):
+            raise ValueError("目标项目的统一收件登记已变化，请重新核对")
     protected = {workspace / relative for relative in PROTECTED}
     protected.update(Path(row["path"]) for row in current["paths"]
                      if row["path"] and row["key"] not in ("registered_input", "results", "course_runtime"))
     registered_sources = {Path(category["source"]) for category in current["categories"]}
     for category in current["categories"]:
-        protected.update(Path(category[key]) for key in ("source", "vault", "manifest", "test_vault", "analysis_work"))
+        protected.update(Path(category[key]) for key in ("vault", "manifest", "test_vault", "analysis_work"))
     used_versions = {change["version_id"] for change in config["switches"]} - {LEGACY_VERSION}
     used_paths = {(role, Path(path)) for version in used_versions
                   for role, path in config["versions"][version]["overrides"].items()}
@@ -559,8 +579,10 @@ def validated_paths(proposal, workspace, current, config, minimum_free_bytes):
         try:
             path = normalize_path(workspace, value)
             existing_intake = key == "intake" and path in registered_sources and (key, path) in used_paths
-            guarded = protected - {path} if existing_intake else protected
-            if (any(overlaps(path, other) for other in guarded | seen) or any(
+            relocated_intake = key == "intake" and path.as_posix() == intake_to_rebind
+            # Permit the precise reused source registration once. Other roles and nested sources still guard the path.
+            guarded_sources = registered_sources - {path} if existing_intake or relocated_intake else registered_sources
+            if (any(overlaps(path, other) for other in protected | guarded_sources | seen) or any(
                     overlaps(path, other) for other_role, other in used_paths if (key, path) != (other_role, other))):
                 raise ValueError("与现有正式资料或其他拟用目录重叠")
             state, parent = inspect_path(path, "directory")
@@ -582,7 +604,7 @@ def validated_paths(proposal, workspace, current, config, minimum_free_bytes):
     return rows
 
 
-def _preflight(proposal, workspace, current, config, minimum_free_bytes):
+def _preflight(proposal, workspace, current, config, minimum_free_bytes, *, unified_intake_rebind=False):
     active = active_versions(config)[0]
     active_overrides = config["versions"].get(active, {}).get("overrides", {})
     if not isinstance(proposal, dict) or not proposal or set(proposal) - {*PROPOSAL_ROLES, CLOUD_ROLE}:
@@ -590,7 +612,8 @@ def _preflight(proposal, workspace, current, config, minimum_free_bytes):
     if not valid_capacity(minimum_free_bytes):
         raise ValueError("所需空间须填写有效字节数")
     combined = {**active_overrides, **{key: value for key, value in proposal.items() if key != CLOUD_ROLE}}
-    rows = [row for row in validated_paths(combined, workspace, current, config, minimum_free_bytes)
+    rows = [row for row in validated_paths(combined, workspace, current, config, minimum_free_bytes,
+                                           unified_intake_rebind=unified_intake_rebind)
             if row["key"] in proposal] if combined else []
     if CLOUD_ROLE in proposal:
         target = normalize_cloud_destination(proposal[CLOUD_ROLE], private=True)
@@ -604,24 +627,28 @@ def _preflight(proposal, workspace, current, config, minimum_free_bytes):
                                         if CLOUD_ROLE in proposal else "路径核对通过，可以保存为新版本。")}
 
 
-def preflight(proposal, *, workspace=BASE, revision, minimum_free_bytes=None):
+def preflight(proposal, *, workspace=BASE, revision, minimum_free_bytes=None, _unified_intake_rebind=False):
     workspace = Path(workspace).absolute()
     config = read_path_config(workspace)
     current = _snapshot(workspace, config)
     require_revision(current, revision)
-    return _preflight(proposal, workspace, current, config, minimum_free_bytes)
+    return _preflight(proposal, workspace, current, config, minimum_free_bytes,
+                      unified_intake_rebind=_unified_intake_rebind)
 
 
-def save_version(proposal, *, revision, proposal_id, minimum_free_bytes=None, workspace=BASE):
+def save_version(proposal, *, revision, proposal_id, minimum_free_bytes=None, workspace=BASE,
+                 _unified_intake_rebind=False):
     workspace = Path(workspace).absolute()
-    proof = preflight(proposal, workspace=workspace, revision=revision, minimum_free_bytes=minimum_free_bytes)
+    proof = preflight(proposal, workspace=workspace, revision=revision, minimum_free_bytes=minimum_free_bytes,
+                      _unified_intake_rebind=_unified_intake_rebind)
     if proof["proposal_id"] != proposal_id:
         raise ValueError("拟用目录与预检结果不一致，请重新核对")
     with path_config_lock(workspace):
         config = read_path_config(workspace)
         current = _snapshot(workspace, config)
         require_revision(current, revision)
-        preview = _preflight(proposal, workspace, current, config, minimum_free_bytes)
+        preview = _preflight(proposal, workspace, current, config, minimum_free_bytes,
+                             unified_intake_rebind=_unified_intake_rebind)
         if preview["proposal_id"] != proposal_id:
             raise ValueError("拟用目录与预检结果不一致，请重新核对")
         active = active_versions(config)[0]
@@ -633,6 +660,8 @@ def save_version(proposal, *, revision, proposal_id, minimum_free_bytes=None, wo
             raise ValueError("拟用目录与当前设置相同")
         version = {"base_version_id": active, "created_at": datetime.now(timezone.utc).isoformat(),
                    "overrides": overrides, "minimum_free_bytes": minimum_free_bytes}
+        if _unified_intake_rebind:
+            version["unified_intake_rebind"] = True
         if CLOUD_ROLE in proposal or CLOUD_ROLE in config["versions"].get(active, {}):
             version[CLOUD_ROLE] = cloud
         version_id = digest(version)
@@ -666,7 +695,8 @@ def _switch_version(workspace, revision, action, version_id=None):
         if version is not None:
             if blocked := formal_path_blocks(workspace, version):
                 raise ValueError("".join(blocked.values()))
-            rows = (validated_paths(version["overrides"], workspace, current, config, version["minimum_free_bytes"])
+            rows = (validated_paths(version["overrides"], workspace, current, config, version["minimum_free_bytes"],
+                                    unified_intake_rebind=version.get("unified_intake_rebind", False))
                     if version["overrides"] else [])
             if any(row["state"] != "observed" for row in rows):
                 raise ValueError("请先准备并核对全部拟用目录，再切换保存位置")
@@ -708,10 +738,14 @@ def relocation_plan(source_workspace, *, workspace=BASE):
     if not overrides:
         raise ValueError("原项目没有需要重绑的自定义本地位置")
     proposal = {key: (target / Path(value).relative_to(source)).as_posix() for key, value in overrides.items()}
-    current = snapshot(target)
+    target_config = read_path_config(target)
+    current = _snapshot(target, target_config)
+    source_intake = observed_unified_intake(source, categories)
+    rebind_intake = (source_intake is not None and overrides.get("intake") == source_intake
+                     and proposal.get("intake") == observed_unified_intake(target, current["categories"]))
     minimum = version.get("minimum_free_bytes")
-    preflight_result = preflight(proposal, workspace=target, revision=current["revision"],
-                                 minimum_free_bytes=minimum)
+    preflight_result = _preflight(proposal, target, current, target_config, minimum,
+                                  unified_intake_rebind=rebind_intake)
     for key, value in overrides.items():
         if inspect_path(Path(value), "directory")[0] != "observed":
             raise ValueError(f"原项目的{PROPOSAL_ROLES[key]}尚不可读")
@@ -722,6 +756,8 @@ def relocation_plan(source_workspace, *, workspace=BASE):
                 "source_config_sha256": digest(original), "target_workspace": target.as_posix(),
                 "target_revision": preflight_result["revision"], "paths": proposal,
                 "minimum_free_bytes": minimum}
+    if rebind_intake:
+        identity.update(unified_intake_rebind=True, source_bindings_sha256=digest(categories))
     return {**identity, "migration_id": digest(identity), "proposal_id": preflight_result["proposal_id"],
             "state": state, "target_checks": preflight_result["paths"], "blocked_roles": blockers,
             "existing_tasks_continue_at_source": True, "cloud_authorization_migrated": False}
@@ -732,7 +768,8 @@ def save_relocated_version(source_workspace, *, migration_id, workspace=BASE):
     if plan["migration_id"] != migration_id or plan["state"] != "ready_to_save":
         raise ValueError("迁移预检已变化或目标未就绪，请重新核对")
     return save_version(plan["paths"], workspace=workspace, revision=plan["target_revision"],
-                        proposal_id=plan["proposal_id"], minimum_free_bytes=plan["minimum_free_bytes"])
+                        proposal_id=plan["proposal_id"], minimum_free_bytes=plan["minimum_free_bytes"],
+                        _unified_intake_rebind=plan.get("unified_intake_rebind", False))
 
 
 def verify_cloud_destination(*, path, revision, workspace=BASE):
