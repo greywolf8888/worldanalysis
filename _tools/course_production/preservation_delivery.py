@@ -302,7 +302,7 @@ def cleanup_scope(install, candidate, reader):
             "formal_reader_sha256": sha(reader)}
 
 
-def require_cleanup_coverage(package, parent_sha):
+def require_cleanup_coverage(package, parent_sha, *, allow_core_gap=False):
     from scope_review import publication_scope
 
     if not isinstance(parent_sha, str) or not SHA256.fullmatch(parent_sha):
@@ -311,8 +311,10 @@ def require_cleanup_coverage(package, parent_sha):
     body = publication.get("body")
     if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != parent_sha:
         raise ValueError("教材与正式验收记录版本不一致")
-    if publication_scope(publication)["scope_status"] not in ("完整验收", "配套待补"):
+    status = publication_scope(publication)["scope_status"]
+    if status not in ("完整验收", "配套待补") and not (allow_core_gap and status == "核心待补"):
         raise ValueError("实收资料范围尚未通过验收或仍有核心资料待补，保留原件")
+    return status
 
 
 def cleanup_plan(package):
@@ -348,6 +350,35 @@ def approved_decision(workspace, decision, scope):
             or not isinstance(event, str) or not event.strip()):
         raise ValueError("授权没有对应实际用户确认及当前单件范围")
     return event, hashlib.sha256(raw).hexdigest()
+
+
+def single_data_stream(path):
+    if os.name != "nt":
+        raise ValueError("只支持 Windows 上可验证的文件数据流")
+    import ctypes
+    from ctypes import wintypes
+
+    class StreamData(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_longlong), ("name", wintypes.WCHAR * 296)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.FindFirstStreamW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(StreamData), wintypes.DWORD)
+    kernel.FindFirstStreamW.restype = wintypes.HANDLE
+    kernel.FindNextStreamW.argtypes = (wintypes.HANDLE, ctypes.POINTER(StreamData))
+    kernel.FindNextStreamW.restype = wintypes.BOOL
+    kernel.FindClose.argtypes = (wintypes.HANDLE,)
+    kernel.FindClose.restype = wintypes.BOOL
+    stream = StreamData()
+    handle = kernel.FindFirstStreamW(str(path), 0, ctypes.byref(stream), 0)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if stream.name != "::$DATA" or kernel.FindNextStreamW(handle, ctypes.byref(stream)):
+            raise ValueError("原件存在另行保存的数据流，须留存原件")
+        if ctypes.get_last_error() != 38:  # ERROR_HANDLE_EOF
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.FindClose(handle)
 
 
 @contextmanager

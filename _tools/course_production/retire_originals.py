@@ -11,13 +11,14 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
+from batch import COMPLETE, CORE_PENDING, SUPPLEMENT_PENDING
+from library_quality import registered_batches
 from preservation import proved_file, require_original_mp4_audio, run_isolated_reader, utc_now, workspace_path
 from preservation_delivery import (CLEANUP, FORMAL_READER, INSTALL, LEDGER, MANIFEST, check_formal_assets, check_parent_evidence,
                                    check_reader, checkout_entry, course_from_manifest, digest_json, identity_matches,
                                    installed_derivative, move_exact_windows_file, path_absent, remove_exact_windows_file,
-                                   require_cleanup_coverage)
+                                   require_cleanup_coverage, single_data_stream)
 from project import file_lock, local_child, put, read, sha
-from scope_review import publication_scope
 from storage_inventory import cleanup_pressure, open_facts
 
 
@@ -30,15 +31,18 @@ LINK = re.compile(r"\]\((<[^<>\r\n]+>|[^)\r\n]+)\)|!?\[\[([^\]\r\n]+)\]\]|"
 COMMENT = re.compile(r"<!--[\s\S]*?-->")
 
 
-def basis(workspace, selection):
+def basis(workspace, selection, *, for_reading_copies=False):
     batch = workspace_path(workspace, selection["batch"])
     if not batch.is_relative_to(local_child(workspace, "整理结果")):
         raise ValueError("仅可按工作区正式批次选择冗余原件")
     queue = read(batch)
     rows = [row for row in queue["projects"] if row["sequence"] == selection["sequence"]]
-    if len(rows) != 1 or rows[0]["status"] not in ("已验收", "已验收（配套待补）"):
+    if len(rows) != 1 or rows[0]["status"] not in (COMPLETE, SUPPLEMENT_PENDING, CORE_PENDING):
         raise ValueError("当前项目尚未完成实收独立验收或正在续作")
     row = rows[0]
+    core_pending = row["status"] == CORE_PENDING
+    if core_pending and not for_reading_copies:
+        raise ValueError("原收件退场需要完整验收，当前仅可核阅读副本")
     package = workspace_path(workspace, row["package"])
     origin = workspace_path(workspace, read(local_child(package, ".course/project.json"))["origin"])
     state, vault, entry = checkout_entry(package)
@@ -50,7 +54,9 @@ def basis(workspace, selection):
         raise ValueError("批次、已签收正文和实收位置没有同一身份")
     if not installed_derivative(package, vault, entry, parent, child):
         raise ValueError("需先安装经独立签收且切离拟退场原件的同名教材")
-    require_cleanup_coverage(package, parent)
+    status = require_cleanup_coverage(package, parent, allow_core_gap=core_pending)
+    if core_pending and status != "核心待补":
+        raise ValueError("当前批次状态和同版范围验收不一致，保留原件")
     directory = local_child(package, f"{LEDGER}/{child}")
     legacy_cleanup = local_child(directory, CLEANUP)
     if legacy_cleanup.is_file() and read(legacy_cleanup).get("state") != "removed":
@@ -60,13 +66,12 @@ def basis(workspace, selection):
     formal_reader = local_child(directory, FORMAL_READER)
     check_parent_evidence(manifest, workspace)
     check_reader(formal_reader, manifest)
-    parent_publication = read(local_child(package, f".course/ledger/publications/{parent}.json"))
     identity = {"batch": str(batch), "sequence": row["sequence"], "project_id": row["id"], "package": str(package),
                 "entry": str(entry), "vault": str(vault), "origin": str(origin), "parent_body_sha256": parent,
                 "derived_body_sha256": child, "install_sha256": sha(local_child(directory, INSTALL)),
                 "manifest_sha256": sha(local_child(directory, MANIFEST)), "intake_sha256": sha(intake),
                 "formal_reader_sha256": sha(formal_reader)}
-    return identity, manifest, row, read(intake), publication_scope(parent_publication)["scope_status"]
+    return identity, manifest, row, read(intake), status
 
 
 def scan_references(vault, paths):
@@ -87,19 +92,30 @@ def scan_references(vault, paths):
                     raise ValueError(f"阅读库仍引用该拟退场原件 {note}")
 
 
+def scan_retirement_references(workspace, vault, paths, status):
+    vaults = {vault}
+    if status == "核心待补":
+        vaults.update(registered_vault for _, _, _, _, registered_vault in registered_batches(workspace))
+    for registered_vault in sorted(vaults):
+        if not registered_vault.is_dir():
+            raise ValueError(f"登记阅读库暂不可核对 {registered_vault}")
+        scan_references(registered_vault, paths)
+
+
 def plan(workspace, selection, *, minimum_free_percent=10, next_task_bytes=None, stage_complete=False):
-    identity, manifest, row, intake, status = basis(workspace, selection)
-    package, entry, origin = (Path(identity[key]) for key in ("package", "entry", "origin"))
-    source_map = {part["file"]: part["sha256"] for part in intake["sources"]}
     chosen = selection.get("copies", ())
     if not isinstance(chosen, list) or not chosen:
         raise ValueError("请逐件指定原件相对路径及要退场的副本位置")
+    for_reading_copies = all(item["role"] == "reading_vault" for item in chosen)
+    identity, manifest, row, intake, status = basis(workspace, selection, for_reading_copies=for_reading_copies)
+    package, entry, origin = (Path(identity[key]) for key in ("package", "entry", "origin"))
+    source_map = {part["file"]: part["sha256"] for part in intake["sources"]}
     candidates, retained, seen = [], {}, set()
     volume = str(workspace.stat().st_dev)
     for item in sorted(chosen, key=lambda item: (item["file"], item["role"])):
         name, role = item["file"], item["role"]
         if (role not in ROLES or (name, role) in seen or Path(name).suffix.casefold() != ".mp4"
-                or role == "manual_download" and (status != "完整验收" or row["status"] != "已验收")):
+                or role == "manual_download" and (status != "完整验收" or row["status"] != COMPLETE)):
             raise ValueError("范围重复、存在受保护原件，或拟退场实收副本尚无完整验收")
         seen.add((name, role))
         proof = manifest["source_videos"].get(name)
@@ -116,6 +132,9 @@ def plan(workspace, selection, *, minimum_free_percent=10, next_task_bytes=None,
                 raise ValueError(f"正式原件快照已变化 {name}")
             retained[name] = {"file": name, "path": str(canonical), **exact}
         path = local_child(origin if role == "manual_download" else entry.parent.parent / "原始资料", name)
+        if status == "核心待补":
+            single_data_stream(path)
+            single_data_stream(canonical)
         facts = open_facts(path)
         signed = proof["copies"][role]
         if (Path(signed["path"]) != path or facts["hardlinks"] != 1 or facts["volume_id"] != volume
@@ -126,7 +145,7 @@ def plan(workspace, selection, *, minimum_free_percent=10, next_task_bytes=None,
         candidates.append({"file": name, "role": role, "path": str(path), "sha256": digest, **facts})
     if len({(f["volume_id"], f["file_id"]) for f in candidates}) != len(candidates):
         raise ValueError("候选含同一物理文件的重复身份")
-    scan_references(Path(identity["vault"]), [Path(item["path"]) for item in candidates])
+    scan_retirement_references(workspace, Path(identity["vault"]), [Path(item["path"]) for item in candidates], status)
     scope = {"record_type": "course_local_cleanup_scope", "method": METHOD, "basis": identity,
              "candidates": candidates, "retained_originals": list(retained.values())}
     return {"scope": {**scope, "scope_sha256": digest_json(scope)}, "read_only": True,
@@ -222,10 +241,11 @@ def operate(workspace, scope, action, decision=None, executable=None):
             raise ValueError("已有不同范围或授权的提交记录")
         candidates = [Path(item["path"]) for item in scope["candidates"]]
         if action != "restore":
-            actual, manifest, *_ = basis(workspace, identity)
+            for_reading_copies = all(item["role"] == "reading_vault" for item in scope["candidates"])
+            actual, manifest, _, _, status = basis(workspace, identity, for_reading_copies=for_reading_copies)
             if actual != identity or not all(identity_matches(file, True) for file in scope["retained_originals"]):
                 raise ValueError("教材、签收、实收或保留原件已变化，先核对当前范围")
-            scan_references(vault, candidates)
+            scan_retirement_references(workspace, vault, candidates, status)
         present = list(locations(directory, scope))
         if action == "stage" and not current:
             if any(item != "original" for item in present):
@@ -258,6 +278,8 @@ def operate(workspace, scope, action, decision=None, executable=None):
                 if location == "original":
                     if sha(Path(author["path"])) != author["sha256"]:
                         raise ValueError("暂存前具体授权已变化")
+                    if status == "核心待补":
+                        single_data_stream(Path(candidate["path"]))
                     move_exact_windows_file(candidate, Path(staged_file(directory, index, candidate)["path"]))
             if any(result != "staged" for result in locations(directory, scope)):
                 raise ValueError("暂存后实际目录读回不一致")
@@ -270,16 +292,19 @@ def operate(workspace, scope, action, decision=None, executable=None):
                 raise ValueError("存在未确认的移除提交或路径变化，先对账，禁止重复提交")
             if not current["removed"]:
                 current["detached_reader"] = reader(entry, manifest, directory, "reader-while-detached.json", executable)
-                scan_references(vault, candidates)
+                scan_retirement_references(workspace, vault, candidates, status)
             for index, candidate in enumerate(scope["candidates"]):
                 if index in current["removed"]:
                     continue
                 if (sha(Path(author["path"])) != author["sha256"] or not path_absent(Path(candidate["path"]))
                         or not identity_matches(retained[candidate["file"]], True)):
                     raise ValueError("移除前授权、来源路径或保留原件发生变化")
+                staged = staged_file(directory, index, candidate)
+                if status == "核心待补":
+                    single_data_stream(Path(staged["path"]))
+                    single_data_stream(Path(retained[candidate["file"]]["path"]))
                 current.update(state="removing", delete_submitted=index)
                 put(receipt, current)
-                staged = staged_file(directory, index, candidate)
                 remove_exact_windows_file(staged)
                 if not path_absent(Path(staged["path"])):
                     raise ValueError("移除后的文件状态不明，先对账")

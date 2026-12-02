@@ -1,8 +1,6 @@
 """Retire a separate native allocation with a verified exact-byte custody link."""
 
 import argparse
-import ctypes
-from ctypes import wintypes
 from contextlib import ExitStack
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -17,7 +15,7 @@ from independent_facts import configured_reviewer
 from native_equivalence import run
 from preservation import proved_file, require_original_mp4_audio, utc_now, workspace_path
 from preservation_delivery import (approved_decision, digest_json, identity_matches, locked_windows_candidate,
-                                   move_exact_windows_file, path_absent, remove_exact_windows_file)
+                                   move_exact_windows_file, path_absent, remove_exact_windows_file, single_data_stream)
 from project import CourseProject, file_lock, local_child, put, read, sha
 from retire_originals import FIELDS, basis, reader
 from storage_inventory import open_facts
@@ -26,33 +24,6 @@ from storage_inventory import open_facts
 METHOD = "staged_native_exact_custody_link"
 RECEIPTS = "_exchange/codex/cleanup/native-dedup"
 REVIEW_POSITIONS = ("开头", "中段", "结尾")
-
-
-def single_data_stream(path):
-    if os.name != "nt":
-        raise ValueError("只支持 Windows 上可验证的同卷原件硬链接")
-
-    class StreamData(ctypes.Structure):
-        _fields_ = [("size", ctypes.c_longlong), ("name", wintypes.WCHAR * 296)]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.FindFirstStreamW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(StreamData), wintypes.DWORD)
-    kernel.FindFirstStreamW.restype = wintypes.HANDLE
-    kernel.FindNextStreamW.argtypes = (wintypes.HANDLE, ctypes.POINTER(StreamData))
-    kernel.FindNextStreamW.restype = wintypes.BOOL
-    kernel.FindClose.argtypes = (wintypes.HANDLE,)
-    kernel.FindClose.restype = wintypes.BOOL
-    stream = StreamData()
-    handle = kernel.FindFirstStreamW(str(path), 0, ctypes.byref(stream), 0)
-    if handle == wintypes.HANDLE(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        if stream.name != "::$DATA" or kernel.FindNextStreamW(handle, ctypes.byref(stream)):
-            raise ValueError("原件存在另行保存的数据流，须留存原件")
-        if ctypes.get_last_error() != 38:  # ERROR_HANDLE_EOF
-            raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        kernel.FindClose(handle)
 
 
 def review_timing(path):

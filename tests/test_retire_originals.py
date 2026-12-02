@@ -14,12 +14,15 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "_tools/course_production"
 with patch.object(sys, "path", [str(TOOLS), *sys.path]):
     import native_dedup
+    import preservation_delivery
     import retire_originals as retirement
+    import scope_review
     from preservation import file_identity, proved_file
     from project import CourseProject, inventory_files, local_child, put, read, sha
 
 
 OBSIDIAN = os.environ.get("WORLDANALYSIS_TEST_OBSIDIAN")
+RETIREMENT_BASIS = retirement.basis
 
 
 @unittest.skipUnless(os.name == "nt", "Windows exact-handle file operations")
@@ -114,6 +117,67 @@ class RetireOriginalsTest(unittest.TestCase):
         self.entry.write_text(f"[尚需原片](<../原始资料/{self.name.replace('#', '%23')}>)", "utf-8")
         with self.assertRaisesRegex(ValueError, "仍引用"):
             retirement.plan(self.workspace, self.selection)
+
+    def test_signed_received_scope_only_supports_the_detached_reading_copy(self):
+        body = self.entry.read_bytes().decode("utf-8")
+        parent = sha(self.entry)
+        ledger = self.package / ".course/ledger"
+        preserving = ledger / "preservation" / parent
+        put(ledger / "publications" / f"{parent}.json", {"body": body})
+        put(ledger / "intake.json", self.intake)
+        put(self.package / ".course/project.json", {"origin": str(self.origin)})
+        for name in (retirement.INSTALL, retirement.FORMAL_READER, retirement.MANIFEST):
+            put(preserving / name, {"fixture": True})
+        signed = {**self.row, "id": "synthetic-only", "sequence": 1, "name": self.origin.name,
+                  "status": "已分析（核心待补）", "package": str(self.package),
+                  "publication": {"entry": str(self.entry), "sha256": parent}}
+        put(self.batch, {"vault": str(self.vault), "source": str(self.origin.parent), "projects": [signed]})
+        reading = {**self.selection, "copies": [{"file": self.name, "role": "reading_vault"}]}
+        other_vault = self.workspace / "另一登记阅读库"
+        other_vault.mkdir()
+        with (patch.object(retirement, "basis", wraps=RETIREMENT_BASIS),
+              patch.object(retirement, "checkout_entry", return_value=({"sha256": parent}, self.vault, self.entry)),
+              patch.object(retirement, "installed_derivative", return_value=True),
+              patch.object(retirement, "course_from_manifest", return_value=self.manifest),
+              patch.object(retirement, "check_parent_evidence"),
+              patch.object(retirement, "check_reader"),
+              patch.object(retirement, "registered_batches", return_value=[(None, None, None, None, other_vault)]),
+              patch.object(scope_review, "publication_scope", return_value={"scope_status": "核心待补"}) as scope):
+            preview = retirement.plan(self.workspace, reading)
+            self.assertEqual([str(self.reader_copy)], [row["path"] for row in preview["scope"]["candidates"]])
+            self.assertEqual([str(self.canonical)], [row["path"] for row in preview["scope"]["retained_originals"]])
+            frozen = preview["scope"]
+            decision = self.approve_fixture(frozen)
+            self.assertEqual("staged", retirement.operate(self.workspace, frozen, "stage", decision)["state"])
+            where = retirement.operate(self.workspace, frozen, "status")
+            self.assertEqual(["staged"], where["locations"])
+            self.assertTrue(self.source.is_file() and self.canonical.is_file())
+            self.assertEqual("restored", retirement.operate(self.workspace, frozen, "restore")["state"])
+            with self.assertRaisesRegex(ValueError, "需要完整验收"):
+                retirement.plan(self.workspace, self.selection)
+            with self.assertRaisesRegex(ValueError, "保留原件"):
+                preservation_delivery.require_cleanup_coverage(self.package, parent)
+            with self.assertRaisesRegex(ValueError, "需要完整验收"):
+                native_dedup.custody_scope(self.workspace, {**reading, "file": self.name})
+            read_path = self.reader_copy.as_posix().replace("#", "%23")
+            other_note = other_vault / "引用.md"
+            other_note.write_text(f"[原片](<{read_path}>)", "utf-8")
+            with self.assertRaisesRegex(ValueError, "仍引用"):
+                retirement.plan(self.workspace, reading)
+            other_note.write_text("# 无引用\n", "utf-8")
+            reader_note = self.entry.with_name("引用.md")
+            reader_note.write_text(f"[原片](<../原始资料/{self.name.replace('#', '%23')}>)", "utf-8")
+            with self.assertRaisesRegex(ValueError, "仍引用"):
+                retirement.plan(self.workspace, reading)
+            reader_note.write_text("# 无引用\n", "utf-8")
+            Path(f"{self.reader_copy}:test_extra_data").write_bytes(b"keep the extra stream")
+            with self.assertRaisesRegex(ValueError, "另行保存的数据流"):
+                retirement.plan(self.workspace, reading)
+            Path(f"{self.reader_copy}:test_extra_data").unlink()
+            scope.return_value = {"scope_status": None}
+            with self.assertRaisesRegex(ValueError, "保留原件"):
+                retirement.plan(self.workspace, reading)
+        self.assertTrue(all(path.is_file() for path in (self.reader_copy, self.source, self.canonical)))
 
     def test_interrupted_final_removal_keeps_unknown_effect_out_of_handoff(self):
         scope = retirement.plan(self.workspace, self.selection)["scope"]
