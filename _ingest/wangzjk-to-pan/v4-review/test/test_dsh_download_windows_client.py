@@ -374,6 +374,91 @@ class WindowsFolderDownloadTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '文件数量或字节数'):
             verify_completed_staging_amount(observation, 2, 124802)
 
+    def folder_observers(self, state, method):
+        target = self.root / self.staging
+        task = {'staging_folder': self.staging}
+        attempt = {'client_identity': self.client, 'reserved_at': self.stamp(850)}
+        self.enterContext(patch.object(desktop, 'PROJECT', self.root))
+        self.enterContext(patch.object(desktop, 'transfer_policy', return_value=SimpleNamespace()))
+        self.enterContext(patch.object(desktop, 'official_folder_attempt',
+                                      return_value=(task, self.auth, attempt, self.auth_ref, self.attempt_ref)))
+        client = self.enterContext(patch('dsh_baidu_client_download.windows_client', return_value=self.client))
+        explicit = self.enterContext(patch('dsh_baidu_client_download.client_transfer_observation', return_value={
+            'state': state, 'path': str(target), 'progress_percent': 100 if state == 'complete' else 45}))
+        completed = self.enterContext(patch('dsh_baidu_client_download.signed_completed_transfer_observation', return_value={
+            'state': 'complete', 'path': str(target), 'progress_percent': 100,
+            'evidence': {'method': method, 'staging_files': 2, 'staging_bytes': 124801, 'displayed_size': '121.88 KB',
+                         'staging_created_at': self.stamp(800), 'client_row_time': self.stamp(3)}}))
+        return client, explicit, completed
+
+    def observe_explicit(self, row='row'):
+        return desktop.observe_download_folder(self.task, 'pane', row, 'state', 'path')
+
+    def observe_completed(self, background_only=False):
+        return desktop.observe_download_folder(self.task, None, None, None, None,
+                                               completed_row=True, background_only=background_only)
+
+    def test_signed_background_completion_carries_the_explicit_running_operation(self):
+        _, _, completed = self.folder_observers('running', 'signed_client_accessible_completed_row')
+        earlier = self.observe_explicit()
+        finished = self.observe_completed(background_only=True)
+        self.assertEqual(finished['operation_id'], earlier['operation_id'])
+        self.assertEqual(finished['state'], 'complete')
+        self.assertEqual(self.observe_completed(background_only=True), finished)
+        completed.assert_called_with(self.client, self.root / self.staging, self.stamp(850), allow_visible_fallback=False)
+        self.assertEqual(len(list((self.root / OBSERVATIONS).glob('*.json'))), 2)
+
+        def observed(result):
+            return desktop.read_json(self.root / result['observation_ref']['path'])
+
+        self.assertEqual(observed(finished)['started_at'], observed(earlier)['started_at'])
+        self.assertEqual(observed(finished)['observation_evidence']['method'], 'signed_client_accessible_completed_row')
+        verify_completed_staging_amount(observed(finished), 2, 124801)
+        completed.return_value['evidence'] = {**completed.return_value['evidence'], 'staging_bytes': 124802}
+        with self.assertRaisesRegex(ValueError, '完成回证已有变化'):
+            self.observe_completed(background_only=True)
+        self.assertEqual(len(list((self.root / OBSERVATIONS).glob('*.json'))), 2)
+
+    def test_signed_visual_completion_carries_the_explicit_paused_operation(self):
+        _, _, completed = self.folder_observers('paused', 'signed_client_completed_row')
+        earlier = self.observe_explicit()
+        finished = self.observe_completed()
+        self.assertEqual(finished['operation_id'], earlier['operation_id'])
+        self.assertEqual(finished['state'], 'complete')
+        completed.assert_called_once_with(self.client, self.root / self.staging, self.stamp(850))
+
+    def test_unknown_or_different_explicit_row_does_not_rebind(self):
+        self.folder_observers('unknown', 'signed_client_accessible_completed_row')
+        self.observe_explicit()
+        with self.assertRaisesRegex(ValueError, '不同传输行'):
+            self.observe_explicit(row='unrelated')
+        with self.assertRaisesRegex(ValueError, '不同传输行'):
+            self.observe_completed(background_only=True)
+        self.assertEqual(len(list((self.root / OBSERVATIONS).glob('*.json'))), 1)
+
+    def test_unqualified_completion_or_changed_client_or_path_leaves_original_observation(self):
+        client, _, completed = self.folder_observers('running', 'signed_client_completed_row')
+        self.observe_explicit()
+        with self.assertRaisesRegex(ValueError, '不同传输行'):
+            self.observe_completed(background_only=True)
+        completed.return_value['path'] = str(self.root / self.staging / '另一项')
+        with self.assertRaisesRegex(ValueError, '实际落盘位置与预留目标不同'):
+            self.observe_completed()
+        client.return_value = {**self.client, 'binary_sha256': '8' * 64}
+        with self.assertRaisesRegex(ValueError, '官方客户端已换版本'):
+            self.observe_completed()
+        self.assertEqual(len(list((self.root / OBSERVATIONS).glob('*.json'))), 1)
+
+    def test_previous_terminal_row_does_not_rebind_or_downgrade(self):
+        _, explicit, _ = self.folder_observers('complete', 'signed_client_accessible_completed_row')
+        self.observe_explicit()
+        with self.assertRaisesRegex(ValueError, '不同传输行'):
+            self.observe_completed(background_only=True)
+        explicit.return_value = {**explicit.return_value, 'state': 'running', 'progress_percent': 45}
+        with self.assertRaisesRegex(ValueError, '已有完成回证'):
+            self.observe_explicit()
+        self.assertEqual(len(list((self.root / OBSERVATIONS).glob('*.json'))), 1)
+
     @unittest.skipUnless(sys.platform == 'win32', 'native desktop check is a Windows API')
     def test_completed_screen_fallback_refuses_secure_or_unavailable_input_desktop(self):
         for handle in (0, 100):

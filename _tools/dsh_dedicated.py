@@ -2097,6 +2097,11 @@ def download_folder_space(task_id):
             'action': 'pause_original_and_reconcile' if space['state'] == 'disk_full' else 'watch_existing_only'}
 
 
+def download_observation_result(path, record):
+    reference = {'path': path.relative_to(PROJECT).as_posix(), 'sha256': digest(path)}
+    return {key: record[key] for key in ('state', 'operation_id', 'progress_percent', 'observed_at')} | {'observation_ref': reference}
+
+
 def observe_download_folder(task_id, pane, row, state, local_path, progress_id=None, file=None, *,
                             visible_row=False, completed_row=False, background_only=False):
     from dsh_baidu_client_download import (
@@ -2140,12 +2145,19 @@ def observe_download_folder(task_id, pane, row, state, local_path, progress_id=N
     if not isinstance(pane_result['path'], str) or Path(pane_result['path']) != expected:
         raise ValueError('本机传输行的实际落盘位置与预留目标不同')
     records = project_directory(PROJECT / OBSERVATIONS)
-    folder_rows = []
-    for old in sorted(records.glob(f'{task_id}-*.json')):
+    prior_path, prior = None, None
+    for old in reversed(sorted(records.glob(f'{task_id}-*.json'))):
         value = read_json(old)
         if value.get('scope') == 'whole_project_folder' and value.get('attempt_ref') == attempt_ref:
-            folder_rows.append(value)
-    prior = folder_rows[-1] if folder_rows else None
+            prior_path, prior = old, value
+            break
+    if prior and (prior.get('schema_version') != 1
+                  or prior.get('record_type') != 'official_client_transfer_observation'
+                  or prior.get('task_id') != task_id or prior.get('staging_folder') != task['staging_folder']
+                  or not isinstance(prior.get('operation_id'), str)
+                  or not re.fullmatch(r'client-[a-f0-9]{40}', prior['operation_id'])
+                  or not same_binary(client, prior.get('client_identity'))):
+        raise ValueError('既有传输观察与原下载任务或客户端不同，须先核对')
     now = datetime.now(timezone.utc).isoformat()
     if file is not None:
         if prior is None:
@@ -2154,8 +2166,25 @@ def observe_download_folder(task_id, pane, row, state, local_path, progress_id=N
         started, changed = prior['started_at'], prior['progress_changed_at']
     else:
         operation_id = 'client-' + hashlib.sha256((attempt_ref['sha256'] + '\0' + row_identity).encode()).hexdigest()[:40]
+        signed_methods = ('signed_client_accessible_completed_row', 'signed_client_completed_row')
+        evidence = pane_result.get('evidence') or {}
+        signed_completion = (completed_row and pane_result['state'] == 'complete' and pane_result['progress_percent'] == 100
+                             and evidence.get('method') in (signed_methods[:1] if background_only else signed_methods))
+        if prior and prior['state'] == 'complete':
+            if pane_result['state'] != 'complete':
+                raise ValueError('同一原下载已有完成回证，须沿原结果核对')
+            prior_evidence = prior.get('observation_evidence') or {}
+            if signed_completion and prior_evidence.get('method') in signed_methods:
+                proof_fields = ('staging_files', 'staging_bytes', 'staging_created_at', 'client_row_time')
+                if all(key in prior_evidence and prior_evidence[key] == evidence.get(key) for key in proof_fields):
+                    return download_observation_result(prior_path, prior)
+                raise ValueError('同一原下载的完成回证已有变化，须先核对')
         if prior and prior['operation_id'] != operation_id:
-            raise ValueError('客户端出现不同传输行，请核对原下载任务，不创建新操作')
+            # Explicit UIA identifiers and a signed completion use different keys.
+            # Only an already verified completion of this attempt's frozen path may join the former.
+            if not signed_completion or prior['state'] not in ('running', 'paused'):
+                raise ValueError('客户端出现不同传输行，请核对原下载任务，不创建新操作')
+            operation_id = prior['operation_id']
         started = prior['started_at'] if prior else now
         unchanged = (prior and all(prior.get(key) == pane_result[key] for key in ('state', 'progress_percent')))
         changed = prior['progress_changed_at'] if unchanged else now
@@ -2167,8 +2196,7 @@ def observe_download_folder(task_id, pane, row, state, local_path, progress_id=N
               'observed_at': now, 'started_at': started, 'progress_changed_at': changed, 'client_identity': client}
     path = records / f'{task_id}-{datetime.now(timezone.utc):%Y%m%d%H%M%S%f}-{uuid4().hex[:8]}.json'
     create_record(path, record)
-    reference = {'path': path.relative_to(PROJECT).as_posix(), 'sha256': digest(path)}
-    return {key: record[key] for key in ('state', 'operation_id', 'progress_percent', 'observed_at')} | {'observation_ref': reference}
+    return download_observation_result(path, record)
 
 
 def receive_download_folder(task_id, observation_id, closed_ids):
