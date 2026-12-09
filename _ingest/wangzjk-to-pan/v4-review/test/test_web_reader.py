@@ -93,6 +93,37 @@ class WebReaderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_edition(local, self.root, self.edition.book)
 
+    def test_folded_original_appendix_preserves_escaped_names_and_approved_companion(self):
+        source = ("# 正文\n\n> [!info]- 原课与配套资料\n>\n"
+                  r"> - 第25讲 · [\[25\]--讲解.mp4](../%E5%8E%9F%E5%A7%8B%E8%B5%84%E6%96%99/%5B25%5D.mp4)" "\n>\n"
+                  "> ### 配套资料\n> [练习](../配套资料/练习.md)\n\n## 后续正文\n")
+        blocks = markdown_blocks(self.edition, source)
+        self.assertEqual([b['kind'] for b in blocks], ['heading', 'callout', 'heading'])
+        appendix = blocks[1]
+        self.assertTrue(appendix['collapsed'])
+        self.assertEqual(appendix['source_block_count'], 6)
+        self.assertEqual(appendix['title'], [{'kind': 'text', 'text': '原课与配套资料'}])
+        original = appendix['blocks'][0]['items'][0][1]
+        self.assertEqual(original, {'kind': 'desktop_only', 'text': '[25]--讲解.mp4'})
+        companion = appendix['blocks'][2]['parts'][0]
+        self.assertEqual(companion['kind'], 'companion')
+        self.assertEqual(companion['target'], self.digest(self.asset_name.encode('utf-8')))
+        self.assertNotIn('%E5%', str(blocks))
+        self.assertNotIn(r'\[25\]', str(blocks))
+
+    def test_code_stays_literal_open_callouts_and_deep_quotes_are_bounded(self):
+        source = '```text\n> [!info]- 字面示例\n```\n> [!note]+ 使用提示\n> **保持条件**\n'
+        blocks = markdown_blocks(self.edition, source)
+        self.assertEqual(blocks[0], {'kind': 'code_block', 'text': '> [!info]- 字面示例'})
+        self.assertFalse(blocks[1]['collapsed'])
+        self.assertEqual(blocks[1]['blocks'][0]['parts'][0], {'kind': 'strong', 'text': '保持条件'})
+        deep = '\n'.join('> ' * level + '[!info]- 说明' for level in range(1, 81))
+        count, tree = 0, markdown_blocks(self.edition, deep)
+        while tree and tree[0]['kind'] == 'callout':
+            count += 1
+            tree = tree[0]['blocks']
+        self.assertEqual(count, 8)
+
     def test_preserved_web_edition_requires_same_batch_and_formal_child_receipt_and_matching_assets(self):
         def save(path, data):
             path.parent.mkdir(parents=True, exist_ok=True)

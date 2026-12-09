@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
 import re
+import string
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from course_completion import checked_file
@@ -18,8 +19,11 @@ HEADING = re.compile(r"^(#{1,6})[ \t]+(.+)$")
 LIST_ITEM = re.compile(r"^[ \t]*(?P<bullet>[-+*]|[0-9]+[.)])[ \t]+(?P<text>.+)$")
 FENCE = re.compile(r"^[ \t]*([\x60~]{3,})[ \t]*([^\x60~\s]*)[ \t]*$")
 TABLE_DIVIDER = re.compile(r":?-{3,}:?\Z")
+CALLOUT = re.compile(r"^>[ \t]*\[![A-Za-z][\w-]*\]([-+])[ \t]*(.*)$")
+QUOTED_LINE = re.compile(r"^[ \t]*>[ \t]?(.*)$")
+LABEL_ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
 INLINE = re.compile(
-    r"(?P<image>!?)\[(?P<label>[^\]\r\n]*)\]\((?P<target><[^<>\n]+>|[^)\n]+)\)"
+    r"(?P<image>!?)\[(?P<label>(?:\\[^\r\n]|[^\]\\\r\n])*)\]\((?P<target><[^<>\n]+>|[^)\n]+)\)"
     r"|\x60(?P<code>[^\x60\n]+)\x60|\*\*(?P<strong>[^*\n]+)\*\*"
 )
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -208,7 +212,7 @@ def inline(edition, text, *, from_companion=False):
                 kind = "link"
             if token["image"] and kind not in ("image", "desktop_only"):
                 kind, target = "text", None
-            item = {"kind": kind, "text": label}
+            item = {"kind": kind, "text": LABEL_ESCAPE.sub(r"\1", label)}
             if target is not None:
                 item["target"] = target
             result.append(item)
@@ -222,7 +226,7 @@ def inline(edition, text, *, from_companion=False):
     return result
 
 
-def markdown_blocks(edition, markdown, *, from_companion=False):
+def markdown_blocks(edition, markdown, *, from_companion=False, _callout_depth=0):
     lines = markdown.splitlines()
     if lines and lines[0] == "---":
         try:
@@ -250,7 +254,10 @@ def markdown_blocks(edition, markdown, *, from_companion=False):
             blocks.extend({"kind": "paragraph", "parts": text(" | ".join(row))} for row in table)
         table.clear()
 
-    for raw in lines:
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        index += 1
         marker = FENCE.fullmatch(raw)
         if fence:
             if marker and marker[1].startswith(fence) and not marker[2]:
@@ -273,6 +280,25 @@ def markdown_blocks(edition, markdown, *, from_companion=False):
                 in_comment = True
                 break
         line = raw.strip()
+        callout = CALLOUT.fullmatch(line)
+        if callout and _callout_depth < 8:
+            finish_paragraph()
+            finish_table()
+            begin = index - 1
+            quoted = []
+            while index < len(lines) and (child := QUOTED_LINE.fullmatch(lines[index])):
+                quoted.append(child[1])
+                index += 1
+            # Keep the old flat quote count so same-edition reading anchors do not shift.
+            legacy_count = len(markdown_blocks(edition, "\n".join(lines[begin:index]),
+                                              from_companion=from_companion, _callout_depth=8))
+            blocks.append({"kind": "callout", "title": text(callout[2] or "补充说明"),
+                           "collapsed": callout[1] == "-",
+                           "source_block_count": legacy_count,
+                           "blocks": markdown_blocks(edition, "\n".join(quoted),
+                                                     from_companion=from_companion,
+                                                     _callout_depth=_callout_depth + 1)})
+            continue
         if line.startswith("|") and line.endswith("|") and len(line) >= 3:
             finish_paragraph()
             table.append([cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line[1:-1])])

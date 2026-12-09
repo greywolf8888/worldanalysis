@@ -544,15 +544,15 @@ function drawWebBook(container,report,book){
  const outline=el('nav',null,'article-outline');
  outline.setAttribute('aria-label','教材目录');
  const fill=(node,parts)=>{textbookInline(node,parts,book,edition);return node;};
- for(const block of report.blocks){
+ let rootBlockIndex=0;
+ const appendBlocks=(parent,blocks,depth=0)=>{for(const block of blocks){
   if(!block||typeof block!=='object')continue;
   let node;
   if(block.kind==='heading'){
    const level=Math.max(2,Math.min(6,Number(block.level)+1||2));
    node=fill(el('h'+level,null),block.parts);
-   node.id='textbook-section-'+lecture.children.length;
-   node.tabIndex=-1;
-   if(level<=4){
+   if(depth===0){node.id='textbook-section-'+rootBlockIndex;node.tabIndex=-1;}
+   if(level<=4&&depth===0){
     const anchor=el('a',null);fill(anchor,(block.parts||[]).map(part=>({...part,kind:'text'})));
     anchor.href='#'+node.id;
     anchor.addEventListener('click',event=>{event.preventDefault();node.focus();});
@@ -579,11 +579,20 @@ function drawWebBook(container,report,book){
    }
    table.append(head,body);node.append(table);
    node.tabIndex=0;node.setAttribute('aria-label','可横向滚动的教材表格');
+  }else if(block.kind==='callout'&&Array.isArray(block.blocks)&&depth<8){
+   node=el('details',null,'textbook-callout');
+   node.open=block.collapsed!==true;
+   node.append(fill(el('summary',null),block.title));
+   appendBlocks(node,block.blocks,depth+1);
   }else if(['paragraph','quote'].includes(block.kind)){
    node=fill(el(block.kind==='quote'?'blockquote':'p',null),block.parts);
   }
-  if(node)lecture.append(node);
- }
+  if(node){
+   parent.append(node);
+   if(depth===0)rootBlockIndex+=block.kind==='callout'&&Number.isSafeInteger(block.source_block_count)&&block.source_block_count>0?block.source_block_count:1;
+  }
+ }};
+ appendBlocks(lecture,report.blocks);
  if(outline.children.length)lecture.prepend(outline);
  container.append(lecture);
  return lecture;

@@ -22,6 +22,7 @@ function harness(api, extra = {}) {
       this.classList = {add: key => classes.add(key), remove: key => classes.delete(key), contains: key => classes.has(key)};
     }
     append(...children) { this.children.push(...children); }
+    prepend(...children) { this.children.unshift(...children); }
     replaceChildren(...children) { this.children = children; }
     remove() {}
     querySelectorAll(selector) {
@@ -41,7 +42,7 @@ function harness(api, extra = {}) {
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
   const document = Object.assign(new EventTarget(), {hidden: false, getElementById: () => null});
-  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
+  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable,drawWebBook})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
     location: {pathname: '/', search: '', origin:'http://127.0.0.1:8772'}, history: {replaceState(){}}, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {},
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
@@ -63,6 +64,32 @@ const delivered = (overrides = {}) => ({
 });
 
 function texts(node) { return flatten(node).map(item => item.textContent); }
+
+test('folded source appendices preserve content, initial disclosure state and main reading anchors', () => {
+  const {view,el}=harness();
+  const text=value=>[{kind:'text',text:value}];
+  const box=el('div');
+  const lecture=view.drawWebBook(box,{edition_sha256:'b'.repeat(64),blocks:[
+    {kind:'heading',level:1,parts:text('正文')},
+    {kind:'paragraph',parts:text('学习步骤')},
+    {kind:'callout',title:text('原课与配套资料'),collapsed:true,source_block_count:6,blocks:[
+      {kind:'heading',level:3,parts:text('原片')},
+      {kind:'list',ordered:false,items:[[{kind:'desktop_only',text:'[25]--讲解.mp4'}]]},
+      {kind:'code_block',text:'> 字面示例'},
+    ]},
+    {kind:'heading',level:2,parts:text('后续正文')},
+    {kind:'callout',title:text('使用提示'),collapsed:false,blocks:[{kind:'paragraph',parts:text('条件仍可读')}]},
+  ]},'a'.repeat(64));
+  const all=flatten(lecture),details=all.filter(n=>n.tag==='details');
+  assert.equal(details.length,2);
+  assert.equal(details[0].open,false);
+  assert.equal(details[1].open,true);
+  assert.equal(details[0].children[0].tag,'summary');
+  assert.ok(texts(details[0]).includes('[25]--讲解.mp4（在 Obsidian 使用）'));
+  assert.ok(texts(details[0]).includes('> 字面示例'));
+  assert.deepEqual(all.filter(n=>n.id).map(n=>n.id),['textbook-section-0','textbook-section-8']);
+  assert.equal(all.find(n=>n.tag==='nav').children.length,2);
+});
 
 test('playbook comparison labels follow source identity when chronology reverses the pair', () => {
   const {el} = harness();
