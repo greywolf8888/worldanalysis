@@ -560,7 +560,7 @@ function showPaths(data, selectedVersion, inputValues = {}) {
     const input = element('input');
     input.name = key;
     input.maxLength = 520;
-    input.placeholder = kind === 'cloud' ? '/apps/…' : '项目内目录';
+    input.placeholder = kind === 'cloud' ? '网盘完整目录' : '项目内目录';
     input.value = inputValues[key] || '';
     field.append(input);
     return field;

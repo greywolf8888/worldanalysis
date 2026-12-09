@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import {readFile} from 'node:fs/promises';
 import {capacityFact,captureCapacityDOM,createCapacityInspector} from '../capacity-ui.mjs';
 import {evaluateCapacity,MIN_FREE_BYTES} from '../capacity-guard.mjs';
-import {currentAccountDOM,proveCurrentAccountTab} from '../current-account-ui.mjs';
+import {currentAccountDOM,isPrivateTarget,proveCurrentAccountTab} from '../current-account-ui.mjs';
+import {configuredQuickUi,validCloudTarget} from '../browser-runtime-config.mjs';
 const NOW=Date.parse('2026-11-17T01:00:00.000Z');
 const legacySettings=Object.freeze({targetRoot:'/apps/Synthetic/Inbox',legacyAccountLabel:'synthetic account label'});
+const quickUiSource=await readFile(new URL('../quick-ui.js',import.meta.url),'utf8');
 test('late capacity reads the bound fresh account document without source navigation or retimestamping',async()=>{
  let clock=NOW,calls=[],currentDoc=String(NOW+30000);const binding={panTab:'p',siteTab:'s',accountTab:'a',browserSession:'owned'};
  const tools={read:async()=>({totalLines:1,lines:[{text:JSON.stringify(binding)}]}),dsh_browser_session:async()=>({session:'owned',tabs:[{id:'p',url:'https://pan.baidu.com/s/test',active:true},{id:'s',url:'https://www.wangzjk.com/page/1'},{id:'a',url:'https://pan.baidu.com/disk/main'}]}),dsh_browser_switch_tab:async({tabId})=>{calls.push(tabId);return {switched:true}},dsh_browser_do:async()=>({ok:true}),dsh_browser_execute:async({script})=>({ok:true,value:JSON.stringify(script.includes('document_started_at')?raw({observed_at:new Date(clock).toISOString(),document_id:currentDoc,document_started_at:new Date(Number(currentDoc)).toISOString(),directory:'/target'}):raw())})};
@@ -40,8 +43,8 @@ for(const [label,offset,allowed]of [['bounded renderer skew',1,true],['unbounded
  const f=await createCapacityInspector(tools,{now:()=>NOW,legacySettings})({stage:'before_prepare',article_id:'a'});assert.equal(!!f,allowed);if(allowed){assert.equal(f.observed_at,new Date(NOW).toISOString());assert.equal(f.browser_observed_at,new Date(NOW+offset).toISOString());assert.equal(evaluateCapacity(f,{now:NOW}).allow,true)}
 });
 
-test('selected current account on a configured parent requires its active official tab and yields a conservative quota bound',async()=>{
- const request='transfer-'+'c'.repeat(40),target='/apps/SYNTHETIC/收件';
+for(const target of ['/apps/SYNTHETIC/收件','/Worldanalysis'])test('selected current account requires its bound official tab and conservative quota at '+target,async()=>{
+ const request='transfer-'+'c'.repeat(40);
  const binding={browserSession:'browser:10000000-1000-4000-8000-100000000000',accountTab:'tab:10000000-2000-4000-8000-100000000000',panTab:'pan'};
  const selection={browserSession:binding.browserSession,accountTab:binding.accountTab,target,
   selectionRef:{path:`_exchange/control/decisions/${request}-current-account.json`,sha256:'1'.repeat(64)},
@@ -71,4 +74,17 @@ test('selected current account on a configured parent requires its active offici
   performance:{timeOrigin:NOW},getComputedStyle:()=>({visibility:'visible'})});
  assert.equal(accountDOM('我的网盘').loggedIn,true);
  assert.equal(accountDOM('安全验证').loggedIn,false);
+});
+
+test('the exact current root works without widening legacy configuration or accepting lookalike destinations',()=>{
+ assert.equal(isPrivateTarget('/Worldanalysis'),true);
+ assert.equal(validCloudTarget('/Worldanalysis'),false);
+ const window={};
+ const installed=vm.runInNewContext(configuredQuickUi(quickUiSource,'/Worldanalysis'),{window,location:{hostname:'pan.baidu.com'}});
+ assert.equal(installed.installed,true);assert.equal(installed.final_submit,false);
+ assert.equal(window.wzQuickPage.targetRoot,'/Worldanalysis');assert.equal(window.wzQuickPage.account(),false);
+ for(const value of ['/Worldanalysis/child','/Worldanalysis/','/worldanalysis',' /Worldanalysis','/Worldanalysis%2fchild','/Worldanalysis\\child',null]){
+  assert.equal(isPrivateTarget(value),false);
+  assert.throws(()=>configuredQuickUi('({})',value),/PINNED_CLOUD_TARGET_REQUIRED/);
+ }
 });

@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
 from course_companions import COMPANIONS, image_outputs, verify_published_companions
+from independent_facts import receipt_path as independent_receipt_path
 from project import ENTRY, copy_file, local_child, put, read, sha, write
 from reader_review import markdown_segments
 
@@ -302,7 +303,9 @@ def signed_parent(package, workspace, reviewer):
             or record["outputs"][ENTRY.as_posix()] != digest):
         raise ValueError("正式教材与已签收的出版或日常交付存在差异")
     independent_proof = record["review"]["independent_fact_review"]
-    review_path = workspace_path(workspace, independent_proof["receipt_path"])
+    receipt = (independent_proof["receipt_path"] if "receipt_path" in independent_proof
+               else independent_receipt_path(body, record["review"]))
+    review_path = workspace_path(workspace, receipt)
     review = read(review_path)
     names = ("body_sha256", "scope_sha256", "facts_sha256", "reviewer", "decision")
     if (any(review[k] != independent_proof[k] for k in names)

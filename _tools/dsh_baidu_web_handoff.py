@@ -130,7 +130,7 @@ def registered_baidu_browser_handoff():
             'running_client_pinned': install['running_client_pinned']}
 
 
-def focus_official_download_client(*, owned_window=None):
+def focus_official_download_client(*, owned_window=None, settings_window=None):
     """Expose the signed client on the interactive desktop without opening a transfer."""
     import ctypes
     from ctypes import wintypes
@@ -146,7 +146,10 @@ def focus_official_download_client(*, owned_window=None):
     user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     client = windows_client()
     root = int(client['window'])
-    window = root if owned_window is None else owned_window
+    if owned_window is not None and settings_window is not None:
+        raise ValueError('请选择一个官方客户端窗口')
+    specified = settings_window if settings_window is not None else owned_window
+    window = root if specified is None else specified
     verified_pids = {client['pid']}
 
     def signed_renderer(pid):
@@ -180,6 +183,9 @@ def focus_official_download_client(*, owned_window=None):
         if not handle or not win32gui.IsWindow(handle):
             return False
         pid = win32process.GetWindowThreadProcessId(handle)[1]
+        if settings_window is not None:
+            return (handle == settings_window and handle != root and pid == client['pid']
+                    and win32gui.IsWindowVisible(handle) and win32gui.GetWindowText(handle).strip() == '设置')
         if owned_window == handle and pid == client['pid'] and win32gui.IsWindowVisible(handle):
             window_class = win32gui.GetClassName(handle)
             title = win32gui.GetWindowText(handle).strip()
@@ -199,7 +205,7 @@ def focus_official_download_client(*, owned_window=None):
 
     def active_window():
         active = win32gui.GetForegroundWindow()
-        if belongs_to_client(active) and (owned_window is None or active == window):
+        if belongs_to_client(active) and (specified is None or active == window):
             return str(active)
         return None
 

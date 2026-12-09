@@ -15,6 +15,9 @@ const FAST_PATH = '_ingest/wangzjk-to-pan/fast-agent.mjs';
 const SOURCE_UI_PATH = '_ingest/wangzjk-to-pan/v4-source-ui.mjs';
 const ROOT_PREFLIGHT_STOP = 'LIVE_PROJECT_FOLDER_CAPACITY_OR_ROOT_CHANGED';
 const ORIGINAL_BROWSER_STOP = 'ORIGINAL_BOUND_BROWSER_REQUIRED';
+const SCOPE_CONTRACT_STOP = 'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED';
+const JOURNAL_TARGET_STOP = 'JOURNAL_TARGET_REFUSED_BEFORE_CLAIM';
+const EXPIRED_SCOPE_STOP = 'FRESH_SCOPE_EXPIRED_BEFORE_CLAIM';
 const NO_REPLAY = 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY';
 const ENGINE_FILES = ['browser-pan.js', 'quick-ui.js', 'pan-receipt-observer.js']
   .map(name => `_ingest/wangzjk-to-pan/${name}`);
@@ -67,7 +70,177 @@ async function absent(path) {
   }
 }
 
-async function automaticBatchPreflight(root, task, taskRef, session, browser, acceptance, primary, publishedPlan) {
+async function scopeContractRefresh(root, task, taskRef, session, browser, routeRef, acceptance, primary, requestId, clock) {
+  const inputs = task.inputs;
+  const intentRecord = await record(root, `_exchange/control/decisions/${task.task_id}-bootstrap-refresh.json`);
+  const intent = intentRecord.value;
+  const prefix = '_exchange/control/tasks/';
+  const refreshId = /^_exchange\/control\/tasks\/(transfer-[a-f0-9]{40}-scope-[a-f0-9]{24})\.json$/
+    .exec(intent.refresh_task_ref?.path ?? '')?.[1];
+  requireFact(intent.record_type === 'native_bootstrap_refresh' && intent.reason === SCOPE_CONTRACT_STOP
+    && intent.producer === 'codex-control' && intent.execution_allowed === false
+    && sameRef(intent.task_ref, taskRef) && sameRef(intent.stop_ref, primary.ref)
+    && sameRef(intent.route_ref, routeRef) && sameRef(intent.acceptance_ref, acceptance.ref)
+    && sameRef(intent.authorization_ref, task.authorization_ref) && sameRef(intent.scope_ref, inputs.scope_receipt_ref)
+    && sameRef(intent.request_ref, inputs.transfer_request_ref) && sameRef(intent.batch_order_ref, inputs.batch_order_ref)
+    && refreshId?.startsWith(requestId + '-scope-'), SCOPE_CONTRACT_STOP);
+  const [refreshTask, refreshReceipt, refreshAccepted] = await Promise.all([
+    record(root, `${prefix}${refreshId}.json`), record(root, `${RECEIPTS}/${refreshId}.json`),
+    record(root, `${DISPATCHES}/${refreshId}.accepted.json`),
+  ]);
+  const receipt = refreshReceipt.value;
+  const proof = receipt.result?.dedicated_transfer_readback;
+  const item = proof?.item_results?.[0];
+  const observed = Date.parse(proof?.observed_at);
+  const admitted = Date.parse(refreshAccepted.value.at);
+  const stopped = Date.parse(primary.value.result?.confirmed_transfer?.observed_at);
+  requireFact(sameRef(refreshTask.ref, intent.refresh_task_ref) && refreshTask.value.task_id === refreshId
+    && refreshTask.value.execution_allowed === false && refreshTask.value.target_role === 'dedicated_dsh'
+    && refreshAccepted.value.accepted === true && refreshAccepted.value.taskId === refreshId
+    && refreshAccepted.value.sessionId === session && refreshAccepted.value.sha256 === refreshTask.ref.sha256
+    && receipt.task_id === refreshId && receipt.task_sha256 === refreshTask.ref.sha256
+    && receipt.session_id === session && samePath(receipt.cwd, root) && receipt.producer === 'dsh'
+    && receipt.record_type === 'dsh_receipt' && receipt.state === 'needs_followup' && receipt.execution_allowed === false
+    && stopped <= admitted && admitted <= observed && observed <= clock && clock - observed <= 900000
+    && proof.original_share_tab_restored === true && proof.cloud_submissions === 0
+    && proof.target === inputs.receive_target && proof.target_readback_verified === true
+    && proof.account_matches === true && proof.current_official_challenge_visible === false
+    && ['browserSession', 'panTab', 'accountTab'].every(key => proof.browser_binding?.[key] === browser[key])
+    && ['transfer_request_ref', 'current_account_ref', 'capacity_policy_ref'].every(
+      key => sameRef(refreshTask.value.inputs?.[key], inputs[key]) && sameRef(proof[key], inputs[key]))
+    && proof.item_results.length === 1 && item.item_rank === inputs.request_item_rank
+    && item.browser_tab_id === browser.panTab && item.site_rejection_visible === false,
+  SCOPE_CONTRACT_STOP);
+  return refreshReceipt.ref;
+}
+
+async function journalTargetFollowup(root, task, taskRef, routeRef, acceptance, session, plan = null) {
+  const taskId = task.task_id;
+  const first = nativeSlot(taskId);
+  const next = nativeSlot(taskId, '-followup');
+  if (await absent(join(root, next.admissionPath))) return null;
+  const [admission, priorAttempt, priorReceipt] = await Promise.all([
+    record(root, next.admissionPath), record(root, first.markerPath), record(root, first.receiptPath),
+  ]);
+  const authority = admission.value;
+  const attempt = priorAttempt.value;
+  const receipt = priorReceipt.value;
+  const facts = receipt.result?.confirmed_transfer;
+  const acceptedAt = Date.parse(acceptance.value.at);
+  const beganAt = Date.parse(attempt.observed_at);
+  const stoppedAt = Date.parse(facts?.observed_at);
+  const admittedAt = Date.parse(authority.observed_at);
+  requireFact(authority.schema_version === 1 && authority.producer === 'codex-control' && authority.reason === JOURNAL_TARGET_STOP
+    && sameRef(authority.taskRef, taskRef) && sameRef(authority.routeRef, routeRef)
+    && sameRef(authority.priorAttemptRef, priorAttempt.ref) && sameRef(authority.priorReceiptRef, priorReceipt.ref)
+    && sameRef(authority.planRef, attempt.planRef) && sameRef(attempt.planRef, facts?.plan_ref)
+    && /^[a-f0-9]{64}$/.test(authority.planRef?.sha256 ?? '')
+    && (plan === null || sameRef(plan, authority.planRef))
+    && attempt.taskId === taskId && attempt.sessionId === session && sameRef(attempt.taskRef, taskRef)
+    && sameRef(attempt.acceptanceRef, acceptance.ref)
+    && receipt.task_id === taskId && receipt.task_sha256 === taskRef.sha256 && receipt.session_id === session
+    && samePath(receipt.cwd, root) && receipt.producer === 'dsh' && receipt.execution_allowed === true
+    && receipt.state === 'needs_followup' && facts?.state === 'readback_required'
+    && facts.reason === 'PLAN_STOPPED_READ_JOURNAL_NO_REPLAY' && facts.cloud_submissions === null
+    && facts.human_verification === false && facts.verified?.length === 0 && facts.unresolved?.length === 0
+    && acceptedAt <= beganAt && beganAt <= stoppedAt && stoppedAt <= admittedAt && admittedAt <= Date.now()
+    && Date.now() - admittedAt <= 300000 && Date.now() - acceptedAt <= 1800000,
+  'PINNED_PRECLAIM_JOURNAL_STOP_REQUIRED');
+  const expectedPaths = {
+    officialReadbackRef: `${RECEIPTS}/${taskId}-claim-stop-readback.json`,
+    journalRef: '_ingest/wangzjk-to-pan/state/journal.json',
+    repairedJournalRef: '_ingest/wangzjk-to-pan/lib/journal.py',
+    repairedCheckpointRef: '_ingest/wangzjk-to-pan/quick-checkpoint.py', repairedFastRef: FAST_PATH,
+  };
+  const proofRefs = Object.entries(expectedPaths).map(([key, path]) => {
+    requireFact(authority[key]?.path === path && SHA.test(authority[key].sha256 ?? ''), 'PINNED_PRECLAIM_JOURNAL_STOP_REQUIRED');
+    return authority[key];
+  });
+  for (const [key, prefix] of [['sourcePreclaimRef', 'quick-source-'], ['targetPreclaimRef', 'quick-target-occupancy-']]) {
+    const ref = authority[key];
+    const directory = `_ingest/wangzjk-to-pan/state/evidence/${prefix}`;
+    requireFact(typeof ref?.path === 'string' && ref.path.startsWith(directory)
+      && /^[a-f0-9]{32}\.json$/.test(ref.path.slice(directory.length)) && SHA.test(ref.sha256 ?? ''), 'PINNED_PRECLAIM_JOURNAL_STOP_REQUIRED');
+    proofRefs.push(ref);
+  }
+  await Promise.all(proofRefs.map(async ref => {
+    const maxBytes = ref.path === expectedPaths.journalRef ? 16 * 1024 * 1024 : undefined;
+    requireFact(await sourceDigest(root, ref.path, maxBytes) === ref.sha256, 'PINNED_PRECLAIM_JOURNAL_STOP_CHANGED');
+  }));
+  return { acceptedAt: beganAt, existingPlan: authority.planRef, followup: { admissionRef: admission.ref,
+    priorAttemptRef: priorAttempt.ref, priorReceiptRef: priorReceipt.ref } };
+}
+
+async function folderScopeRenewal(root, task, taskRef, routeRef, session, browser, plan = null) {
+  const taskId = task.task_id;
+  const first = nativeSlot(taskId);
+  const followup = nativeSlot(taskId, '-followup');
+  const last = nativeSlot(taskId, '-corrective');
+  if (await absent(join(root, last.admissionPath))) return null;
+  const admission = await record(root, last.admissionPath);
+  const authority = admission.value;
+  if (authority.reason !== EXPIRED_SCOPE_STOP) return null;
+  const [firstAttempt, firstReceipt, followupAdmission, followupAttempt, followupReceipt] = await Promise.all([
+    record(root, first.markerPath), record(root, first.receiptPath),
+    record(root, followup.admissionPath), record(root, followup.markerPath), record(root, followup.receiptPath),
+  ]);
+  const inputs = task.inputs;
+  const requestId = /^_exchange\/control\/transfer-requests\/(transfer-[a-f0-9]{40})\.json$/
+    .exec(inputs.transfer_request_ref?.path ?? '')?.[1];
+  const refreshId = /^_exchange\/control\/tasks\/(transfer-[a-f0-9]{40}-scope-[a-f0-9]{24})\.json$/
+    .exec(authority.refreshTaskRef?.path ?? '')?.[1];
+  const followupFacts = followupReceipt.value.result?.confirmed_transfer;
+  const stoppedAt = Date.parse(followupFacts?.observed_at);
+  const userAt = Date.parse(authority.userEvent?.confirmed_at);
+  const admittedAt = Date.parse(authority.observed_at);
+  const now = Date.now();
+  requireFact(authority.schema_version === 1 && authority.producer === 'codex-control'
+    && sameRef(authority.taskRef, taskRef) && sameRef(authority.routeRef, routeRef)
+    && sameRef(authority.priorAttemptRef, firstAttempt.ref) && sameRef(authority.priorReceiptRef, firstReceipt.ref)
+    && sameRef(authority.followupAdmissionRef, followupAdmission.ref)
+    && sameRef(authority.followupAttemptRef, followupAttempt.ref) && sameRef(authority.followupReceiptRef, followupReceipt.ref)
+    && [firstAttempt.value, followupAttempt.value].every(attempt => attempt.taskId === taskId
+      && attempt.sessionId === session && sameRef(attempt.taskRef, taskRef) && sameRef(authority.planRef, attempt.planRef))
+    && sameRef(authority.planRef, followupFacts?.plan_ref) && (plan === null || sameRef(plan, authority.planRef))
+    && followupFacts?.state === 'readback_required' && followupFacts.reason === 'PLAN_STOPPED_READ_JOURNAL_NO_REPLAY'
+    && followupFacts.cloud_submissions === null && followupFacts.verified?.length === 0 && followupFacts.unresolved?.length === 0
+    && stoppedAt < userAt && userAt <= admittedAt && admittedAt <= now && now - admittedAt <= 900000
+    && requestId && refreshId?.startsWith(requestId + '-scope-'), 'CURRENT_FORMAL_SCOPE_RENEWAL_REQUIRED');
+  const [refreshTask, refreshReceipt, refreshAccepted, official] = await Promise.all([
+    record(root, authority.refreshTaskRef.path), record(root, `${RECEIPTS}/${refreshId}.json`),
+    record(root, `${DISPATCHES}/${refreshId}.accepted.json`), record(root, `${RECEIPTS}/${taskId}-followup-stop-readback.json`),
+  ]);
+  const proof = refreshReceipt.value.result?.dedicated_transfer_readback;
+  const item = proof?.item_results?.[0];
+  const observed = Date.parse(proof?.observed_at);
+  requireFact(sameRef(authority.refreshTaskRef, refreshTask.ref) && sameRef(authority.refreshReceiptRef, refreshReceipt.ref)
+    && sameRef(authority.officialReadbackRef, official.ref)
+    && refreshTask.value.task_id === refreshId && refreshTask.value.execution_allowed === false
+    && refreshAccepted.value.accepted === true && refreshAccepted.value.taskId === refreshId
+    && refreshAccepted.value.sessionId === session && refreshAccepted.value.sha256 === refreshTask.ref.sha256
+    && refreshReceipt.value.task_sha256 === refreshTask.ref.sha256 && refreshReceipt.value.session_id === session
+    && refreshReceipt.value.execution_allowed === false && refreshReceipt.value.producer === 'dsh'
+    && userAt <= Date.parse(refreshAccepted.value.at) && Date.parse(refreshAccepted.value.at) <= observed
+    && observed <= admittedAt && now - observed <= 900000
+    && proof.cloud_submissions === 0 && proof.account_matches === true && proof.target_readback_verified === true
+    && proof.original_share_tab_restored === true && proof.current_official_challenge_visible === false
+    && proof.target === inputs.receive_target && item?.site_rejection_visible === false
+    && ['browserSession', 'panTab', 'accountTab'].every(key => proof.browser_binding?.[key] === browser[key])
+    && ['transfer_request_ref', 'current_account_ref', 'capacity_policy_ref'].every(
+      key => sameRef(refreshTask.value.inputs?.[key], inputs[key]) && sameRef(proof[key], inputs[key])),
+  'CURRENT_FORMAL_SCOPE_RENEWAL_REQUIRED');
+  for (const [key, path] of Object.entries({ repairedJournalRef: '_ingest/wangzjk-to-pan/lib/journal.py',
+    repairedCheckpointRef: '_ingest/wangzjk-to-pan/quick-checkpoint.py', repairedFastRef: FAST_PATH })) {
+    requireFact(authority[key]?.path === path && await sourceDigest(root, path) === authority[key].sha256,
+      'PINNED_PRECLAIM_JOURNAL_STOP_CHANGED');
+  }
+  return { acceptedAt: Date.parse(firstAttempt.value.observed_at), existingPlan: authority.planRef,
+    corrective: { admissionRef: admission.ref, priorAttemptRef: firstAttempt.ref, priorReceiptRef: firstReceipt.ref,
+      followupAttemptRef: followupAttempt.ref, followupReceiptRef: followupReceipt.ref,
+      refreshReceiptRef: refreshReceipt.ref } };
+}
+
+async function automaticBatchPreflight(root, task, taskRef, session, browser, routeRef, acceptance, primary, publishedPlan) {
   const inputs = task.inputs;
   const rank = inputs.request_item_rank;
   const requestId = /^_exchange[/]control[/]transfer-requests[/](transfer-[a-f0-9]{40})[.]json$/
@@ -81,6 +254,7 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
       inputs.capacity_policy_ref].every(ref => SHA.test(ref?.sha256 ?? '')), 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
 
   let browserStopRef;
+  let needsContractRefresh = false;
   if (primary) {
     const receipt = primary.value;
     const facts = receipt.result?.confirmed_transfer;
@@ -96,7 +270,8 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
       && facts?.state === 'native_tool_stopped' && facts.acquisition_scope === 'project_folder' && facts.item_rank === rank
       && sameRef(facts.authorization_ref, task.authorization_ref) && sameRef(facts.acceptance_ref, acceptance.ref)
       && facts.native_tool_call_count === 1 && Date.parse(facts.observed_at) >= Date.parse(acceptance.value.at)
-      && outcome?.state === 'stopped' && (outcome.reason === 'NATIVE_COMPONENT_UNAVAILABLE' || browserGuardStop)
+      && outcome?.state === 'stopped' && (outcome.reason === 'NATIVE_COMPONENT_UNAVAILABLE' || browserGuardStop
+        || (outcome.reason === SCOPE_CONTRACT_STOP && outcome.runner_version === '1.0.6'))
       && outcome.cloud_submissions === null && outcome.plan_published === false && outcome.receipt === undefined
       && facts.reason === outcome.reason && facts.cloud_submissions === null && facts.plan_published === false
       && ['formal_plan_present', 'native_attempt_marker_present', 'native_run_receipt_present']
@@ -106,13 +281,19 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
       && facts.alternate_ui_submission_attempted === false && facts.cloud_children_accessed_by_operator === false
       && facts.legacy_queue_changed_by_operator === false, 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
     if (browserGuardStop) browserStopRef = primary.ref;
+    needsContractRefresh = outcome.reason === SCOPE_CONTRACT_STOP;
   }
 
+  const scopeRenewal = await folderScopeRenewal(root, task, taskRef, routeRef, session, browser, publishedPlan);
+  const journalFollowup = scopeRenewal ? null
+    : await journalTargetFollowup(root, task, taskRef, routeRef, acceptance, session, publishedPlan);
+  const effectivePlan = publishedPlan ?? scopeRenewal?.existingPlan ?? journalFollowup?.existingPlan;
   const planPath = '_exchange/dsh/plans/' + task.task_id + '.json';
-  requireFact(publishedPlan ? publishedPlan.path === planPath && sameRef(publishedPlan, (await record(root, planPath)).ref)
+  requireFact(effectivePlan ? effectivePlan.path === planPath && sameRef(effectivePlan, (await record(root, planPath)).ref)
     : await absent(join(root, planPath)), NO_REPLAY);
   for (const suffix of ['', '-followup', '-corrective']) {
-    requireFact(await nativeSlotState(root, nativeSlot(task.task_id, suffix)) === 'unused', NO_REPLAY);
+    const expected = (scopeRenewal && suffix !== '-corrective' || journalFollowup && !suffix) ? 'recorded' : 'unused';
+    requireFact(await nativeSlotState(root, nativeSlot(task.task_id, suffix)) === expected, NO_REPLAY);
   }
 
   const [request, scope, scopeTask] = await Promise.all([
@@ -123,6 +304,9 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
   const receipt = scope.value;
   const proof = receipt.result?.dedicated_transfer_readback;
   const observed = proof?.item_results?.[0];
+  const contractRefreshRef = needsContractRefresh
+    ? await scopeContractRefresh(root, task, taskRef, session, browser, routeRef, acceptance, primary, requestId,
+      scopeRenewal?.acceptedAt ?? journalFollowup?.acceptedAt ?? Date.now()) : null;
   requireFact(sameRef(inputs.transfer_request_ref, request.ref) && request.value.record_id === requestId
     && request.value.record_type === 'transfer_request' && request.value.producer === 'codex-control'
     && request.value.transport_first === true && request.value.order_mode === 'strict'
@@ -142,15 +326,16 @@ async function automaticBatchPreflight(root, task, taskRef, session, browser, ac
     && proof.current_official_challenge_visible === false && proof.target_readback_verified === true
     && proof.target === inputs.receive_target && ['browserSession', 'panTab', 'accountTab'].every(key => proof.browser_binding?.[key] === browser[key])
     && proof.cloud_children_accessed === false && proof.cloud_subdirectories_entered_or_listed === false
-    && proof.original_share_tab_restored === true && proof.legacy_queue_changed === false
+    && (proof.original_share_tab_restored === true || contractRefreshRef) && proof.legacy_queue_changed === false
     && proof.item_results.length === 1 && observed?.item_rank === rank
     && ['site_id', 'article_id', 'article_revision', 'resource_version_id'].every(key => observed[key] === selected[key])
     && observed.browser_tab_id === browser.panTab && observed.project_folder_visible === true && observed.root_count === 1
-    && observed.security_verification_visible === false && observed.login_required === false && observed.site_rejection_visible === false,
-  'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED');
+    && observed.security_verification_visible === false && observed.login_required === false
+    && (observed.site_rejection_visible === false || (observed.site_rejection_visible === undefined && contractRefreshRef)),
+  SCOPE_CONTRACT_STOP);
   const shareSha = observed.canonical_share_sha256;
   requireFact(!browserStopRef || SHA.test(shareSha ?? ''), 'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED');
-  return { preflightRef: scope.ref, shareSha, browserStopRef };
+  return { preflightRef: scope.ref, shareSha, browserStopRef, contractRefreshRef, journalFollowup, scopeRenewal };
 }
 
 async function acceptedHandoff(root, taskId, session, publishedPlan = null) {
@@ -208,7 +393,7 @@ async function acceptedHandoff(root, taskId, session, publishedPlan = null) {
     && facts.cloud_submissions === 0 && facts.transfers === 0 && facts.downloads === 0, 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
     preflight = { preflightRef: preflightRecord.ref };
   } else {
-    preflight = await automaticBatchPreflight(root, task, taskRecord.ref, session, browser, acceptance, preflightRecord, publishedPlan);
+    preflight = await automaticBatchPreflight(root, task, taskRecord.ref, session, browser, routeRecord.ref, acceptance, preflightRecord, publishedPlan);
   }
   return { taskRef: taskRecord.ref, routeRef: routeRecord.ref, ...preflight, browser,
     itemRank: inputs.request_item_rank, attemptRef: attempt.ref, acceptanceRef: acceptance.ref };
@@ -266,6 +451,14 @@ async function attemptSlot(root, taskId, session, handoff) {
   const second = nativeSlot(taskId, '-followup');
   const third = nativeSlot(taskId, '-corrective');
   const [firstState, secondState, thirdState] = await Promise.all([first, second, third].map(slot => nativeSlotState(root, slot)));
+  if (handoff.scopeRenewal) {
+    requireFact(firstState === 'recorded' && secondState === 'recorded' && thirdState === 'unused', NO_REPLAY);
+    return { ...third, existingPlan: handoff.scopeRenewal.existingPlan, corrective: handoff.scopeRenewal.corrective };
+  }
+  if (handoff.journalFollowup) {
+    requireFact(firstState === 'recorded' && secondState === 'unused' && thirdState === 'unused', NO_REPLAY);
+    return { ...second, existingPlan: handoff.journalFollowup.existingPlan, followup: handoff.journalFollowup.followup };
+  }
   if (firstState === 'unused') {
     requireFact(secondState === 'unused' && thirdState === 'unused', NO_REPLAY);
     return first;
@@ -434,10 +627,10 @@ async function append(tools, path, payload) {
     && back.data.bytes === Buffer.byteLength(content), 'NATIVE_RECORD_READBACK_UNPROVEN');
 }
 
-async function sourceDigest(root, file) {
+async function sourceDigest(root, file, maxBytes = 1024 * 1024) {
   const path = join(root, file);
   const info = await regular(path, 'file');
-  requireFact(info.size > 0 && info.size < 1024 * 1024, 'BOUNDED_ENGINE_SOURCE_REQUIRED');
+  requireFact(info.size > 0 && info.size < maxBytes, 'BOUNDED_ENGINE_SOURCE_REQUIRED');
   const bytes = await readFile(path);
   requireFact(bytes.length === info.size, 'ENGINE_SOURCE_CHANGED_DURING_LOAD');
   return HASH(bytes);
@@ -500,7 +693,7 @@ export async function runFormal({ root, args, exec, executor, loadFast = loadPro
     }
     planPublished = true;
     const current = await acceptedHandoff(root, taskId, session, result.plan_ref);
-    requireFact(['taskRef', 'routeRef', 'preflightRef', 'browserStopRef', 'attemptRef', 'acceptanceRef']
+    requireFact(['taskRef', 'routeRef', 'preflightRef', 'browserStopRef', 'contractRefreshRef', 'attemptRef', 'acceptanceRef']
       .every(key => sameRef(handoff[key], current[key])), 'ACCEPTED_HANDOFF_CHANGED_BEFORE_EXECUTION');
     const rechecked = await attemptSlot(root, taskId, session, current);
     requireFact(rechecked.markerPath === slot.markerPath
@@ -511,7 +704,8 @@ export async function runFormal({ root, args, exec, executor, loadFast = loadPro
       ...(slot.corrective ? { corrective: slot.corrective } : {}) };
     const markerPayload = { schema_version: 1, taskId, sessionId: session, taskRef: handoff.taskRef,
       planRef: result.plan_ref, attemptRef: handoff.attemptRef, acceptanceRef: handoff.acceptanceRef,
-      preflightRef: handoff.preflightRef, observed_at: new Date().toISOString(), ...history };
+      preflightRef: handoff.preflightRef, observed_at: new Date().toISOString(), ...history,
+      ...(handoff.contractRefreshRef ? { contractRefreshRef: handoff.contractRefreshRef } : {}) };
     // The compare-and-create file remains even if the host's result is lost after submission.
     // Existing claims, platform/account gates and fresh authorizations are checked again inside fast-agent.
     await append(tools, join(root, slot.markerPath), markerPayload);

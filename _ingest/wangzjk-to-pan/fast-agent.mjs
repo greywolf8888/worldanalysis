@@ -436,6 +436,9 @@ async function transferBatch(tools,limit=4,{reuseCurrentFirst=false,capacityInsp
     if(!finalInventoryCheck.allow){results.push({article_id:id,state:'target_inventory_required',cloud_submissions:0,reason:finalInventoryCheck.reason});await persistBatchCadence();return {results,target_occupancy_required:true,whole_site_complete:false};}
     let op;
     try{op=await transaction('claim',claimData)}catch(error){
+      if(projectFolder&&confirmed&&results.length===0&&typeof error?.stderr==='string'&&/^lib\.journal\.JournalError: Destination is outside the confirmed business root\s*$/m.test(error.stderr)){
+        return {results,blocked:'JOURNAL_TARGET_REFUSED_BEFORE_CLAIM',cloud_submissions:0};
+      }
       const refusal=typeof error?.stderr==='string'?error.stderr.match(/^ValueError: (SAME_NAME_NEEDS_RECONCILIATION|SAME_NAME_TARGET_ALREADY_VISIBLE)\s*$/m):null;
       if(refusal){try{
         const script="import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);from lib.journal import Journal;print(json.dumps({'ever_claimed':any(o['share_url']==sys.argv[2] and o.get('ever_claimed') for o in Journal(Path(sys.argv[1])/'state').operations())})) # pre_submit_claim_refusal_inspect";

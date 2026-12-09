@@ -7,8 +7,8 @@ const browserId=new RegExp('^browser:'+uuid+'$');
 const tabId=new RegExp('^tab:'+uuid+'$');
 
 export function isPrivateTarget(path) {
-  return typeof path==='string'&&path.startsWith('/apps/')&&path.length<=768&&!/[%\\:\p{Cc}\p{Cf}]/u.test(path)&&
-    path.slice(6).split('/').every(part=>part&&part.length<=256&&part===part.trim()&&part!=='.'&&part!=='..'&&!part.endsWith('.'));
+  return path==='/Worldanalysis'||(typeof path==='string'&&path.startsWith('/apps/')&&path.length<=768&&!/[%\\:\p{Cc}\p{Cf}]/u.test(path)&&
+    path.slice(6).split('/').every(part=>part&&part.length<=256&&part===part.trim()&&part!=='.'&&part!=='..'&&!part.endsWith('.')));
 }
 
 export function currentAccountMatches(selection,{browserSession,accountTab,target}={}) {

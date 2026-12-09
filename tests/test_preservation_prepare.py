@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools/course_prod
 
 import course
 import preservation
+from independent_facts import identity, receipt_path
 from project import ENTRY, put, read, sha, write
 
 
@@ -120,3 +121,41 @@ class PreservationPrepareTest(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "正式入口已有保全版")):
             course.accept(self.package, None)
         preview.assert_not_called()
+
+    def legacy_parent(self):
+        publication = self.staged_ledger / f"publications/{self.parent_hash}.json"
+        record = read(publication)
+        record["review"].update(source_scope={"lesson": "same-intake"}, source_coverage={"claims": []})
+        proof = {**identity(self.parent, record["review"]),
+                 "reviewer": {"thread_id": self.reviewer}, "decision": "通过"}
+        record["review"]["independent_fact_review"] = proof
+        put(publication, record)
+        path = receipt_path(self.parent, record["review"])
+        put(path, proof)
+        return publication, record, path
+
+    def test_legacy_parent_uses_the_canonical_receipt_for_its_exact_body_scope_and_facts(self):
+        with patch.dict("os.environ", {"WORLDANALYSIS_COURSE_RUNTIME": str(self.root / ".runtime")}):
+            publication, _, path = self.legacy_parent()
+            before = sha(publication)
+            note, _, _, evidence = preservation.signed_parent(self.staged_package, self.root, self.reviewer)
+            self.assertEqual(note, self.staged)
+            self.assertEqual(evidence["independent_review"]["path"], str(path))
+            self.assertEqual(sha(publication), before)
+
+    def test_legacy_parent_rejects_changed_scope_receipt_or_reviewer(self):
+        with patch.dict("os.environ", {"WORLDANALYSIS_COURSE_RUNTIME": str(self.root / ".runtime")}):
+            _, _, path = self.legacy_parent()
+            original = read(path)
+            for changed in ({"scope_sha256": "f" * 64}, {"reviewer": {"thread_id": "another-role"}}):
+                put(path, {**original, **changed})
+                with self.assertRaisesRegex(ValueError, "同版独立签收"):
+                    preservation.signed_parent(self.staged_package, self.root, self.reviewer)
+
+    def test_explicit_receipt_path_does_not_fall_back_to_a_valid_canonical_receipt(self):
+        with patch.dict("os.environ", {"WORLDANALYSIS_COURSE_RUNTIME": str(self.root / ".runtime")}):
+            publication, record, _ = self.legacy_parent()
+            record["review"]["independent_fact_review"]["receipt_path"] = str(self.root / "missing-proof.json")
+            put(publication, record)
+            with self.assertRaises((OSError, ValueError)):
+                preservation.signed_parent(self.staged_package, self.root, self.reviewer)

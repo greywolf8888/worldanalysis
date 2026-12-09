@@ -27,7 +27,7 @@ export async function readLegacyBrowserSettings(location = new URL('./state/fast
 }
 
 export function configuredQuickUi(source, targetRoot, legacyAccountLabel = null) {
-  if (!validCloudTarget(targetRoot)) throw Error('PINNED_CLOUD_TARGET_REQUIRED');
+  if (targetRoot !== '/Worldanalysis' && !validCloudTarget(targetRoot)) throw Error('PINNED_CLOUD_TARGET_REQUIRED');
   const settings = JSON.stringify({ targetRoot, legacyAccountLabel });
   return `(()=>{const worldanalysisQuickUiSettings=${settings};return (${source.trim().replace(/;$/, '')});})()`;
 }

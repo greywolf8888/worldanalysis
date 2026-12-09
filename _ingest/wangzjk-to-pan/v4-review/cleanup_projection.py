@@ -229,12 +229,15 @@ def folder_matches(workspace, root, expected):
     return not directories and not files
 
 
-def checked_folder_reader(workspace, reference, entry, current):
+def checked_folder_reader(workspace, reference, entry, current, *, candidate_entry=False):
     path = exact_path(workspace, reference["path"], "file")
     report = json.loads(checked_bytes(path, reference["sha256"], 1_000_000).decode("utf-8-sig"))
     views = report["checks"]
     expected_file = entry.relative_to(entry.parents[2]).as_posix()
-    if (len(views) != 1 or views[0]["file"] != expected_file or views[0]["document_sha256"] != current
+    allowed_files = {expected_file}
+    if candidate_entry:
+        allowed_files.add(Path(expected_file).with_name("00 开始学习.md").as_posix())
+    if (len(views) != 1 or views[0]["file"] not in allowed_files or views[0]["document_sha256"] != current
             or views[0]["mode"] != "preview" or views[0]["reopened"] is not True
             or views[0]["reachedBottom"] is not True or views[0]["missingRawLinks"]):
         raise ValueError("整套目录缺少同版阅读结果")
@@ -260,7 +263,7 @@ def project_folder_object(workspace, receipt_path, receipt, scope, project, batc
     intake = exact_path(workspace, package / ".course/ledger/intake.json", "file")
     intake_sources = json.loads(checked_bytes(intake, basis["intake_sha256"], 4_000_000).decode("utf-8-sig"))["sources"]
     signed_sources = {item["file"]: item["sha256"] for item in intake_sources}
-    checked_folder_reader(workspace, scope["isolation_evidence"], entry, current)
+    checked_folder_reader(workspace, scope["isolation_evidence"], entry, current, candidate_entry=True)
     kept_root = exact_path(workspace, scope["retained_root"], "directory")
     if kept_root != package / "原始资料" or kept_root.is_relative_to(origin):
         raise ValueError("无法确认课程包保全位置独立于下载目录")

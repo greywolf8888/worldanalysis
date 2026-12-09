@@ -6,14 +6,14 @@
   const VERSION='20261201.occupancy.5';
   const settings=typeof worldanalysisQuickUiSettings==='object' ? worldanalysisQuickUiSettings : {};
   const ROOT=settings.targetRoot;
-  if(typeof ROOT!=='string'||!ROOT.startsWith('/apps/'))throw Error('PINNED_CLOUD_TARGET_REQUIRED');
+  if(typeof ROOT!=='string'||(ROOT!=='/Worldanalysis'&&!ROOT.startsWith('/apps/')))throw Error('PINNED_CLOUD_TARGET_REQUIRED');
   if(location.hostname!=='pan.baidu.com')throw Error('PAN_PAGE_REQUIRED');
   if(window.wzQuickPage){if(window.wzQuickPage.version!==VERSION||window.wzQuickPage.targetRoot!==ROOT)throw Error('FRESH_DOCUMENT_REQUIRED');return {reused:true}}
   let data='';
   const until=(fn,ms=12000)=>new Promise((resolve,reject)=>{let observer,timer;const test=()=>{try{const value=fn();if(value){observer?.disconnect();clearTimeout(timer);resolve(value);return true}}catch(e){observer?.disconnect();clearTimeout(timer);reject(e);return true}return false};if(test())return;observer=new MutationObserver(test);observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});timer=setTimeout(()=>{observer.disconnect();reject(Error('UI_NOT_READY_NO_SUBMIT'))},ms)});
   const pack=value=>{data=JSON.stringify(value);if(data.length>560)throw Error('EXACT_INVENTORY_TOO_LARGE_FOR_QUICK_PATH');return data.length};
-  const privateTarget=path=>typeof path==='string'&&path.startsWith('/apps/')&&path.length<=768&&!/[%\\:\p{Cc}\p{Cf}\p{Cs}]/u.test(path)&&
-    path.slice(6).split('/').every(part=>part&&part.length<=256&&part===part.trim()&&part!=='.'&&part!=='..'&&!part.endsWith('.'));
+  const privateTarget=path=>path==='/Worldanalysis'||(typeof path==='string'&&path.startsWith('/apps/')&&path.length<=768&&!/[%\\:\p{Cc}\p{Cf}\p{Cs}]/u.test(path)&&
+    path.slice(6).split('/').every(part=>part&&part.length<=256&&part===part.trim()&&part!=='.'&&part!=='..'&&!part.endsWith('.')));
   const account=(selection=null)=>{
     if(selection===null)return typeof settings.legacyAccountLabel==='string'&&settings.legacyAccountLabel.length>0&&document.body.textContent.includes(settings.legacyAccountLabel);
     const proof=selection?.liveProof,reference=(a,b)=>a?.path===b?.path&&a?.sha256===b?.sha256&&/^[a-f0-9]{64}$/.test(a?.sha256??'');

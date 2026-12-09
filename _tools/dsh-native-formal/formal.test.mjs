@@ -29,7 +29,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function fixture(t, { changedBrowser = false, missingTool = '', uncertain = false, unsafeStep = false,
   stopAtRoot = false, rootStops = stopAtRoot ? 1 : 0, refuseFollowupWithJournal = false, engineResult, automatic,
-  browserOptions = {} } = {}) {
+  browserOptions = {}, journalRootStop = false, renewedScopeStop = false } = {}) {
   const storage = resolve('.runtime');
   await mkdir(storage, { recursive: true });
   const parent = await realpath(storage);
@@ -53,7 +53,8 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
   let scope_receipt_ref = proof('same-root-readback');
   let transfer_request_ref = proof('request');
   let automaticBindings = {};
-  const acceptedAt = '2026-11-30T13:23:25.715Z';
+  const contractStop = ['contract-repair', 'contract-rejected'].includes(automatic);
+  const acceptedAt = journalRootStop || renewedScopeStop ? new Date().toISOString() : '2026-11-30T13:23:25.715Z';
   const target = '/apps/fixture';
   if (automatic) {
     const requestId = 'transfer-' + '2'.repeat(40);
@@ -78,10 +79,10 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
       result: { dedicated_transfer_readback: { ...scoped, acquisition_scope: 'project_folder',
         evidence_class: 'normal_dsh_browser_readback', cloud_submissions: 0, account_matches: true, account_logged_in: true,
         current_official_challenge_visible: false, target_readback_verified: true, target, browser_binding: browser,
-        cloud_children_accessed: false, cloud_subdirectories_entered_or_listed: false, original_share_tab_restored: true,
+        cloud_children_accessed: false, cloud_subdirectories_entered_or_listed: false, original_share_tab_restored: contractStop ? undefined : true,
         legacy_queue_changed: false, item_results: [{ ...article, browser_tab_id: browser.panTab, project_folder_visible: true,
           root_count: 1, canonical_share_sha256: hash(officialShare), security_verification_visible: false,
-          login_required: false, site_rejection_visible: false }],
+          login_required: false, site_rejection_visible: contractStop ? undefined : false }],
       } },
     });
   }
@@ -95,18 +96,18 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
   const desktop = await put(`${dedicated}/desktop-session-readback.json`, {
     schema_version: 2, purpose: 'read_only_preflight', project_path: '.', session_id: sessionId,
   });
-  await put(`${dedicated}/transfer-route.json`, { mode: 'dedicated', schema_version: 1, revision: 1,
+  const routeRef = await put(`${dedicated}/transfer-route.json`, { mode: 'dedicated', schema_version: 1, revision: 1,
     session_id: sessionId, task_ref: taskRef, browser_binding: browser, desktop_binding_ref: desktop, readback_ref: scope_receipt_ref });
   const attempt = { taskId, sha256: taskRef.sha256, sessionId, cursorBefore: 4912 };
   await put(`${dispatch}.attempt.json`, { ...attempt, owner: { protocol: 2, pid: 10 } });
   const acceptance_ref = await put(`${dispatch}.accepted.json`,
     { ...attempt, at: acceptedAt, accepted: true, requestId: '11111111-1111-4111-8111-111111111111' });
   const originalBrowserStop = automatic?.startsWith('browser-guard');
-  if (automatic === 'prior-stop' || automatic === 'unknown-effect' || originalBrowserStop) {
-    const native_tool_return = { state: 'stopped', reason: originalBrowserStop ? browserGuardStop : 'NATIVE_COMPONENT_UNAVAILABLE',
+  if (automatic === 'prior-stop' || automatic === 'unknown-effect' || originalBrowserStop || contractStop) {
+    const native_tool_return = { state: 'stopped', reason: originalBrowserStop ? browserGuardStop : contractStop ? 'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED' : 'NATIVE_COMPONENT_UNAVAILABLE',
       cloud_submissions: null, plan_published: false,
-      ...(originalBrowserStop ? { runner_version: automatic === 'browser-guard-wrong-version' ? '1.0.4' : '1.0.5' } : {}) };
-    await put(beforePath, { schema_version: 1, plan_version: 'V4', record_type: 'dsh_receipt', producer: 'dsh',
+      ...(originalBrowserStop ? { runner_version: automatic === 'browser-guard-wrong-version' ? '1.0.4' : '1.0.5' } : contractStop ? { runner_version: '1.0.6' } : {}) };
+    const stopRef = await put(beforePath, { schema_version: 1, plan_version: 'V4', record_type: 'dsh_receipt', producer: 'dsh',
       task_id: taskId, task_sha256: taskRef.sha256, session_id: sessionId, cwd: root, execution_allowed: false, state: 'needs_followup',
       ...(originalBrowserStop ? { authorization_ref } : {}),
       result: { confirmed_transfer: { ...native_tool_return, state: 'native_tool_stopped', acquisition_scope: 'project_folder',
@@ -119,6 +120,35 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
           ? { ...scope_receipt_ref, sha256: 'e'.repeat(64) } : scope_receipt_ref } : {}),
       } },
     });
+    if (contractStop) {
+      const requestId = 'transfer-' + '2'.repeat(40);
+      const refreshId = requestId + '-scope-' + '3'.repeat(24);
+      const observed_at = new Date().toISOString();
+      const pins = { transfer_request_ref, current_account_ref: automaticBindings.current_account_ref,
+        capacity_policy_ref: automaticBindings.capacity_policy_ref };
+      const refreshRef = await put(`_exchange/control/tasks/${refreshId}.json`, {
+        task_id: refreshId, target_role: 'dedicated_dsh', execution_allowed: false, inputs: pins,
+      });
+      await put(`_exchange/control/decisions/${taskId}-bootstrap-refresh.json`, {
+        record_type: 'native_bootstrap_refresh', reason: native_tool_return.reason, producer: 'codex-control',
+        execution_allowed: false, task_ref: taskRef, stop_ref: stopRef, route_ref: routeRef,
+        acceptance_ref, authorization_ref, scope_ref: scope_receipt_ref, request_ref: transfer_request_ref,
+        batch_order_ref: automaticBindings.batch_order_ref, refresh_task_ref: refreshRef,
+      });
+      await put(`.runtime/v4-dsh-control-dispatches/${refreshId}.accepted.json`, {
+        taskId: refreshId, sessionId, sha256: refreshRef.sha256, accepted: true, at: observed_at,
+      });
+      await put(`_exchange/dsh/receipts/${refreshId}.json`, {
+        task_id: refreshId, task_sha256: refreshRef.sha256, session_id: sessionId, cwd: root, producer: 'dsh',
+        record_type: 'dsh_receipt', state: 'needs_followup', execution_allowed: false,
+        result: { dedicated_transfer_readback: { ...pins, observed_at, original_share_tab_restored: true,
+          cloud_submissions: 0, target, target_readback_verified: true, account_matches: true,
+          current_official_challenge_visible: false, browser_binding: browser,
+          item_results: [{ item_rank: 1, browser_tab_id: browser.panTab,
+            site_rejection_visible: automatic === 'contract-rejected' }],
+        } },
+      });
+    }
   }
   if (automatic === 'browser-guard-existing-plan') await put(`_exchange/dsh/plans/${taskId}.json`, { taskId });
   if (!automatic) await put(beforePath, { schema_version: 1, plan_version: 'V4', record_type: 'dsh_receipt', producer: 'dsh', task_id: taskId,
@@ -203,6 +233,9 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
       const source = await tools.read({ file_path: join(root, '_ingest/wangzjk-to-pan/quick-ui.js') });
       assert.equal(source.lines[0].text, '// fixture');
       if (uncertain) throw new Error('internal protected data');
+      if (journalRootStop && attempts.length === 1 || renewedScopeStop && attempts.length <= 2) {
+        return { cloud_submissions: null, run_interrupted: true, blocked: 'PLAN_STOPPED_READ_JOURNAL_NO_REPLAY' };
+      }
       if (engineResult) return engineResult;
       if (attempts.length <= rootStops) {
         return { results: [], unresolved: [], verified: [], blocked: rootPreflightStop };
@@ -223,17 +256,60 @@ async function fixture(t, { changedBrowser = false, missingTool = '', uncertain 
     return put(`${dispatch}.native-corrective-admission.json`, { ...await controlAdmission(),
       followupAttemptRef: await pin(followupMarker), followupReceiptRef: await pin(followupPath), repairedSourceRef: await pin(sourcePath) });
   };
-  return { root, exec, executor, loadFast, calls, switches, attempts, admitFollowup, admitCorrection, args: { taskId } };
+  const admitJournal = async () => {
+    const files = {
+      officialReadbackRef: `_exchange/dsh/receipts/${taskId}-claim-stop-readback.json`,
+      journalRef: '_ingest/wangzjk-to-pan/state/journal.json',
+      repairedJournalRef: '_ingest/wangzjk-to-pan/lib/journal.py',
+      repairedCheckpointRef: '_ingest/wangzjk-to-pan/quick-checkpoint.py',
+      repairedFastRef: '_ingest/wangzjk-to-pan/fast-agent.mjs',
+      sourcePreclaimRef: `_ingest/wangzjk-to-pan/state/evidence/quick-source-${'1'.repeat(32)}.json`,
+      targetPreclaimRef: `_ingest/wangzjk-to-pan/state/evidence/quick-target-occupancy-${'2'.repeat(32)}.json`,
+    };
+    const pins = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([key, path]) => [key, await put(path, { key })])));
+    await put(`${dispatch}.native-followup-admission.json`, { ...await controlAdmission(), ...pins,
+      reason: 'JOURNAL_TARGET_REFUSED_BEFORE_CLAIM', routeRef, planRef });
+  };
+  const renewScope = async ({ rejected = false } = {}) => {
+    const requestId = 'transfer-' + '2'.repeat(40);
+    const refreshId = requestId + '-scope-' + '4'.repeat(24);
+    const pins = { transfer_request_ref, current_account_ref: automaticBindings.current_account_ref,
+      capacity_policy_ref: automaticBindings.capacity_policy_ref };
+    const refreshTaskRef = await put(`_exchange/control/tasks/${refreshId}.json`, {
+      task_id: refreshId, execution_allowed: false, inputs: pins,
+    });
+    const observed_at = new Date().toISOString();
+    const refreshReceiptRef = await put(`_exchange/dsh/receipts/${refreshId}.json`, {
+      producer: 'dsh', execution_allowed: false, task_sha256: refreshTaskRef.sha256, session_id: sessionId,
+      result: { dedicated_transfer_readback: { ...pins, observed_at, original_share_tab_restored: true,
+        cloud_submissions: 0, target, target_readback_verified: true, account_matches: true,
+        current_official_challenge_visible: false, browser_binding: browser,
+        item_results: [{ site_rejection_visible: rejected }],
+      } },
+    });
+    await put(`.runtime/v4-dsh-control-dispatches/${refreshId}.accepted.json`, {
+      taskId: refreshId, sessionId, sha256: refreshTaskRef.sha256, accepted: true, at: observed_at,
+    });
+    const officialReadbackRef = await put(`_exchange/dsh/receipts/${taskId}-followup-stop-readback.json`, { taskId });
+    const older = JSON.parse(await readFile(join(root, `${dispatch}.native-followup-admission.json`), 'utf8'));
+    await put(`${dispatch}.native-corrective-admission.json`, { ...older, observed_at,
+      reason: 'FRESH_SCOPE_EXPIRED_BEFORE_CLAIM', userEvent: { confirmed_at: observed_at },
+      followupAdmissionRef: await pin(`${dispatch}.native-followup-admission.json`),
+      followupAttemptRef: await pin(followupMarker), followupReceiptRef: await pin(followupPath),
+      officialReadbackRef, refreshTaskRef, refreshReceiptRef });
+  };
+  return { root, exec, executor, loadFast, calls, switches, attempts, admitFollowup, admitCorrection, admitJournal, renewScope, args: { taskId } };
 }
 
 test('uses the pinned batch scope for a first native run and preserves a prior pre-plan stop', async t => {
-  for (const mode of ['fresh', 'prior-stop', 'unknown-effect']) await t.test(mode, async sub => {
+  for (const mode of ['fresh', 'prior-stop', 'unknown-effect', 'contract-repair', 'contract-rejected']) await t.test(mode, async sub => {
     const setup = await fixture(sub, { automatic: mode });
     const primary = join(setup.root, beforePath);
     const before = mode === 'fresh' ? null : await readFile(primary, 'utf-8');
     const result = await runFormal(setup);
-    if (mode === 'unknown-effect') {
-      assert.equal(result.reason, 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED');
+    if (['unknown-effect', 'contract-rejected'].includes(mode)) {
+      assert.equal(result.reason, mode === 'unknown-effect' ? 'PROVEN_BEFORE_EFFECT_PREFLIGHT_REQUIRED'
+        : 'PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED');
       assert.equal(result.plan_published, false);
       assert.equal(setup.attempts.length, 0);
     } else {
@@ -241,6 +317,7 @@ test('uses the pinned batch scope for a first native run and preserves a prior p
       assert.equal(setup.attempts.length, 1);
       const marker = JSON.parse(await readFile(join(setup.root, primaryMarker), 'utf-8'));
       assert.match(marker.preflightRef.path, /-scope-[a-f0-9]{24}[.]json$/);
+      if (mode === 'contract-repair') assert.match(marker.contractRefreshRef.path, /-scope-3{24}[.]json$/);
       const repeat = await runFormal(setup);
       assert.equal(repeat.reason, 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY');
       assert.equal(setup.attempts.length, 1);
@@ -482,4 +559,34 @@ test('a verified corrective scope requires two exact safe stops and pinned repai
   assert.deepEqual(await Promise.all([afterPath, followupPath].map(path => readFile(join(route.root, path)))), originalReceipts);
   assert.equal((await runFormal(route)).reason, 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY');
   assert.equal(route.attempts.length, 3);
+});
+
+test('resumes a formally reconciled journal target once using the pinned admission', async t => {
+  const setup = await fixture(t, { automatic: 'contract-repair', journalRootStop: true });
+  assert.equal((await runFormal(setup)).state, 'readback_required');
+  const first = await readFile(join(setup.root, afterPath), 'utf8');
+  assert.equal((await runFormal(setup)).reason, 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY');
+  await setup.admitJournal();
+  assert.equal((await runFormal(setup)).state, 'transferred');
+  assert.equal(await readFile(join(setup.root, afterPath), 'utf8'), first);
+  assert.equal((await runFormal(setup)).reason, 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY');
+  assert.equal(setup.attempts.length, 2);
+});
+
+
+test('a new approved observation renews the original formal folder without reusing either slot', async t => {
+  const setup = await fixture(t, { automatic: 'contract-repair', renewedScopeStop: true });
+  assert.equal((await runFormal(setup)).state, 'readback_required');
+  await setup.admitJournal();
+  assert.equal((await runFormal(setup)).state, 'readback_required');
+  const original = await readFile(join(setup.root, afterPath), 'utf8');
+  const followup = await readFile(join(setup.root, followupPath), 'utf8');
+  await setup.renewScope({ rejected: true });
+  assert.equal((await runFormal(setup)).reason, 'CURRENT_FORMAL_SCOPE_RENEWAL_REQUIRED');
+  await setup.renewScope();
+  assert.equal((await runFormal(setup)).state, 'transferred');
+  assert.equal(await readFile(join(setup.root, afterPath), 'utf8'), original);
+  assert.equal(await readFile(join(setup.root, followupPath), 'utf8'), followup);
+  assert.equal((await runFormal(setup)).reason, 'NATIVE_ATTEMPT_EXISTS_RECONCILE_WITHOUT_REPLAY');
+  assert.equal(setup.attempts.length, 3);
 });

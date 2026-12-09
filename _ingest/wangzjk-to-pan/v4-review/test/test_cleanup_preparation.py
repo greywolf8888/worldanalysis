@@ -57,15 +57,13 @@ class CleanupPreparationTests(unittest.TestCase):
         self.assertEqual("edition", item["resource_version_id"])
         self.assertIsNone(report["actual_local_release_bytes"])
 
-    def test_stale_input_cannot_create_local_or_cloud_candidates_and_nc_never_counts(self):
+    def test_stale_input_cannot_create_candidates_or_publish_unidentified_developer_stubs(self):
         report = self.get({**self.observation, "sync_state": "pending_sync"})
         self.assertFalse(report["objects_available"])
         self.assertEqual([], report["object_groups"]["local_originals"])
         self.assertEqual([], report["object_groups"]["cloud_roots"])
-        nc = next(row for row in report["object_groups"]["unidentified"] if row["title"] == "NC 版本")
-        self.assertEqual(nc["state"], "needs_identity")
-        self.assertIsNone(nc["object"])
-        self.assertIsNone(nc["allocated_bytes"])
+        self.assertEqual([], report["object_groups"]["unidentified"])
+        self.assertIsNone(report["actual_local_release_bytes"])
 
     def retirement(self):
         original = self.project / "原片.mp4"
@@ -138,3 +136,24 @@ class CleanupPreparationTests(unittest.TestCase):
         self.assertEqual(row["state"], "needs_evidence")
         self.assertEqual(row["authorization_state"], "not_approved")
         self.assertIsNone(row["allocated_bytes"])
+
+    def test_frozen_candidate_name_is_only_accepted_for_isolation_not_final_reader(self):
+        entry = self.root / "阅读库/课程/课件/课程.md"
+        current = hashlib.sha256(b"same signed edition").hexdigest()
+        report = self.root / "reader.json"
+        check = {"file": "课程/课件/00 开始学习.md", "document_sha256": current, "mode": "preview",
+                 "reopened": True, "reachedBottom": True, "missingRawLinks": []}
+
+        def pin(value):
+            self.write(report, {"checks": [value]})
+            return {"path": str(report), "sha256": hashlib.sha256(report.read_bytes()).hexdigest()}
+
+        proof = pin(check)
+        cleanup.checked_folder_reader(self.root, proof, entry, current, candidate_entry=True)
+        with self.assertRaisesRegex(ValueError, "同版阅读"):
+            cleanup.checked_folder_reader(self.root, proof, entry, current)
+        for changed in ({"file": "别的课程/课件/00 开始学习.md"}, {"document_sha256": "f" * 64},
+                        {"reachedBottom": False}, {"missingRawLinks": ["missing.mp4"]}):
+            with self.assertRaisesRegex(ValueError, "同版阅读"):
+                cleanup.checked_folder_reader(self.root, pin({**check, **changed}), entry, current,
+                                              candidate_entry=True)

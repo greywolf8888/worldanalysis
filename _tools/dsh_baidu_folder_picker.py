@@ -150,45 +150,92 @@ def choose_official_download_parent(hwnd, staging_parent, *, task_id=None):
     def chord(modifier, key):
         return [(modifier, 0, 0), (key, 0, 0), (key, 0, KEY_UP), (modifier, 0, KEY_UP)]
 
-    wait_for(lambda: current_dialog(allow_background=True), '原生选目录窗口首次输入前未稳定置前',
-             seconds=PICKER_FOCUS_SETTLE_SECONDS)
-    keyboard(chord(win32con.VK_MENU, ord('D')))
-    address = wait_for(focused_edit, 'Alt+D 后未找到该对话框的实际地址输入框')
-    require(PureWindowsPath(control_text(address)).is_absolute(), '当前 Edit 未显示实际文件夹地址')
-    utf16 = str(path).encode('utf-16-le')
-    units = [int.from_bytes(utf16[index:index + 2], 'little') for index in range(0, len(utf16), 2)]
-    unicode_keys = [(0, unit, flags) for unit in units for flags in (KEY_UNICODE, KEY_UNICODE | KEY_UP)]
-    keyboard(chord(win32con.VK_CONTROL, ord('A')) + unicode_keys, edit=address)
-    wait_for(lambda: focused_edit() == address and PureWindowsPath(control_text(address)) == PureWindowsPath(path),
-             '实际地址框未精确读回本次预留 G 盘路径')
-    keyboard([(win32con.VK_RETURN, 0, 0), (win32con.VK_RETURN, 0, KEY_UP)], edit=address)
-    wait_for(lambda: focused_edit() != address, '原生目录导航未确认完成，请保持原对话框')
-    keyboard(chord(win32con.VK_MENU, ord('D')))
-    address = wait_for(focused_edit, '导航后未能重新核对实际地址框')
-    require(PureWindowsPath(control_text(address)) == PureWindowsPath(path), '原生对话框未实际进入本次 G 盘暂存位置')
-    current_dialog()
-    buttons = []
-
     def is_select(handle):
         return (win32gui.GetClassName(handle) == 'Button' and win32gui.GetDlgCtrlID(handle) == 1
                 and win32process.GetWindowThreadProcessId(handle)[1] == process
                 and win32gui.IsWindowVisible(handle) and win32gui.IsWindowEnabled(handle)
                 and re.sub(r'\(&[A-Za-z]\)', '', control_text(handle)).replace('&', '').strip().casefold() in SELECT_FOLDER)
 
-    def find_select(handle, unused):
-        if is_select(handle):
-            buttons.append(handle)
-        return True
+    def folder_controls():
+        if original_title != '选择下载目录':
+            return None
+        controls = {1090: [], 1152: [], 1: []}
 
-    win32gui.EnumChildWindows(hwnd, find_select, None)
-    require(len(buttons) == 1 and staging_parent_path(path, task_id=task_id) == path,
-            '没有找到唯一可核对的原生「选择文件夹」按钮')
-    current_dialog()
-    require(focused_edit() == address and PureWindowsPath(control_text(address)) == PureWindowsPath(path)
-            and win32gui.IsChild(hwnd, buttons[0]) and is_select(buttons[0]), '提交前原生对话框的地址或按钮已变化')
+        def collect(handle, unused):
+            if win32gui.GetParent(handle) == hwnd and (identifier := win32gui.GetDlgCtrlID(handle)) in controls:
+                controls[identifier].append(handle)
+            return True
+
+        win32gui.EnumChildWindows(hwnd, collect, None)
+        if any(len(handles) != 1 for handles in controls.values()):
+            return None
+        label, edit, button = (controls[identifier][0] for identifier in (1090, 1152, 1))
+        if (not all(win32process.GetWindowThreadProcessId(handle)[1] == process and win32gui.IsWindowVisible(handle)
+                    for handle in (label, edit, button))
+                or win32gui.GetClassName(label) != 'Static'
+                or control_text(label).strip().replace('：', ':') != '文件夹:'
+                or win32gui.GetClassName(edit) != 'Edit' or not win32gui.IsWindowEnabled(edit)
+                or win32gui.GetWindowLong(edit, win32con.GWL_STYLE) & win32con.ES_READONLY or not is_select(button)):
+            return None
+        return label, edit, button
+
+    def read_exact_folder(edit):
+        current_dialog()
+        return PureWindowsPath(control_text(edit)) == PureWindowsPath(path)
+
+    wait_for(lambda: current_dialog(allow_background=True), '原生选目录窗口首次输入前未稳定置前',
+             seconds=PICKER_FOCUS_SETTLE_SECONDS)
+    original_controls = folder_controls()
+    if original_controls:
+        _, folder_edit, button = original_controls
+        original_owner = win32gui.GetWindow(hwnd, win32con.GW_OWNER)
+
+        def same_folder_controls():
+            current_dialog()
+            return (win32gui.GetWindow(hwnd, win32con.GW_OWNER) == original_owner
+                    and folder_controls() == original_controls)
+
+        value = ctypes.create_unicode_buffer(str(path))
+        require(same_folder_controls(), '原生文件夹输入框或选择按钮已变化')
+        current_dialog()
+        send_message(folder_edit, win32con.WM_SETTEXT, 0, ctypes.addressof(value))
+        require(same_folder_controls() and read_exact_folder(folder_edit), '文件夹输入框未精确读回本次预留 G 盘路径')
+        require(staging_parent_path(path, task_id=task_id) == path, '本次预留 G 盘路径已变化')
+        require(same_folder_controls() and read_exact_folder(folder_edit)
+                and same_folder_controls(), '提交前文件夹输入框、路径或选择按钮已变化')
+    else:
+        keyboard(chord(win32con.VK_MENU, ord('D')))
+        address = wait_for(focused_edit, 'Alt+D 后未找到该对话框的实际地址输入框')
+        require(PureWindowsPath(control_text(address)).is_absolute(), '当前 Edit 未显示实际文件夹地址')
+        utf16 = str(path).encode('utf-16-le')
+        units = [int.from_bytes(utf16[index:index + 2], 'little') for index in range(0, len(utf16), 2)]
+        unicode_keys = [(0, unit, flags) for unit in units for flags in (KEY_UNICODE, KEY_UNICODE | KEY_UP)]
+        keyboard(chord(win32con.VK_CONTROL, ord('A')) + unicode_keys, edit=address)
+        wait_for(lambda: focused_edit() == address and PureWindowsPath(control_text(address)) == PureWindowsPath(path),
+                 '实际地址框未精确读回本次预留 G 盘路径')
+        keyboard([(win32con.VK_RETURN, 0, 0), (win32con.VK_RETURN, 0, KEY_UP)], edit=address)
+        wait_for(lambda: focused_edit() != address, '原生目录导航未确认完成，请保持原对话框')
+        keyboard(chord(win32con.VK_MENU, ord('D')))
+        address = wait_for(focused_edit, '导航后未能重新核对实际地址框')
+        require(read_exact_folder(address), '原生对话框未实际进入本次 G 盘暂存位置')
+        buttons = []
+
+        def find_select(handle, unused):
+            if is_select(handle):
+                buttons.append(handle)
+            return True
+
+        win32gui.EnumChildWindows(hwnd, find_select, None)
+        require(len(buttons) == 1 and staging_parent_path(path, task_id=task_id) == path,
+                '没有找到唯一可核对的原生「选择文件夹」按钮')
+        button = buttons[0]
+        current_dialog()
+        require(focused_edit() == address and read_exact_folder(address)
+                and win32gui.IsChild(hwnd, button) and is_select(button), '提交前原生对话框的地址或按钮已变化')
     uncertain = '选择结果未知，请回读官方客户端设置，勿重复点击'
+    current_dialog()
     try:
-        send_message(buttons[0], win32con.BM_CLICK)
+        send_message(button, win32con.BM_CLICK)
     except ValueError as error:
         raise ValueError(uncertain) from error
     wait_for(lambda: not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd), uncertain)
