@@ -236,6 +236,22 @@ def verify_companion(path):
     raise ValueError(f"该配套格式需要另外核对阅读性与跨文件依赖 {path}")
 
 
+def verify_original_attachment(path):
+    suffix = path.suffix.casefold()
+    if suffix in (".pdf", ".txt"):
+        return verify_companion(path)
+    if suffix in (".jpg", ".jpeg", ".png"):
+        from PIL import Image
+
+        with Image.open(path) as image:
+            expected_format = "PNG" if suffix == ".png" else "JPEG"
+            if image.format != expected_format:
+                raise ValueError(f"附件图像格式与扩展名不符 {path}")
+            image.load()
+            return {"width": image.width, "height": image.height}
+    raise ValueError(f"需要另行增加此附件的独立打开检查 {path}")
+
+
 def verify_stage(stage):
     stage = stage.resolve(strict=True)
     manifest = read(local_child(stage, MANIFEST))
@@ -269,9 +285,7 @@ def verify_stage(stage):
         if file["bytes"] != spec["bytes"] or file["hardlinks"] != 1:
             raise ValueError(f"独立副本大小发生变化或与共享原件硬链接 {path}")
         if spec["role"] == "attachment":
-            if path.suffix.lower() != ".pdf":
-                raise ValueError(f"需要另行增加此附件的独立打开检查 {path}")
-            inspections[name] = verify_pdf(path)
+            inspections[name] = verify_original_attachment(path)
         elif spec["role"] == "figure":
             inspections[name] = verify_figure(path)
         elif spec["role"] == "companion":

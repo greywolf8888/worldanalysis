@@ -5,6 +5,7 @@ from pathlib import Path
 
 from course_companions import verify_published_companions
 from project import ENTRY, local_child, named_entry, read, sha
+from reader_revision import PARENT, load as load_reader_revision, state_binding
 
 
 DATE_INDEX = Path(".obsidian/worldanalysis-project-dates.json")
@@ -65,8 +66,11 @@ def same_edition(package, vault, current=None):
     digest = locator["sha256"]
     preservation = None
     try:
-        parent = state["sha256"]
-        if parent != digest:
+        reader_revision = PARENT in state
+        parent = state.get(PARENT, state["sha256"])
+        if reader_revision and state["sha256"] != digest:
+            return None
+        if not reader_revision and parent != digest:
             from preservation_delivery import installed_derivative
 
             preservation = installed_derivative(package, vault, vault / locator["entry"], parent, digest)
@@ -84,6 +88,10 @@ def same_edition(package, vault, current=None):
                 or hashlib.sha256(publication["body"].encode("utf-8")).hexdigest() != parent):
             return None
         entry = local_child(vault, locator["entry"])
+        if reader_revision:
+            from project import CourseProject
+
+            load_reader_revision(CourseProject.open(package), publication, state_binding(state))
         companions = verify_published_companions(entry.parent.parent, publication)
         check = publication["obsidian"]["checks"]
         if (len(check) != 1 or check[0].get("document_sha256") != parent or check[0].get("reachedBottom") is not True
@@ -93,7 +101,7 @@ def same_edition(package, vault, current=None):
                 and not observed.get("render_sha256")):
             return None
         if not preservation and observed.get("render_sha256"):
-            render = local_child(package, f".course/work/日常库接口验收/{parent}.json")
+            render = local_child(package, f".course/work/日常库接口验收/{state['sha256']}.json")
             if sha(render) != observed["render_sha256"] or (companions and read(render).get("companions") != companions):
                 return None
         intake = local_child(package, ".course/ledger/intake.json")
@@ -106,6 +114,8 @@ def same_edition(package, vault, current=None):
 
             relation = {"parent_sha256": parent, "preservation": preservation,
                         "parent_scope_status": publication_scope(publication)["scope_status"]}
+        elif reader_revision:
+            relation["parent_sha256"] = parent
         return {"entry": locator["entry"], "sha256": digest, **relation,
                 "package": package, "publication": publication, "publication_path": publication_path,
                 "delivery_path": locator["delivery_path"], "intake_sha256": intake_digest}

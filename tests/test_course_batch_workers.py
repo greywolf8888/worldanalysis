@@ -1,21 +1,78 @@
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools/course_production"))
 
 import batch
+import batch_dispatch
+import handoff_order
 from batch_dispatch import dispatch
 from batch_workers import require_worker_publication, run_workers
 from project import CourseProject, put, read
 
 
 class AnalysisWorkersTests(unittest.TestCase):
+    def test_verified_whole_folder_with_empty_member_prepares_and_rechecks_its_identity(self):
+        worktree = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory(dir=worktree) as temporary:
+            workspace = Path(temporary).resolve()
+            root = workspace / '分析目标下载地址'
+            source = root / '01 示例课程/储存'
+            vault = root / '01 示例课程/分析结果'
+            folder = source / '课程'
+            folder.mkdir(parents=True)
+            (vault / '.obsidian').mkdir(parents=True)
+            (folder / '课程.pdf').write_bytes(b'%PDF-1.4\nfixture\n%%EOF\n')
+            (folder / '空说明.txt').write_bytes(b'')
+            registry = workspace / '整理结果/.course-dispatch/分类索引.json'
+            manifest = registry.parent / '批次状态.json'
+            queue = batch.scan_batch(source, vault)
+            queue['dispatch_registry'] = str(registry)
+            row, = queue['projects']
+            put(manifest, queue)
+            binding = {'category': source.parent.name, 'source': str(source), 'vault': str(vault),
+                       'manifest': str(manifest), 'layout': 'container'}
+            info = {'schema': 1, 'root': str(root), 'bindings': {binding['category']: binding},
+                    'v4_handoff': {'held': []}}
+            put(registry, info)
+            intake = {'source_folder': folder.relative_to(workspace).as_posix(), 'files': row['metadata'],
+                      'download_complete': True, 'download_receipt_ref': {'path': 'fixture.json', 'sha256': 'a'*64}}
+            proof = {'acquisition_scope': handoff_order.PROJECT_FOLDER, 'state': 'bytes_verified',
+                     'client_state': 'complete', 'download_complete': True, 'stable_scope_verified': True}
+            self.assertTrue(batch_dispatch.actual_intake(workspace, binding, row, intake, None, download=proof))
+            self.assertFalse(batch_dispatch.actual_intake(workspace, binding, row, intake, None))
+            planned = handoff_order.Planned({'acquisition_scope': handoff_order.PROJECT_FOLDER,
+                'order_mode': 'ready_ordered', 'order_revision': 1, 'confirmation_seq': 1,
+                'batch_id': 'fixture', 'observed_at': '2026-12-09T22:00:00+08:00'},
+                {'queue_item_id': 'fixture', 'resource_version_id': 'fixture-version', 'item_rank': 1}, binding, row, True, '')
+            with (patch.object(batch_dispatch, 'planned_work', return_value=[planned]),
+                  patch.object(batch_dispatch, 'legacy_partial_holds', return_value=set())):
+                selected = batch_dispatch.dispatch_selection([(binding, queue)], info, preparing=True)
+                self.assertIsNotNone(selected.pair)
+                version = batch_dispatch.local_priority_identity(workspace, binding, row)
+                job = run_workers(registry, 'reserve', session='fixture-worker')
+                self.assertEqual(job['source_version'], version)
+                CourseProject.initialize(Path(job['source']), Path(job['package']))
+                self.assertEqual(run_workers(registry, 'ready', ticket=job['ticket'])['state'], 'ready')
+                with patch.object(batch_dispatch, 'planned_work', return_value=[]):
+                    with self.assertRaisesRegex(ValueError, '尚未就绪'):
+                        batch_dispatch.local_priority_identity(workspace, binding, row)
+                wrong = replace(planned, plan={**planned.plan, 'acquisition_scope': 'recursive'})
+                with patch.object(batch_dispatch, 'planned_work', return_value=[wrong]):
+                    with self.assertRaisesRegex(ValueError, '尚未就绪'):
+                        batch_dispatch.local_priority_identity(workspace, binding, row)
+                (folder / '课程.pdf').write_bytes(b'changed after receipt')
+                with self.assertRaises(ValueError):
+                    batch_dispatch.local_priority_identity(workspace, binding, row)
+
     def test_three_worker_packages_recovery_fence_and_single_formal_handoff(self):
         worktree = Path(__file__).resolve().parents[1]
         with TemporaryDirectory(dir=worktree) as temporary:

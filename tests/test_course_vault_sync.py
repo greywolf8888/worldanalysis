@@ -12,9 +12,75 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools/course_prod
 from project import ENTRY, CourseProject, named_entry, put, sha, write
 import vault_delivery
 from vault_catalog import CATALOG, END, LEGACY_CATALOG, START, refresh_catalog
+from vault_dates import same_edition
 
 
 class CourseVaultSyncTest(unittest.TestCase):
+
+    def reader_candidate(self, project, publication):
+        tester = {"thread_id": "independent-fixture", "role": "测试agent", "reviewed_at": "2026-12-01T10:12:00+08:00"}
+        parent = sha(project.entry)
+        publication["review"] = {"independent_fact_review": {"reviewer": tester},
+                                 "snapshot": {"evidence": {"ledger/intake.json": sha(project.intake)}}}
+        publication["obsidian"] = {"checks": [{"document_sha256": parent, "reachedBottom": True}]}
+        put(project.ledger / f"publications/{parent}.json", publication)
+        body = self.root / "阅读精修.md"
+        review = self.root / "阅读精修验收.json"
+        write(body, publication["body"].replace("## 实操", "## 跟着做"))
+        put(review, {"schema_version": 1, "record_type": "course_reader_revision_review",
+                     "parent_body_sha256": sha(project.entry), "reader_body_sha256": sha(body),
+                     "decision": "通过", "reviewer": tester, "review_note": "核对模拟教学内容、图和材料链接。"})
+        return body, review
+
+
+    def test_reader_revision_is_bound_to_independent_approval_and_kept_by_deliver(self):
+        project, publication = self.course("阅读精修课")
+        normal = vault_delivery.install(project, publication, self.vault)
+        entry = Path(normal["entry"])
+        exact = self.reader_candidate(project, publication)
+        installed = vault_delivery.install(project, publication, reader_revision=exact)
+        self.assertEqual(installed["entry"], str(entry))
+        self.assertEqual(installed["publication_sha256"], sha(project.entry))
+        self.assertEqual(installed["sha256"], sha(exact[0]))
+        self.assertEqual(sha(entry), sha(exact[0]))
+        self.assertIsNone(installed["observation"])
+        self.assertEqual(vault_delivery.verify_installed(project, publication, installed), entry)
+        self.assertEqual(vault_delivery.install(project, publication), installed)
+        render = project.work / vault_delivery.RENDER_DIR / f"{installed['sha256']}.json"
+        put(render, {"checks": [{"document_sha256": installed["sha256"],
+            "file": entry.relative_to(self.vault).as_posix(), "images": [{"name": self.image.name}],
+            "sections": ["跟着做"], "mode": "preview", "reachedBottom": True, "reopened": True,
+            "horizontalOverflow": False, "visibleCitations": [], "closedAppendices": []}]})
+        observation = vault_delivery.automated_observation(project, publication, installed, render)
+        vault_delivery.confirm(project, publication, observation)
+        status = vault_delivery.delivery_status(project, publication, required=True)
+        self.assertEqual(status["status"], "已记录日常库重开")
+        self.assertEqual(status["publication_sha256"], sha(project.entry))
+        self.assertEqual(same_edition(project.folder, self.vault)["parent_sha256"], sha(project.entry))
+        write(entry, "# 用户写了不同的内容\n")
+        with self.assertRaisesRegex(ValueError, "保留读者修改"):
+            vault_delivery.install(project, publication)
+        self.assertEqual(entry.read_text(encoding="utf-8"), "# 用户写了不同的内容\n")
+        newer = self.edition(project, "经独立核验的新父版")
+        with self.assertRaisesRegex(ValueError, "原课程具名测试角色"):
+            vault_delivery.install(project, newer, reader_revision=exact)
+
+
+    def test_reader_revision_deliver_resumes_when_note_changed_but_state_write_was_interrupted(self):
+        project, publication = self.course("中断时恢复精修")
+        normal = vault_delivery.install(project, publication, self.vault)
+        exact = self.reader_candidate(project, publication)
+        with patch.object(vault_delivery, "put", side_effect=OSError("模拟保存交付状态前中断")):
+            with self.assertRaisesRegex(OSError, "中断"):
+                vault_delivery.install(project, publication, reader_revision=exact)
+        entry = Path(normal["entry"])
+        self.assertEqual(sha(entry), sha(exact[0]))
+        self.assertEqual(vault_delivery.delivery(project), normal)
+        self.assertEqual(vault_delivery.delivery_status(project, publication)["status"], "阅读库文件待核对")
+        resumed = vault_delivery.install(project, publication)
+        self.assertEqual(sha(entry), sha(exact[0]))
+        self.assertEqual(vault_delivery.verify_installed(project, publication, resumed), entry)
+
     image = Path("课件/原图/操作图.png")
     original = Path("原始资料/说明.txt")
 

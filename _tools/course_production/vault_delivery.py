@@ -8,6 +8,7 @@ from urllib.parse import quote, unquote
 from course_companions import ORIGINALS, course_file_references, image_outputs, verify_published_companions
 from project import ENTRY, ROOT, copy_file, file_lock, local_child, named_entry, put, read, sha
 from publish import verify_links
+import reader_revision as reader_edit
 from reader_review import chapters
 from vault_catalog import refresh_catalog
 
@@ -179,19 +180,24 @@ def verify_installed(project, publication, state):
     entry = Path(state["entry"])
     if entry not in (named_entry(target), local_child(target, ENTRY)):
         raise ValueError("阅读库教材路径不在已绑定的课程目录内")
-    expected = publication["outputs"][ENTRY_PATH]
-    if state["sha256"] != expected:
+    if state.get(reader_edit.PARENT, state["sha256"]) != publication["outputs"][ENTRY_PATH]:
         raise ValueError("阅读库还未交付课程包中的这一版")
+    body = reading_body(project, publication, state)
     if {path for path in entry.parent.rglob("*.md")} != {entry}:
         raise ValueError("阅读库本课需要保留唯一教材入口")
-    files = {**publication["outputs"], **linked_originals(project, publication["body"])}
+    files = {**publication["outputs"], **linked_originals(project, body), ENTRY_PATH: state["sha256"]}
     for name, digest in files.items():
         path = entry if name == ENTRY_PATH else local_child(target, name)
         if not path.is_file() or sha(path) != digest:
             raise ValueError(f"阅读库的文件与验收版本不一致 {path}")
-    verify_published_companions(target, publication)
-    verify_links(target, {entry.relative_to(target).as_posix(): publication["body"]}, art_root=target)
+    verify_published_companions(target, {**publication, "body": body})
+    verify_links(target, {entry.relative_to(target).as_posix(): body}, art_root=target)
     return entry
+
+
+def reading_body(project, publication, state):
+    binding = reader_edit.state_binding(state)
+    return reader_edit.load(project, publication, binding)[1] if binding else publication["body"]
 
 
 def check_legacy_links(vault, entry):
@@ -205,7 +211,7 @@ def check_legacy_links(vault, entry):
             raise ValueError(f"旧笔记有入链，请先在 Obsidian 内重命名以更新引用 {note}")
 
 
-def install_new_folder(project, vault, target, entry, body, assets, digest):
+def install_new_folder(project, vault, target, entry, body, assets, digest, source):
     # One folder arrival lets the open reader index a complete course rather than a burst of partial files.
     config = local_child(vault, ".obsidian")
     staging_parent = vault.parent if vault.parent != vault and vault.parent.stat().st_dev == vault.stat().st_dev else config
@@ -220,7 +226,7 @@ def install_new_folder(project, vault, target, entry, body, assets, digest):
         relative_entry = entry.relative_to(target)
         for name, fingerprint in assets.items():
             copy_file(local_child(project.folder, name), local_child(staged, name), fingerprint)
-        copy_file(project.entry, local_child(staged, relative_entry), digest)
+        copy_file(source, local_child(staged, relative_entry), digest)
         verify_links(staged, {relative_entry.as_posix(): body}, art_root=staged)
         with file_lock(local_child(vault, ".obsidian/worldanalysis-install.lock"), blocking=True):
             relative_target = target.relative_to(vault)
@@ -232,7 +238,7 @@ def install_new_folder(project, vault, target, entry, body, assets, digest):
             staged.rename(target)
 
 
-def update_existing_folder(project, target, entry, current, old_sha, body, assets, digest):
+def update_existing_folder(project, target, entry, current, old_sha, body, assets, digest, source):
     missing = []
     for name, fingerprint in assets.items():
         asset = local_child(target, name)
@@ -257,11 +263,11 @@ def update_existing_folder(project, target, entry, current, old_sha, body, asset
         if entry.exists():
             raise ValueError(f"交付期间出现同名教材 {entry}")
         current.rename(entry)
-    copy_file(project.entry, entry, digest)
+    copy_file(source, entry, digest)
     return not missing
 
 
-def install(project, publication, vault=None, folder=None, reviewed_previous=None):
+def install(project, publication, vault=None, folder=None, reviewed_previous=None, *, reader_revision=None):
     previous = delivery(project)
     if preservation_blocks_ordinary_install(project, previous):
         raise ValueError("正式入口使用独立保全版或正在保全换版，请沿原保全入口处理")
@@ -279,6 +285,8 @@ def install(project, publication, vault=None, folder=None, reviewed_previous=Non
             raise ValueError("相同项目名已有阅读入口，请在业务大类下使用本项目的稳定版本目录")
     if previous and any(previous[key] != value for key, value in binding.items()):
         raise ValueError("课程已经绑定阅读库入口，请沿同一入口更新")
+    if reader_revision and not previous:
+        raise ValueError("须先交付原已签收教材，再对同一阅读入口精修")
     if target != project.folder and (target.is_relative_to(project.folder)
                                      or project.folder.is_relative_to(target)
                                      or project.folder.is_relative_to(vault)):
@@ -289,7 +297,8 @@ def install(project, publication, vault=None, folder=None, reviewed_previous=Non
     if legacy != entry and legacy.exists() and entry.exists():
         raise ValueError("阅读库同时存在旧入口和同名教材，请先核对两篇内容")
     current = legacy if legacy.is_file() else entry
-    expected = publication["outputs"][ENTRY_PATH]
+    revision, source, body = reader_edit.pick(project, publication, reader_revision)
+    expected = revision["sha256"] if revision else publication["outputs"][ENTRY_PATH]
     old_sha = sha(current) if current.is_file() else None
     if old_sha and old_sha not in {expected, reviewed_previous, previous["sha256"] if previous else None}:
         raise ValueError(f"阅读库已有不同的教材，请核对并保留读者修改后再接管 {current} ({old_sha})")
@@ -299,23 +308,28 @@ def install(project, publication, vault=None, folder=None, reviewed_previous=Non
         check_legacy_links(vault, current)
 
     verify_published_companions(project.folder, publication)
-    assets = {**publication["outputs"], **linked_originals(project, publication["body"])}
+    if reader_revision:
+        verify_links(project.folder, {ENTRY_PATH: body}, art_root=project.folder)
+    assets = {**publication["outputs"], **linked_originals(project, body)}
     assets.pop(ENTRY_PATH)
+    if reader_revision:
+        source = reader_edit.save(project, publication, revision, reader_revision)
     if target.exists():
         assets_unchanged = update_existing_folder(
-            project, target, entry, current, old_sha, publication["body"], assets, expected)
+            project, target, entry, current, old_sha, body, assets, expected, source)
     else:
-        install_new_folder(project, vault, target, entry, publication["body"], assets, expected)
+        install_new_folder(project, vault, target, entry, body, assets, expected, source)
         assets_unchanged = False
 
-    verify_published_companions(target, publication)
+    verify_published_companions(target, {**publication, "body": body})
 
     already_installed = (previous and previous["entry"] == str(entry) and previous["sha256"] == expected
-                         and old_sha == expected and assets_unchanged)
+                         and reader_edit.state_binding(previous) == revision and old_sha == expected and assets_unchanged)
     if already_installed:
         state = previous
     else:
         state = {**binding, "entry": str(entry), "uri": obsidian_uri(entry), "sha256": expected,
+                 **(revision or {}),
                  "installed_at": datetime.now(timezone.utc).isoformat(), "observation": None}
         put(project.ledger / DELIVERY, state)
     # Register this delivery even before reader confirmation, so an intervening
@@ -335,7 +349,7 @@ def confirm(project, publication, observed, *, refresh=True):
             or observed.get("mode") != "preview" or not all(
                 observed.get(key) is True for key in ("reopened", "reached_bottom", "references_collapsed")
             ) or observed.get("visible_citations") is not False
-            or observed.get("section_seen") not in chapters(publication["body"])
+            or observed.get("section_seen") not in chapters(reading_body(project, publication, state))
             or images and observed.get("image_seen") not in images
             or not observed.get("note", "").strip()):
         raise ValueError("需记录同一版教材在日常 Obsidian 库重开后的章节、配图和阅读结果")
@@ -353,11 +367,12 @@ def automated_observation(project, publication, state, render_file):
     render = read(render_file)
     check_render(render, state["sha256"],
                  companions=publication.get("review", {}).get("snapshot", {}).get("companions"),
-                 require_companion_reading="companion_reading" in publication.get("obsidian", {}))
+                 require_companion_reading="companion_reading" in publication.get("obsidian", {}),
+                 require_source_appendix=reader_edit.PARENT not in state)
     view = render["checks"][0]
     target = entry.parent.parent
     relative = f"{target.name}/{entry.relative_to(target).as_posix()}"
-    sections = tuple(chapters(publication["body"]))
+    sections = tuple(chapters(reading_body(project, publication, state)))
     files = image_outputs(publication)
     rendered_images = {f"{ENTRY.parent.as_posix()}/原图/{item['name']}" for item in view["images"]}
     if (view["file"] != relative or not view.get("reopened")
@@ -370,13 +385,13 @@ def automated_observation(project, publication, state, render_file):
         "render_sha256": sha(render_file),
         "mode": "preview", "reopened": True, "reached_bottom": True, "references_collapsed": True,
         "visible_citations": False, "section_seen": sections[-1], "image_seen": next(iter(sorted(files)), None),
-        "note": "直接读取日常库中的交付文件，在独立 Obsidian 环境用接口重开同路径副本，由章首核阅至折叠出处和页尾。",
+        "note": "从阅读库交付文件建立同路径快照，在独立 Obsidian 环境重开并核阅至页尾。",
     }
 
 
 def delivery_status(project, publication, required=False):
     state = delivery(project)
-    if state and state["sha256"] == publication["outputs"][ENTRY_PATH]:
+    if state and state.get(reader_edit.PARENT, state["sha256"]) == publication["outputs"][ENTRY_PATH]:
         if preserved := preservation_state(project, state):
             reopened = preserved["status"] == "独立成品已重开"
             if required and not reopened:
@@ -399,6 +414,8 @@ def delivery_status(project, publication, required=False):
         result = {"status": "已记录日常库重开" if observation else "待在日常库重开",
                   "entry": state["entry"], "uri": obsidian_uri(entry), "sha256": state["sha256"],
                   "method": observation.get("method", "日常窗口观察") if observation else None}
+        if revision := reader_edit.state_binding(state):
+            result.update(revision)
         if required and not observation:
             raise ValueError(f"已更新 {entry}，尚待 Obsidian 重开核验")
         return result

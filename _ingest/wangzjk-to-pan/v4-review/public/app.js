@@ -949,7 +949,10 @@ function playbookGroup(group) {
         for (const quote of comparison.evidence?.[side] || []) pair.append(el('blockquote', quote));
       }
       if (comparison.reason) pair.append(el('p', comparison.reason));
-      pair.append(decisionDifference(comparison, '前列项目', '后列项目'));
+      const left = entries.get(comparison.left);
+      const right = entries.get(comparison.right);
+      pair.append(decisionDifference(comparison, left?.author || left?.title || '所选项目',
+                                    right?.author || right?.title || '对照项目'));
       details.append(pair);
     }
     section.append(details);

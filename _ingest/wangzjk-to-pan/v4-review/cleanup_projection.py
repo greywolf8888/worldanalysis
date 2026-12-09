@@ -229,6 +229,61 @@ def folder_matches(workspace, root, expected):
     return not directories and not files
 
 
+def shared_video_members(workspace, scope, entry):
+    """Read an independently approved custody successor; never relax old execution scopes."""
+    path = workspace / '_exchange/codex/cleanup/reader-media-sharing' / scope['scope_sha256'] / 'receipt.json'
+    if not path.is_file():
+        return {}
+    path = exact_path(workspace, path, 'file')
+    state = read_object(path, limit=4_000_000)
+    shared = state['scope']
+    pairs = shared['pairs']
+    review_ref = state['independent_review']
+    review_path = exact_path(workspace, review_ref['path'], 'file')
+    review = json.loads(checked_bytes(review_path, review_ref['sha256'], 2_000_000).decode('utf-8-sig'))
+    roles = read_object(workspace / RESULTS / '生产控制/上线状态.json')
+    who = review['reviewer']
+    original_ref = shared['mother_receipt']
+    original = exact_path(workspace, original_ref['path'], 'file')
+    checked_bytes(original, original_ref['sha256'], 8_000_000)
+    if (state['state'] != 'verified' or state['pending'] is not None
+            or state['removed'] != list(range(len(pairs))) or not pairs
+            or shared['method'] != 'same_project_exact_reader_video_allocation'
+            or shared['editable_companions_included'] is not False
+            or shared['mother_scope_sha256'] != scope['scope_sha256'] or shared['basis'] != scope['basis']
+            or digest({k: v for k, v in shared.items() if k != 'scope_sha256'}) != shared['scope_sha256']
+            or original != workspace / PROJECT_FOLDER_RECEIPTS / scope['scope_sha256'] / 'receipt.json'
+            or review['kind'] != 'exact_reader_video_allocation_review' or review['decision'] != '通过'
+            or who['role'] != '测试agent' or who['thread_id'] != roles['test_thread']
+            or not datetime.fromisoformat(who['reviewed_at']).tzinfo
+            or shared['scope_sha256'] not in review['approved_scope_sha256']
+            or not isinstance(state['authorization_reference'], str) or not state['authorization_reference'].strip()):
+        raise ValueError('正式原片共用缺少同版独验和释放回读')
+    checked_folder_reader(workspace, state['reader_after_release'], entry, scope['basis']['current_body_sha256'])
+    frozen = scoped_members(scope['retained'])
+    result = {}
+    for index, pair in enumerate(pairs):
+        name = pair['name']
+        keeper, candidate = pair['keeper'], pair['candidate']
+        old = frozen[name]
+        linked = {**keeper, 'hardlinks': keeper['hardlinks'] + 1}
+        canonical = exact_path(workspace, keeper['path'], 'file')
+        reader = exact_path(workspace, candidate['path'], 'file')
+        if (name in result or Path(name).suffix.casefold() != '.mp4'
+                or canonical != normalize_path(workspace, Path(scope['retained_root']) / name)
+                or reader != normalize_path(workspace, entry.parent.parent / '原始资料' / name)
+                or any(keeper[k] != old[k] for k in ('volume_id', 'file_id', 'bytes', 'hardlinks', 'mtime_ns', 'sha256'))
+                or candidate['sha256'] != old['sha256'] or candidate['hardlinks'] != 1
+                or candidate['bytes'] != old['bytes'] or candidate['volume_id'] != old['volume_id']
+                or candidate['file_id'] == old['file_id']
+                or scope['reader_assets'].get('原始资料/' + name) != old['sha256']
+                or not member_matches(canonical, linked) or not member_matches(reader, linked)
+                or (path.parent / f'{index}.mp4').exists()):
+            raise ValueError('正式原片共用的路径或物理身份已变化')
+        result[name] = linked
+    return result
+
+
 def checked_folder_reader(workspace, reference, entry, current, *, candidate_entry=False):
     path = exact_path(workspace, reference["path"], "file")
     report = json.loads(checked_bytes(path, reference["sha256"], 1_000_000).decode("utf-8-sig"))
@@ -276,9 +331,12 @@ def project_folder_object(workspace, receipt_path, receipt, scope, project, batc
             or {name: item["bytes"] for name, item in source_files.items()} != registered_sizes
             or {name: item["sha256"] for name, item in source_files.items()} != signed_sources):
         raise ValueError("原件与保留件清单不一致")
+    shared = (shared_video_members(workspace, scope, entry)
+              if any(not member_matches(exact_path(workspace, kept_root / name, 'file'), kept)
+                     for name, kept in kept_files.items()) else {})
     for name, kept in kept_files.items():
         if (kept["sha256"] != source_files[name]["sha256"]
-                or not member_matches(exact_path(workspace, kept_root / name, "file"), kept)):
+                or not member_matches(exact_path(workspace, kept_root / name, "file"), shared.get(name, kept))):
             raise ValueError("项目保留件已有变化")
     original_present = inspect_path(origin, "directory")[0] == "observed"
     staged = exact_path(workspace, receipt_path.parent / "original", "directory", allow_missing=True)

@@ -20,7 +20,12 @@ _MONETIZATION = re.compile(r'广告分成|平台分成|带货佣金|达人佣金
 _COST = re.compile(r'(?:预算|成本|费用|订阅|算力|人工|投入工时|设备).{0,18}(?:\d|免费|付费|按次|每月|每天|显存)|'
                    r'(?:每月|每年|按次|每人).{0,12}(?:\d+\s*(?:元|美元|小时)|付费)|'
                    r'(?:免费额度|显存|工作时长|人工投入|最低配置).{0,12}\d')
-_MATERIAL = re.compile(r'提示词|模板|工作流文件|可编辑|素材包|工程文件|案例|配套资料|脚本')
+_MATERIAL = re.compile(r'提示词模板|模板|文案库|工作流文件|可编辑文件|素材包|工程文件|配套资料|脚本(?:文件|模板|包)|SOP', re.I)
+_MATERIAL_FILE = re.compile(r'\.(?:pdf|docx?|xlsx?|pptx?|csv|zip|rar|7z|json|py|js|png|jpe?g)\s*$', re.I)
+_GENERIC_LESSON = re.compile(r'^(?:第?[零一二三四五六七八九十百\d]+(?:天|课|讲)|Day\s*\d+|开营仪式|课程介绍|使用指南|答疑(?:加餐)?(?:作业辅导)?(?:答疑)?(?:[（(][一二三四五六七八九十\d]+[)）])?)$', re.I)
+_CORE_LESSON = re.compile(r'第\s*[零一二三四五六七八九十\d]+\s*[课讲]|^\s*\d+[.．、]')
+_METHOD_DETAIL = re.compile(r'定位|选题|文案|剪辑|分发|运营|流程|工作流|搭建|公转私|盈利模型|成交内容|叙事|信任|制作|绘制|编写|操作|拆解|(?:产品|绝活).{0,3}化|智能体')
+_METHOD_CLAIM = re.compile(r'(?:年入|收入|营收|业绩|[赚賺]钱|变现|涨粉|获客|成交|流量).{0,12}\d|\d.{0,6}(?:万|倍|%|％)|一人顶')
 _MEDIA = re.compile(r'\.(?:mp4|mkv|avi|mov|pdf|docx?)$', re.I)
 _TREE = re.compile(r'^[│├└─\s]+')
 _LEADING = re.compile(r'^(?:第\s*[零一二三四五六七八九十\d]+\s*(?:课|讲|章)\s*[:：.、-]?|\d{1,3}(?:[.．]\d{1,3}){0,2}[.．、)\]：:\s-]*)\s*')
@@ -97,6 +102,52 @@ def chosen_lines(lines, pattern, maximum):
     return result
 
 
+def method_lines(lines, outline):
+    """Prefer actual lesson subjects; generic day names are navigation, not methods."""
+    lessons = []
+    material_keys = {outline_key(line) for line in lines if _MATERIAL_FILE.search(line)}
+    for key, label in outline.items():
+        subject = re.sub(r'^\s*\[\d+\][–—-]*\s*', '', label)
+        subject = _LEADING.sub('', subject).strip()
+        if (_GENERIC_LESSON.fullmatch(subject) or key in material_keys
+                or not _METHOD_DETAIL.search(subject) or _METHOD_CLAIM.search(subject)):
+            continue
+        lessons.append((not bool(_CORE_LESSON.search(label)), label))
+    result = list(dict.fromkeys(label for _, label in sorted(lessons, key=lambda item: item[0])))[:4]
+    if result:
+        return result
+    author_bio = False
+    for line in lines:
+        if _OUTLINE_START.match(line.strip()):
+            author_bio = False
+        heading = re.search(r'主讲介绍|讲师介绍|作者简介|主讲老师介绍', line)
+        if heading:
+            line = line[:heading.start()]
+            author_bio = True
+        elif author_bio:
+            continue
+        # Preserve source clauses verbatim; omit claims rather than turning them into current outcomes.
+        for clause in re.split(r'[，。；;]', line):
+            entry = visible(clause, 140)
+            if (entry and len(entry) <= 100 and _METHOD_DETAIL.search(entry)
+                    and not _METHOD_CLAIM.search(entry) and not _MATERIAL_FILE.search(entry)
+                    and not _MATERIAL.search(entry) and not re.search(r'经验|[赚賺]钱|课程来自', entry)
+                    and entry not in result):
+                result.append(entry)
+            if len(result) == 4:
+                return result
+    return result
+
+
+def material_lines(lines):
+    """Describe named companion clues, not every mention of a case or a sales script."""
+    files = list(dict.fromkeys(entry for line in lines if _MATERIAL_FILE.search(line)
+                              and (entry := visible(line))))
+    if files:
+        return files[:3]
+    return chosen_lines([clause.strip() for line in lines for clause in re.split(r'[，。；;]', line)], _MATERIAL, 3)
+
+
 def named_author(row, lines):
     author = (row.get('analysis') or {}).get('author')
     if author and any(author in line for line in [row.get('title') or '', *lines]):
@@ -139,10 +190,10 @@ def summary(row, progress_fields):
         'site_label':row.get('site_label'), 'version_label':row.get('version_label'),
         'published_at':row.get('published_at'), 'introduction':published_intro(source_coverage),
         'author':named_author(row, lines), 'objective':visible(analysis.get('goal')),
-        'methods':list(outline.values())[:4] or chosen_lines(lines, _METHOD, 3),
+        'methods':method_lines(lines, outline),
         'tools':list(tools.values())[:8], 'conditions':chosen_lines(lines, _CONDITIONS, 3),
         'monetization':chosen_lines(lines, _MONETIZATION, 3), 'costs':chosen_lines(lines, _COST, 3),
-        'materials':chosen_lines(lines, _MATERIAL, 3),
+        'materials':material_lines(lines),
     }
     fields.update({key:progress_fields[key] for key in ('analysis_state','analysis_scope','textbook_href')
                    if progress_fields.get(key)})

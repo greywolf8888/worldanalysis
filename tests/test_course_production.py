@@ -22,6 +22,39 @@ OBSIDIAN = os.environ.get("WORLDANALYSIS_TEST_OBSIDIAN")
 
 
 class CourseProductionTest(unittest.TestCase):
+
+    def test_evidence_copy_does_not_share_the_intake_file_identity(self):
+        with patch.object(sys, "path", [str(CLI.parent), *sys.path]):
+            from project import CourseProject, copy_file, sha
+
+        with TemporaryDirectory(dir=ROOT.parent) as temporary:
+            root = Path(temporary)
+            intake = root / "统一收件/项目"
+            intake.mkdir(parents=True)
+            source = intake / "讲义.txt"
+            source.write_bytes(b"signed original")
+            expected = sha(source)
+            package = CourseProject.initialize(intake, root / "课程包")
+            self.assertFalse(source.samefile(package.raw / source.name))
+
+            alias = root / "取证副本.txt"
+            copy_file(source, alias, expected, independent=True)
+            self.assertFalse(source.samefile(alias))
+            self.assertEqual(alias.stat().st_nlink, 1)
+            self.assertEqual(sha(alias), expected)
+
+            legacy = root / "既有别名.txt"
+            os.link(source, legacy)
+            copy_file(source, legacy, expected)
+            self.assertTrue(legacy.samefile(source))
+            with self.assertRaisesRegex(ValueError, "独立副本路径"):
+                copy_file(source, source, expected, independent=True)
+            copy_file(source, legacy, expected, independent=True)
+            self.assertFalse(legacy.samefile(source))
+            self.assertEqual(legacy.stat().st_nlink, 1)
+            self.assertEqual(source.stat().st_nlink, 1)
+            self.assertEqual(sha(source), sha(legacy))
+
     def test_key_step_requires_original_time_in_its_own_readable_paragraph(self):
         with patch.object(sys, "path", [str(CLI.parent), *sys.path]):
             from acceptance import nearby_figures

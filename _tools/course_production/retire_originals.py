@@ -329,7 +329,9 @@ def operate(workspace, scope, action, decision=None, executable=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("trigger", "plan", "stage", "status", "finalize", "restore", "handoff"))
+    parser.add_argument("action", choices=("trigger", "plan", "stage", "status", "finalize", "restore", "handoff",
+                                           "project-plan", "project-stage", "project-status", "project-finalize",
+                                           "project-restore", "project-handoff"))
     parser.add_argument("workspace", type=Path)
     parser.add_argument("input", type=Path)
     parser.add_argument("--decision", type=Path)
@@ -341,7 +343,16 @@ def main():
     try:
         workspace = args.workspace.resolve(strict=True)
         payload = read(workspace_path(workspace, args.input))
-        if args.action in ("trigger", "plan"):
+        if args.action.startswith("project-"):
+            import retire_project_folder
+
+            action = args.action.removeprefix("project-")
+            if action == "finalize" and args.obsidian_exe is None:
+                raise ValueError("整套清理需指定 Obsidian，用于暂存后和实际移除后重开")
+            result = (retire_project_folder.plan(workspace, payload) if action == "plan" else
+                      retire_project_folder.operate(workspace, payload.get("scope", payload), action,
+                                                    args.decision, args.obsidian_exe))
+        elif args.action in ("trigger", "plan"):
             triggers = {"minimum_free_percent": args.minimum_free_percent, "next_task_bytes": args.next_task_bytes,
                         "stage_complete": args.stage_complete}
             pressure = cleanup_pressure(workspace, **triggers)

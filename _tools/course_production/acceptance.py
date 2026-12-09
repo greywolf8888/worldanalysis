@@ -426,14 +426,14 @@ def validate_scope_against_template(body, review, template):
     validate_scope_review(body, review)
 
 
-def check_render(render, digest, *, companions=None, require_companion_reading=False):
+def check_render(render, digest, *, companions=None, require_companion_reading=False, require_source_appendix=True):
     checks = render.get("checks", [])
     if len(checks) != 1:
         raise ValueError("需要这一篇教材的 Obsidian 阅读回执")
     view = checks[0]
     if not (view["document_sha256"] == digest and view["mode"] == "preview" and view["reachedBottom"]
             and not view["horizontalOverflow"] and not view["visibleCitations"]
-            and "原课与配套资料" in view["closedAppendices"]
+            and ("原课与配套资料" in view["closedAppendices"]) == require_source_appendix
             and render.get("companions", {}) == (companions or {})):
         raise ValueError("Obsidian 回执与当前教材或阅读要求不一致")
     if require_companion_reading or "companion_reading" in render:

@@ -332,17 +332,26 @@ class Library:
 
     @staticmethod
     def set_topics(row, source, reviewed, *, manual=False, repository_links=()):
-        category, subtopic = project_topic(source['title'], source['paragraphs'], source['excerpt'], reviewed,
-                                           manual=manual, source_checked=source['coverage'] in {
-                                               'complete', 'partial', 'image_only'})
-        secondary = displayed_secondary_topic(category, reviewed, manual=manual)
-        business = business_topic(category, subtopic, source['title'], source['paragraphs'], source['excerpt'])
-        live_platforms = project_platforms(source['title'], source['paragraphs'], source['excerpt'], reviewed,
-                                           manual=manual, github_links=repository_links)
-        row.update(category=category, category_label=TAXONOMY.get(category, ('', ()))[0], subcategory=subtopic,
-                   secondary_category=secondary, business_category=business,
-                   business_category_label=BUSINESS_CATEGORIES.get(business, ''),
-                   platforms=[{'id': platform, 'label': PLATFORM_LABELS[platform]} for platform in live_platforms])
+        from catalog_topic_cache import ACTIVE, projection_key
+        cache = ACTIVE.get()
+        key = projection_key(source, reviewed, manual, repository_links) if cache else None
+        fields = cache.get(key) if cache else None
+        if fields is None:
+            category, subtopic = project_topic(source['title'], source['paragraphs'], source['excerpt'], reviewed,
+                                               manual=manual, source_checked=source['coverage'] in {
+                                                   'complete', 'partial', 'image_only'})
+            secondary = displayed_secondary_topic(category, reviewed, manual=manual)
+            business = business_topic(category, subtopic, source['title'], source['paragraphs'], source['excerpt'])
+            live_platforms = project_platforms(source['title'], source['paragraphs'], source['excerpt'], reviewed,
+                                               manual=manual, github_links=repository_links)
+            fields = dict(category=category, category_label=TAXONOMY.get(category, ('', ()))[0], subcategory=subtopic,
+                          secondary_category=secondary, business_category=business,
+                          business_category_label=BUSINESS_CATEGORIES.get(business, ''),
+                          platforms=[{'id': platform, 'label': PLATFORM_LABELS[platform]} for platform in live_platforms])
+            if cache:
+                cache.remember(key, fields)
+        row.update(fields)
+        subtopic = fields['subcategory']
         row['_search'] = norm(' '.join([row['title'], row['site_label'], row['site_id'], row['excerpt'],
             row['business_category_label'], row['category_label'], subtopic, *(p['label'] for p in row['platforms']),
             *row['source_categories'], *source['paragraphs']]))
@@ -573,6 +582,14 @@ def catalog_input_stamp():
 
 
 def open_index(*, include_semantic_catalog=True):
+    from catalog_topic_cache import topic_cache
+    with topic_cache(SEMANTIC_DB) as cache:
+        library = _open_index(include_semantic_catalog=include_semantic_catalog)
+    library.topic_cache_stats = dict(cache.stats)
+    return library
+
+
+def _open_index(*, include_semantic_catalog=True):
     data_stamp=catalog_input_stamp()
     store=CatalogStore(SEMANTIC_DB)
     catalog_revision=store.revision()

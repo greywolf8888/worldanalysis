@@ -239,6 +239,40 @@ def refresh_status(workspace):
                     'observed_volume_delta_bytes':row['observed_volume_delta_bytes'],
                     'evidence':{'path':path.relative_to(workspace).as_posix(),
                                 'sha256':hashlib.sha256(raw).hexdigest()}})
+    shared_root = workspace / '_exchange/codex/cleanup/reader-media-sharing'
+    for path in shared_root.glob('*/receipt.json'):
+        if path.resolve() != path or path.stat().st_size > 4_000_000:
+            continue
+        raw = path.read_bytes()
+        row = json.loads(raw)
+        if row.get('state') != 'verified' or type(row.get('observed_volume_delta_bytes')) is not int:
+            continue
+        at = datetime.fromisoformat(row['verified_at'])
+        if at < baseline_at:
+            continue
+        scope = row['scope']
+        original_ref = scope['mother_receipt']
+        original_path = Path(original_ref['path'])
+        try:
+            if (not original_path.is_relative_to(workspace) or original_path.resolve() != original_path
+                    or original_path.stat().st_size > 4_000_000):
+                continue
+            original_raw = original_path.read_bytes()
+            if hashlib.sha256(original_raw).hexdigest() != original_ref['sha256']:
+                continue
+            sys.path.insert(0, str(workspace / '_ingest/wangzjk-to-pan/v4-review'))
+            from cleanup_projection import shared_video_members
+            mother_scope = json.loads(original_raw)['scope']
+            members = shared_video_members(workspace, mother_scope, Path(scope['basis']['entry']))
+            if len(members) != len(scope['pairs']):
+                continue
+        except (OSError, ValueError, KeyError, TypeError, ImportError):
+            continue
+        operations.append({'title': '正式保留库与阅读库的原片重复占用', 'files': len(members),
+            'observed_volume_delta_bytes': row['observed_volume_delta_bytes'],
+            'retired_allocation_bytes': row['retired_allocation_bytes'],
+            'evidence': {'path': path.relative_to(workspace).as_posix(),
+                         'sha256': hashlib.sha256(raw).hexdigest()}})
     usage = shutil.disk_usage(workspace)
     report = {'schema_version':1, 'record_type':'workspace_storage_status',
               'observed_at':datetime.now(timezone.utc).isoformat(),

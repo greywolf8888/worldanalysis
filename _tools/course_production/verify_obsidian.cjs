@@ -25,7 +25,7 @@ function companionProse(body) {
   }).join("\n");
 }
 
-async function prepareNote(vault, cases, folder, preview, rel, companion = null, publishedCompanions = {}) {
+async function prepareNote(vault, cases, folder, preview, rel, companion = null, publishedCompanions = {}, readerRevision = false) {
   const name = path.basename(folder);
   const note = path.join(preview, rel);
   const body = await fs.readFile(note, "utf8");
@@ -90,8 +90,8 @@ async function prepareNote(vault, cases, folder, preview, rel, companion = null,
       else if (error.code !== "EEXIST") throw error;
     }
   }
-  const provenance = [...linkBody.matchAll(/<!-- (段落出处|配图出处) (.+?) -->/g)];
-  if (!companion && (!provenance.some(match => match[1] === "段落出处") ||
+  const provenance = readerRevision ? [] : [...linkBody.matchAll(/<!-- (段落出处|配图出处) (.+?) -->/g)];
+  if (!companion && !readerRevision && (!provenance.some(match => match[1] === "段落出处") ||
       provenance.filter(match => match[1] === "配图出处").length < images.size)) {
     throw Error("缺少隐藏的出处记录 " + note);
   }
@@ -215,16 +215,42 @@ async function evaluate(client, expression, timeout) {
   if(ret.exceptionDetails) throw new Error(ret.exceptionDetails.exception?.description || ret.exceptionDetails.text);
   return ret.result.value;
 }
+async function readerWorkingDirectory() {
+  const codeRoot = path.resolve(__dirname, "../..");
+  const workspace = path.basename(path.dirname(codeRoot)) === ".runtime" ? path.resolve(codeRoot, "../..") : codeRoot;
+  const runtime = path.resolve(process.env.WORLDANALYSIS_COURSE_RUNTIME || path.join(workspace, ".runtime"));
+  const relative = path.relative(workspace, runtime);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw Error("阅读临时目录须在当前项目工作区内");
+  }
+  const working = path.join(runtime, "ob");
+  await fs.mkdir(working, {recursive:true});
+  if (await fs.realpath(working) !== working) throw Error("阅读临时目录不能经过链接或挂载点");
+  return working;
+}
+
+async function cleanupReaderTemp(qa, working) {
+  if (path.resolve(working) !== await readerWorkingDirectory()
+      || path.dirname(path.resolve(qa)) !== path.resolve(working) || !path.basename(qa).startsWith("obsidian-render-")
+      || await fs.realpath(working) !== path.resolve(working) || await fs.realpath(qa) !== path.resolve(qa)) {
+    throw Error("阅读临时目录的实际清理边界不符");
+  }
+  await fs.rm(qa, {recursive:true, force:true, maxRetries:3});
+}
+
 async function main(){
-  const installed = process.argv[2] === "--installed";
+  const readerRevision = process.argv[2] === "--installed-reader-revision";
+  const installed = readerRevision || process.argv[2] === "--installed";
   const companion = process.argv[2] === "--companion";
   if (installed ? ![6, 7].includes(process.argv.length) : process.argv.length !== 5 || (!companion && process.argv[2] !== "--project")) {
-    throw Error("用法 --project 课程包 阅读预览目录；或 --installed 日常库课目录 笔记相对路径 回执文件 [正式发布回执]；或 --companion 配套候选目录 回执文件");
+    throw Error("用法 --project 课程包 阅读预览目录；或 --installed/--installed-reader-revision 日常库课目录 笔记相对路径 回执文件 [正式发布回执]；或 --companion 配套候选目录 回执文件");
   }
   const folder=path.resolve(process.argv[3]);
   const preview=installed || companion ? folder : path.resolve(process.argv[4]);
   const output=installed ? path.resolve(process.argv[5]) : companion ? path.resolve(process.argv[4]) : path.join(preview,"obsidian-render.json");
-  const working=installed || companion ? path.dirname(output) : path.dirname(preview);
+  // Chromium cannot read some image paths beyond the Windows legacy limit.
+  // Keep the temporary vault/profile short regardless of a worker package's depth.
+  const working=await readerWorkingDirectory();
   const entry=installed ? process.argv[4].split(path.sep).join("/") : "课件/00 开始学习.md";
   if (path.posix.dirname(entry)!=="课件" || !entry.endsWith(".md")) throw Error("无效的课件路径");
   const qa=await fs.mkdtemp(path.join(working,"obsidian-render-"));
@@ -242,7 +268,7 @@ async function main(){
         publishedCompanions = copy?.proofs || {};
         if (copy?.readCompanions) await preparePublishedNotes(vault, cases, folder, publishedCompanions);
       }
-      await prepareNote(vault, cases, folder, preview, entry, null, publishedCompanions);
+      await prepareNote(vault, cases, folder, preview, entry, null, publishedCompanions, readerRevision);
     }
     await configureVault(vault);
     for(const d of [profile,local]) await fs.mkdir(d,{recursive:true});
@@ -477,9 +503,10 @@ async function main(){
     if(browser){try{await browser.call("Browser.close");}catch{} browser.ws.close();}
     if(client)client.ws.close();
     if(app && app.exitCode===null){await delay(1200); if(app.exitCode===null) app.kill();}
-    if(passed && path.dirname(path.resolve(qa)) === path.resolve(working)) {
-      await fs.rm(qa,{recursive:true,force:true,maxRetries:3}).catch(() => {});
+    if(passed) {
+      await cleanupReaderTemp(qa, working).catch(error => console.error("阅读已通过，临时目录保留待核对:", qa, error.message));
     }
   }
 }
-main().catch(e=>{console.error(e.message);process.exitCode=1;});
+module.exports = {readerWorkingDirectory, cleanupReaderTemp};
+if (require.main === module) main().catch(e=>{console.error(e.message);process.exitCode=1;});

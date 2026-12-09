@@ -56,8 +56,10 @@ def put(path, data):
     write(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
 
-def copy_file(source, target, digest):
-    if target.is_file() and sha(target) == digest:
+def copy_file(source, target, digest, *, independent=False):
+    if independent and (target.is_symlink() or (target.is_file() and target.resolve() == source.resolve())):
+        raise ValueError(f"请选择单独的独立副本路径 {target}")
+    if target.is_file() and (not independent or target.stat().st_nlink == 1) and sha(target) == digest:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
@@ -330,7 +332,7 @@ class CourseProject:
                     stage = Path(scratch) / "原始资料"
                     for record in inputs:
                         rel = record["file"]
-                        copy_file(local_child(source, rel), local_child(stage, rel), record["sha256"])
+                        copy_file(local_child(source, rel), local_child(stage, rel), record["sha256"], independent=True)
                     stage.replace(project.raw)
             put(project.intake, {"sources": inputs})
         return project

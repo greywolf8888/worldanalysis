@@ -326,6 +326,7 @@ def run_obsidian(executable, *arguments):
 
 def verify_reader(project, publication, executable, *, refresh=True):
     from project import named_entry
+    from reader_revision import PARENT
     from vault_delivery import RENDER_DIR, automated_observation, confirm, delivery, preservation_state, verify_installed
 
     state = delivery(project)
@@ -341,9 +342,11 @@ def verify_reader(project, publication, executable, *, refresh=True):
         raise ValueError("请先用 deliver 将日常笔记名迁移到项目名称")
     render = project.work / RENDER_DIR / f"{state['sha256']}.json"
     render.parent.mkdir(parents=True, exist_ok=True)
-    arguments = ["--installed", target, entry.relative_to(target).as_posix(), render]
+    mode = "--installed-reader-revision" if PARENT in state else "--installed"
+    arguments = [mode, target, entry.relative_to(target).as_posix(), render]
     if publication["review"]["snapshot"].get("companions"):
-        arguments.append(local_child(project.ledger, f"publications/{state['sha256']}.json"))
+        parent = state.get(PARENT, state["sha256"])
+        arguments.append(local_child(project.ledger, f"publications/{parent}.json"))
     run_obsidian(executable, *arguments)
     observation = automated_observation(project, publication, state, render)
     put(render.parent / "当前回执.json", observation)
@@ -442,6 +445,8 @@ def main(argv=None):
             command.add_argument("--vault", type=Path, help="已在 Obsidian 使用的本地库路径")
             command.add_argument("--course-folder", help="原课程目录或业务大类下的课程目录")
             command.add_argument("--reviewed-previous", help="已核实身份、可替换的旧教材 SHA-256")
+            command.add_argument("--reader-revision", type=Path, help="同一入口另行具名复核的精修阅读稿")
+            command.add_argument("--reader-review", type=Path, help="绑定父版和精修正文的具名通过记录")
         if name == "confirm-vault":
             command.add_argument("observation", type=Path, help="日常阅读库的实际窗口核验记录")
     for action in ("check-historical-attachments", "accept-historical-attachments"):
@@ -628,7 +633,11 @@ def main(argv=None):
                 if args.action == "deliver":
                     if record["review"].get("schema") != 2:
                         raise ValueError("旧版回执可复验现有交付，重新发布需要先完成新版双向内容验收")
-                    print(json.dumps({**install(project, record, args.vault, args.course_folder, args.reviewed_previous),
+                    if bool(args.reader_revision) != bool(args.reader_review):
+                        raise ValueError("精修阅读稿与具名核验记录需要同时指定")
+                    revision = (args.reader_revision, args.reader_review) if args.reader_revision else None
+                    print(json.dumps({**install(project, record, args.vault, args.course_folder,
+                                                args.reviewed_previous, reader_revision=revision),
                                       **edition_scope},
                                      ensure_ascii=False, indent=2))
                     return 0

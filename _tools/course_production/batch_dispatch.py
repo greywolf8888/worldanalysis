@@ -440,7 +440,7 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
             if receipt and (names := handoff.observed_download_names(receipt)) is not None:
                 intake["observed_names"] = names
             handoff.validate_intake(intake)
-            if not actual_intake(workspace, binding, row, intake, remote_shapes):
+            if not actual_intake(workspace, binding, row, intake, remote_shapes, download=receipt):
                 held.add(row["id"])
                 continue
             if prior and all(prior.get(key) == value for key, value in intake.items()
@@ -455,7 +455,7 @@ def match_intakes(workspace, plans, intakes, pairs, blocked):
     return warnings, held
 
 
-def actual_intake(workspace, binding, row, intake, remote_shapes):
+def actual_intake(workspace, binding, row, intake, remote_shapes, *, download=None):
     """Validate stable metadata and supported course files."""
     source = handoff.workspace_file(workspace, intake["source_folder"])
     handoff.require(source == Path(binding["source"]) / row["name"], "本地目录与正式项目身份不一致")
@@ -469,14 +469,21 @@ def actual_intake(workspace, binding, row, intake, remote_shapes):
         handoff.require(intake["download_complete"] == (received == matches[0]), "下载齐全标记与实际范围不一致")
     if not batch.eligible_pending(row):
         return False
-    if any(size == 0 or name.endswith(PARTIAL_SUFFIXES) for name, size in received.items()):
+    if any(name.endswith(PARTIAL_SUFFIXES) for name in received):
+        return False
+    verified_whole_folder = (remote_shapes is None and intake["download_complete"] is True
+                             and intake.get("download_receipt_ref") and download
+                             and download.get("acquisition_scope") == handoff.PROJECT_FOLDER
+                             and download.get("state") == "bytes_verified" and download.get("client_state") == "complete"
+                             and download.get("download_complete") is True and download.get("stable_scope_verified") is True)
+    if not verified_whole_folder and any(size == 0 for size in received.values()):
         return False
     # A confirmed mother-folder text file may be a lesson or only a pointer.
     # The analysis role resolves that from the material before any publication.
     supported = DIRECT_CORE_SUFFIXES
     if remote_shapes is None and intake.get("download_receipt_ref"):
         supported = supported | {".txt"}
-    material = [member for member in actual if Path(member["file"]).suffix.casefold() in supported]
+    material = [member for member in actual if member["bytes"] > 0 and Path(member["file"]).suffix.casefold() in supported]
     if not material:
         return False
     for member in material:
@@ -531,14 +538,16 @@ def planned_work(info, pairs):
                 handoff.require(intake["accepted_order_revision"] == plan["order_revision"],
                                 "等待本地接收最新顺序修订")
                 handoff.require(intake["download_complete"] is True, "等待项目完整下载")
+                download = None
                 if "receive_target" in item:
                     handoff.require(intake.get("download_receipt_ref") is not None, "等待专用 DSH 的下载实收回执")
-                    handoff.verify_intake_download(workspace, plan, item, intake)
+                    download = handoff.verify_intake_download(workspace, plan, item, intake)
                 remote_shapes = None
                 if plan.get("acquisition_scope") != handoff.PROJECT_FOLDER:
                     scope, remote_shapes = handoff.load_range(workspace, item, local_shapes=True)
                     handoff.require(scope == "recursive", "只有根级网盘读回，待实质文件清单")
-                ready = intake["analysis_ready"] and actual_intake(workspace, binding, row, intake, remote_shapes)
+                ready = intake["analysis_ready"] and actual_intake(workspace, binding, row, intake, remote_shapes,
+                                                                   download=download)
                 blocker = "" if ready else "等待稳定且可分析的实收范围"
             except (OSError, ValueError) as error:
                 ready, blocker = False, str(error).splitlines()[0]
@@ -594,9 +603,28 @@ def local_priority_ready(workspace, binding, row):
     return False
 
 
+def verified_whole_folder_ready(workspace, binding, row):
+    """Recheck the authoritative same-project download proof for a selected identity only."""
+    from batch_workers import REGISTRY, read_registry
+
+    try:
+        info, registered_workspace, _, pairs = read_registry(workspace / REGISTRY)
+        actual_binding, actual_row = pairs[row['id']]
+        if (registered_workspace != workspace or actual_binding != binding
+                or actual_row['metadata'] != row['metadata'] or actual_row['name'] != row['name']
+                or not batch.eligible_pending(actual_row)):
+            return False
+        return any(item.ready and item.row is not None and item.row['id'] == row['id']
+                   and item.plan.get('acquisition_scope') == handoff.PROJECT_FOLDER
+                   for item in planned_work(info, list(pairs.values())))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def local_priority_identity(workspace, binding, row):
     """Hash only the selected stable project, with no change to its ledger."""
-    if not local_priority_ready(workspace, binding, row):
+    if (not local_priority_ready(workspace, binding, row)
+            and not verified_whole_folder_ready(workspace, binding, row)):
         raise ValueError("本地原件尚未就绪，请核对实收范围后再安排分析")
     _, _, identity = batch.identify({"source": binding["source"]}, row)
     return {"source_sha256": identity["source_sha256"], "metadata_sha256": batch.digest(row["metadata"])}
@@ -623,7 +651,7 @@ def dispatch_selection(bound, info=None, *, preparing=False):
         in_preparation = running | assignments.keys()
         planned = [item for item in planned if item.row is None or item.row["id"] not in in_preparation]
         pairs = [(binding, row) for binding, row in pairs if row["status"] != batch.ACTIVE]
-        held.update(row["id"] for binding, row in pairs if row["id"] not in held
+        held.update(row["id"] for binding, row in pairs if row["id"] not in held and row['id'] not in verified_intakes
                     and not local_priority_ready(workspace, binding, row))
     if not preparing and len(assignments) >= settings["limit"]:
         held.update(row["id"] for _, row in pairs if row["id"] not in assignments)
@@ -636,7 +664,8 @@ def dispatch_selection(bound, info=None, *, preparing=False):
         reserved = {item.row["id"] for item in planned if item.row is not None and not item.ready}
 
         def ready(binding, row):
-            return row["id"] not in held and row["id"] not in reserved and local_priority_ready(workspace, binding, row)
+            return (row["id"] not in held and row["id"] not in reserved
+                    and (row["id"] in verified_intakes or local_priority_ready(workspace, binding, row)))
 
         def matched(binding, row, anchor):
             if row["status"] != batch.PENDING:

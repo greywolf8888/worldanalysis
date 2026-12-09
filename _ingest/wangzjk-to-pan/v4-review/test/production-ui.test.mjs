@@ -64,6 +64,26 @@ const delivered = (overrides = {}) => ({
 
 function texts(node) { return flatten(node).map(item => item.textContent); }
 
+test('playbook comparison labels follow source identity when chronology reverses the pair', () => {
+  const {el} = harness();
+  const comparisons = [];
+  const render = runInNewContext(appScript.slice(appScript.indexOf('function playbookGroup('),
+    appScript.indexOf('async function playbooksPanel(')) + '\nplaybookGroup', {
+    el, playbookProfile: source => el('li', source.title), playbookRoute: source => el('button', source.title),
+    decisionDifference: (pair, left, right) => {
+      comparisons.push([left, right]);
+      return el('p', `${left}目录独列 ${pair.comparison.focus_only.count}；${right}目录独列 ${pair.comparison.peer_only.count}`);
+    },
+  });
+  const result = render({theme:'共同方法', entries:[
+    {article_key:'earlier', title:'早发布的独立课程', author:'讲师乙'},
+    {article_key:'later', title:'晚发布的独立课程', author:'讲师甲'},
+  ], comparisons:[{left:'later', right:'earlier', comparison:{focus_only:{count:11},peer_only:{count:15}}}]});
+  assert.deepEqual(comparisons, [['讲师甲','讲师乙']]);
+  assert.ok(texts(result).includes('讲师甲目录独列 11；讲师乙目录独列 15'));
+  assert.doesNotMatch(texts(result).join(' '), /前列项目|后列项目/);
+});
+
 function startup({panel='textbooks', production=true, priority=true, recoverScripts=false, fetch} = {}) {
   const {get, el} = harness();
   const reads = [];
