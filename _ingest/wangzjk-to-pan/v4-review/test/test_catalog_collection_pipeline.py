@@ -29,6 +29,10 @@ def post(article, title, text, *, published=NEW, modified=NEW):
 
 
 class CollectionPipeline(unittest.TestCase):
+    def test_excerpt_drops_hidden_code_and_media_fallback_without_losing_visible_text(self):
+        markup='<style>.hidden{color:red}</style><script>tracking()</script><video>您的浏览器不支持html5视频播放</video><p>真实课程介绍</p>'
+        self.assertEqual(collector.headline(markup,360),'真实课程介绍')
+
     def test_periodic_collection_refreshes_categories_in_both_live_pages(self):
         with TemporaryDirectory(dir=Path(__file__).parent) as directory:
             workspace = Path(directory).resolve()
@@ -65,6 +69,7 @@ class CollectionPipeline(unittest.TestCase):
 
             progress = Mock()
             progress.read.return_value = {}
+            progress.fields.return_value = {}
             with patch.multiple(catalog_model, ROOT=root, SEMANTIC_DB=db), \
                     patch('catalog_model.protected_owner_exports', return_value=()), \
                     patch('server.protected_owner_exports', return_value=()), \
@@ -100,9 +105,12 @@ class CollectionPipeline(unittest.TestCase):
 
                         initial_draft = server.Draft(data/'draft.sqlite3', lib)
                         startup_race = server.LiveSnapshot(lib, initial_draft, object(), checkpoint, db)
+                        self.assertTrue(startup_race.get()[-1])
+                        startup_race.refresh()
                         just_started, _, _, pending = startup_race.get()
                         self.assertFalse(pending)
                         self.assertEqual(just_started.discovery['last_discovery'], result['last_discovery'])
+                        http.snapshot.refresh()
                         meta = request_local(http.server_port, 'meta')
                         self.assertFalse(meta['public_checkpoint_pending_sync'])
                         self.assertEqual(meta['discovery']['last_discovery'], result['last_discovery'])

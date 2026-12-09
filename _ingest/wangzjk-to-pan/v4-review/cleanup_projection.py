@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 from shutil import disk_usage
+import stat
 
 from workspace_paths import RESULTS, digest, inspect_path, normalize_path, path_bindings, read_object
 
@@ -15,6 +16,8 @@ RECEIPTS = {
     "retirements": "staged_verified_original_copies",
     "native-dedup": "staged_native_exact_custody_link",
 }
+PROJECT_FOLDER = "staged_verified_project_folder"
+PROJECT_FOLDER_RECEIPTS = "_exchange/codex/cleanup/project-folders"
 PROOF_ERRORS = (OSError, TypeError, ValueError, KeyError, RuntimeError, ImportError)
 KEEP_REASON = "这是当前原件位置。缺少逐件保全、引用核对和适用授权前，原件继续保留。"
 
@@ -47,6 +50,7 @@ def object_row(kind, title, state, reason, **facts):
 
 def registered_originals(workspace, projects):
     manifests = {}
+    folders = project_folder_receipts(workspace, projects)
     for project in projects.values():
         identity = project["local_project_id"]
         title = project.get("title") or "未命名项目"
@@ -64,9 +68,25 @@ def registered_originals(workspace, projects):
                 manifests[manifest] = (record["source"], by_id)
             parent, by_id = manifests[manifest]
             registration = by_id[identity]
-            path = exact_path(workspace, source, "directory")
-            if path != exact_path(workspace, Path(parent) / registration["name"], "directory"):
+            path = exact_path(workspace, source or Path(parent) / registration["name"], "directory", allow_missing=True)
+            if path != normalize_path(workspace, Path(parent) / registration["name"]):
                 raise ValueError("原件位置与登记不符")
+            matched = []
+            for receipt_path, receipt, scope in folders.get(identity, ()):
+                try:
+                    matched.append(project_folder_object(workspace, receipt_path, receipt, scope, project,
+                                                         manifest, registration, path))
+                except PROOF_ERRORS:
+                    continue
+            if len(matched) == 1:
+                yield matched[0]
+                continue
+            if len(matched) > 1:
+                yield object_row("local_originals", title, "reconcile", "该项目有多条清理记录，需先核对实际目录。",
+                                 project_id=identity, object=path.as_posix())
+                continue
+            if not source:
+                raise ValueError("原件位置待核对")
             stat = path.stat()
         except PROOF_ERRORS:
             yield object_row("local_originals", title, "needs_identity", "尚未核实当前原件位置，保留原登记。",
@@ -114,8 +134,12 @@ def checked_receipt(workspace, path, method):
     decision = exact_path(workspace, authorization["path"], "file")
     if decision.parent != workspace / "_exchange/control/decisions":
         raise ValueError("退场授权位置不符")
-    decision_data = json.loads(checked_bytes(decision, authorization["sha256"], 65_536).decode("utf-8-sig"))
-    key = "candidate" if method == RECEIPTS["native-dedup"] else "candidates"
+    key, decision_limit = {
+        RECEIPTS["native-dedup"]: ("candidate", 65_536),
+        RECEIPTS["retirements"]: ("candidates", 65_536),
+        PROJECT_FOLDER: ("folder", 1_000_000),
+    }[method]
+    decision_data = json.loads(checked_bytes(decision, authorization["sha256"], decision_limit).decode("utf-8-sig"))
     expected = {"schema_version": 1, "record_type": "course_local_cleanup_authorization", "actor": "user",
                 "decision": "approve", "method": method, "scope_sha256": basis["scope_sha256"], key: basis[key]}
     if (not isinstance(decision_data, dict) or any(decision_data.get(name) != value for name, value in expected.items())
@@ -141,6 +165,140 @@ def matching_file(workspace, candidate, *, path=None, links=None):
 
 def exists(workspace, path):
     return inspect_path(normalize_path(workspace, path), "file")[0] == "observed"
+
+
+def project_folder_receipts(workspace, projects):
+    receipts = {}
+    root = workspace / PROJECT_FOLDER_RECEIPTS
+    for path in sorted(root.glob("*/receipt.json")):
+        if not HEX.fullmatch(path.parent.name):
+            continue
+        try:
+            receipt, scope = checked_receipt(workspace, path, PROJECT_FOLDER)
+            identity = scope["basis"]["project_id"]
+            if identity in projects:
+                receipts.setdefault(identity, []).append((path, receipt, scope))
+        except PROOF_ERRORS:
+            continue
+    return receipts
+
+
+def item_identity(info):
+    return str(info.st_dev), str(info.st_ino)
+
+
+def recorded_identity(item):
+    return str(item["volume_id"]), str(item["file_id"])
+
+
+def scoped_members(entries):
+    members = {entry["name"]: entry for entry in entries}
+    if len(members) != len(entries) or any(Path(name).anchor or not Path(name).parts or ".." in Path(name).parts
+                                          or Path(name).as_posix() != name for name in members):
+        raise ValueError("项目目录清单有重复或无效相对位置")
+    return members
+
+
+def member_matches(path, expected):
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and item_identity(info) == recorded_identity(expected) and (
+        info.st_size, info.st_nlink, info.st_mtime_ns
+    ) == (expected["bytes"], expected["hardlinks"], expected["mtime_ns"])
+
+
+def folder_matches(workspace, root, expected):
+    if item_identity(root.lstat()) != recorded_identity(expected):
+        return False
+    directories = scoped_members(expected["directories"])
+    files = scoped_members(expected["files"])
+    pending = [root]
+    while pending:
+        for child in pending.pop().iterdir():
+            name = child.relative_to(root).as_posix()
+            if name in directories:
+                exact_path(workspace, child, "directory")
+                if item_identity(child.lstat()) != recorded_identity(directories.pop(name)):
+                    return False
+                pending.append(child)
+            elif name in files:
+                exact_path(workspace, child, "file")
+                if not member_matches(child, files.pop(name)):
+                    return False
+            else:
+                return False
+    return not directories and not files
+
+
+def checked_folder_reader(workspace, reference, entry, current):
+    path = exact_path(workspace, reference["path"], "file")
+    report = json.loads(checked_bytes(path, reference["sha256"], 1_000_000).decode("utf-8-sig"))
+    views = report["checks"]
+    expected_file = entry.relative_to(entry.parents[2]).as_posix()
+    if (len(views) != 1 or views[0]["file"] != expected_file or views[0]["document_sha256"] != current
+            or views[0]["mode"] != "preview" or views[0]["reopened"] is not True
+            or views[0]["reachedBottom"] is not True or views[0]["missingRawLinks"]):
+        raise ValueError("整套目录缺少同版阅读结果")
+
+
+def project_folder_object(workspace, receipt_path, receipt, scope, project, batch, registration, origin):
+    basis, folder = scope["basis"], scope["folder"]
+    package = exact_path(workspace, basis["package"], "directory")
+    book = project["textbook"]
+    entry = exact_path(workspace, book["entry"], "file")
+    vault = exact_path(workspace, basis["vault"], "directory")
+    current = basis["current_body_sha256"]
+    if (batch != normalize_path(workspace, basis["batch"]) or registration["sequence"] != basis["sequence"]
+            or registration["status"] != "已验收" or package != normalize_path(workspace, registration["package"])
+            or origin != normalize_path(workspace, basis["origin"]) or origin != normalize_path(workspace, folder["path"])
+            or basis["source_sha256"] != registration["source_sha256"] or book.get("relation") != "own"
+            or entry != normalize_path(workspace, basis["entry"]) or not entry.is_relative_to(vault)
+            or entry.is_relative_to(origin) or book["current_sha256"] != current
+            or book["registered_sha256"] != basis["parent_body_sha256"]
+            or registration["publication"]["sha256"] != basis["parent_body_sha256"]):
+        raise ValueError("整套项目与当前登记或课件版本不一致")
+    checked_bytes(entry, current, 12_000_000)
+    intake = exact_path(workspace, package / ".course/ledger/intake.json", "file")
+    intake_sources = json.loads(checked_bytes(intake, basis["intake_sha256"], 4_000_000).decode("utf-8-sig"))["sources"]
+    signed_sources = {item["file"]: item["sha256"] for item in intake_sources}
+    checked_folder_reader(workspace, scope["isolation_evidence"], entry, current)
+    kept_root = exact_path(workspace, scope["retained_root"], "directory")
+    if kept_root != package / "原始资料" or kept_root.is_relative_to(origin):
+        raise ValueError("无法确认课程包保全位置独立于下载目录")
+    source_files = scoped_members(folder["files"])
+    kept_files = scoped_members(scope["retained"])
+    registered = registration["metadata"]
+    registered_sizes = {item["file"]: item["bytes"] for item in registered}
+    if (not source_files or source_files.keys() != kept_files.keys() or len(registered_sizes) != len(registered)
+            or len(signed_sources) != len(intake_sources)
+            or {name: item["bytes"] for name, item in source_files.items()} != registered_sizes
+            or {name: item["sha256"] for name, item in source_files.items()} != signed_sources):
+        raise ValueError("原件与保留件清单不一致")
+    for name, kept in kept_files.items():
+        if (kept["sha256"] != source_files[name]["sha256"]
+                or not member_matches(exact_path(workspace, kept_root / name, "file"), kept)):
+            raise ValueError("项目保留件已有变化")
+    original_present = inspect_path(origin, "directory")[0] == "observed"
+    staged = exact_path(workspace, receipt_path.parent / "original", "directory", allow_missing=True)
+    staged_present = inspect_path(staged, "directory")[0] == "observed"
+    state, reason, recoverable = "reconcile", "整套下载目录的处理结果需核对。", None
+    if receipt["state"] == "staged" and not original_present and staged_present and folder_matches(workspace, staged, folder):
+        state, reason, recoverable = "staged", "整套下载目录已暂存，可以按记录恢复。", True
+    elif receipt["state"] == "restored" and original_present and not staged_present and folder_matches(workspace, origin, folder):
+        state, reason = "retain", "整套下载目录已恢复到原位置。"
+    elif receipt["state"] == "verified" and not original_present and not staged_present:
+        checked_folder_reader(workspace, receipt["post_cleanup_reader"], entry, current)
+        state, reason, recoverable = "recycled", "整套下载目录已清理，正式课件已重新打开。", False
+    allocation = [item.get("allocated_bytes") for item in source_files.values() if item["hardlinks"] == 1]
+    return object_row(
+        "local_originals", project.get("title") or origin.name, state, reason,
+        project_id=basis["project_id"], resource_version_id=(registration.get("v4_order") or {}).get("resource_version_id"),
+        object=origin.as_posix(), retained=[entry.as_posix(), kept_root.as_posix()],
+        file_count=len(source_files), logical_bytes=sum(item["bytes"] for item in source_files.values()),
+        allocated_bytes=sum(allocation) if all(type(value) is int for value in allocation) else None,
+        authorization_state="verified_prior_scope", restore_available=recoverable,
+        observed_at=receipt.get("verified_at") or receipt.get("staged_at"), evidence=receipt_path.relative_to(workspace).as_posix(),
+        observed_volume_delta_bytes=receipt.get("observed_volume_delta_bytes") if state == "recycled" else None,
+    )
 
 
 def retirement_object(workspace, path, method, receipt, scope, index, candidate, keeper, project):
@@ -256,21 +414,34 @@ def cloud_mother_folders(workspace, catalog):
             continue
 
 
+def maintenance_status(workspace):
+    try:
+        status_file = exact_path(workspace, '.runtime/v4-storage-audit/space-state.json', 'file')
+        if status_file.stat().st_size <= 65536:
+            candidate = read_object(status_file)
+            if candidate.get('schema_version') == 1 and candidate.get('record_type') == 'workspace_storage_status':
+                return candidate
+    except PROOF_ERRORS:
+        pass
+    return None
+
+
 def cleanup_objects(workspace, observation, catalog):
     available = observation["sync_state"] in ("live", "partial")
     projects = {row["local_project_id"]: row for row in (observation.get("data") or {}).get("projects", [])} if available else {}
     originals = list(registered_originals(workspace, projects))
     copies = list(retirement_objects(workspace, projects)) if available else []
     copies.extend(historic_reading_copies(workspace, projects, {row["object"] for row in copies}))
-    fetched = [row for row in copies if type(row.get("observed_volume_delta_bytes")) is int and row.get("observed_at")]
+    fetched = [row for row in [*originals, *copies]
+               if type(row.get("observed_volume_delta_bytes")) is int and row.get("observed_at")]
     most_recent = max(fetched, key=lambda row: row["observed_at"]) if fetched else None
-    return {"objects_available": available, "local_volume": current_volume(workspace),
+    volume = current_volume(workspace)
+    maintenance = maintenance_status(workspace)
+    cloud = (maintenance or {}).get('current_cloud')
+    return {"objects_available": available, "local_volume": volume, "maintenance": maintenance,
             "object_groups": {"local_originals": originals, "redundant_copies": copies,
-                              "cloud_roots": list(cloud_mother_folders(workspace, catalog)) if available else [],
-                              "unidentified": [
-                                  object_row("unidentified", "NC 版本", "needs_identity", "待确认项目、实际目录和版本，目前保留。"),
-                                  object_row("unidentified", "Alink 版本", "needs_identity", "待确认实际项目和当前、历史版本范围。"),
-                              ]},
+                              "cloud_roots": list(cloud_mother_folders(workspace, catalog)) if available and not cloud else [],
+                              "unidentified": []},
             "actual_local_release_bytes": most_recent["observed_volume_delta_bytes"] if most_recent else None,
             "actual_local_release_observed_at": most_recent["observed_at"] if most_recent else None,
             "actual_cloud_recycle_bytes": None}

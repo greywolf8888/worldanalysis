@@ -5,10 +5,11 @@ import re
 import sys
 
 from catalog_model import digest
+from destination_continuation import capacity_continuation_ref, effective_members
 from processing_round import project_round, round_state
 from transfer_requests import (
-    ACQUISITION_GROUP_ID, REQUESTS, REQUEST_ID, SOURCE_FIELDS, TASKS, base_record, batch_control_status,
-    delivery_helper, payload, prepare_request, protocol_path, publish_record,
+    ACQUISITION_GROUP_ID, CAPACITY_WARNING_BYTES, DECISIONS, REQUESTS, REQUEST_ID, SOURCE_FIELDS, TASKS,
+    base_record, batch_control_status, delivery_helper, first_scope_inputs, payload, prepare_request, protocol_path, publish_record,
     publish_submitted_request, ranked_task_id, read_record, reference, release_project_folder_route,
     request_status, require,
 )
@@ -18,6 +19,8 @@ GROUP_ID = ACQUISITION_GROUP_ID
 GROUP_SIZE = 2
 MAX_ANALYSIS_BATCH = 6
 GROUPS = "_exchange/control/acquisition-groups/"
+WEBSITE_CLOUD_CAPACITY = "official_positive_remaining_v1"
+WEBSITE_CAPACITY_RECORD = "analysis_batch_elastic_cloud_capacity"
 INTAKES = "_exchange/codex/intake/"
 DRAFT_TAIL_FIELDS = ("prior_group_ref", "draft_order_sha256", "draft_adjacent_version_ids", "draft_offset")
 PRIOR_DRAFT_REVISION = "prior_draft_revision"
@@ -143,7 +146,10 @@ def analysis_plan_binding(workspace, group, tail):
             prior, _ = bound_group(workspace, Path(prior_ref["path"]).stem)
             require(prior.get("analysis_plan_ref") == ref, "后组没有承接本批的原前组。")
     plan = root["analysis_plan"]
-    require(isinstance(plan, dict) and set(plan) == {"reviews", "draft_order_sha256", "confirmed_destination"}
+    known_fields = {"reviews", "draft_order_sha256", "confirmed_destination"}
+    require(isinstance(plan, dict) and (set(plan) == known_fields or (
+                set(plan) == known_fields | {"cloud_capacity_mode"}
+                and plan["cloud_capacity_mode"] == WEBSITE_CLOUD_CAPACITY))
             and isinstance(plan["draft_order_sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", plan["draft_order_sha256"])
             and (tail is None or tail["draft_order_sha256"] == plan["draft_order_sha256"]),
             "批量分析清单的确认顺序无效。")
@@ -315,7 +321,37 @@ def groups_allow_submission(workspace, *, plan_ref=None, prior_ref=None, verify_
     return group_status(workspace, prior["record_id"], verify_bytes=verify_bytes, include_batch=False)["next_group_eligible"]
 
 
-def submitted_member(workspace, request, expected_ref):
+def website_capacity_policy(workspace, group, group_ref, request, request_ref):
+    if not any(key in group for key in ("analysis_plan", "analysis_plan_ref")):
+        return None
+    root, root_ref = analysis_batch_root(workspace, group, group_ref)
+    if root["analysis_plan"].get("cloud_capacity_mode") != WEBSITE_CLOUD_CAPACITY:
+        return None
+    continuation_ref = None
+    if request_ref not in group["request_refs"]:
+        continuation_ref = capacity_continuation_ref(workspace, group, request, request_ref)
+        if continuation_ref is None:
+            return None
+    identifier = request["record_id"] + "-elastic-capacity"
+    return {**base_record(WEBSITE_CAPACITY_RECORD, identifier, "configured", request["observed_at"]),
+            "capacity_mode": WEBSITE_CLOUD_CAPACITY, "warning_free_bytes": CAPACITY_WARNING_BYTES,
+            "request_ref": request_ref, "group_ref": group_ref, "analysis_plan_ref": root_ref,
+            **({"destination_continuation_ref": continuation_ref} if continuation_ref is not None else {})}
+
+
+def validate_website_capacity_policy(workspace, request, request_ref, policy):
+    group_id = request.get("acquisition_group_id")
+    require(isinstance(group_id, str) and GROUP_ID.fullmatch(group_id), "容量规则须属于新提交的分析批次。")
+    group, group_ref = bound_group(workspace, group_id)
+    expected = website_capacity_policy(workspace, group, group_ref, request, request_ref)
+    require(expected is not None and payload(policy) == payload(expected), "容量规则与原分析计划或原项目不符。")
+
+
+def capacity_policy_reference(policy):
+    return reference(DECISIONS + policy["record_id"] + ".json", payload(policy)) if policy else None
+
+
+def submitted_member(workspace, request, expected_ref, capacity_policy_ref=None):
     request_id = request["record_id"]
     installed, ref = read_record(workspace, REQUESTS, request_id, missing=True)
     if installed is None:
@@ -324,18 +360,23 @@ def submitted_member(workspace, request, expected_ref):
     scope, _ = read_record(workspace, TASKS, request_id + "-scope", missing=True)
     if scope is None:
         return False
-    require(scope.get("inputs") == {"kind": "dedicated_transfer_readback", "transfer_request_ref": ref,
-                                    "item_rank": 1, "acquisition_scope": "project_folder"}
+    require(scope.get("inputs") == first_scope_inputs(request, ref, capacity_policy_ref)
             and scope.get("execution_allowed") is False,
             "取得组的原只读任务已变化。")
+    if capacity_policy_ref is not None:
+        _, stored = read_record(workspace, DECISIONS, request_id + "-elastic-capacity")
+        require(stored == capacity_policy_ref, "取得组的原容量规则已变化。")
     return True
 
 
-def ensure_members(workspace, group):
-    waiting = [request for request, ref in zip(group["requests"], group["request_refs"], strict=True)
-               if not submitted_member(workspace, request, ref)]
-    for request in waiting:
-        publish_submitted_request(workspace, request)
+def ensure_members(workspace, group, group_ref):
+    for request, ref in effective_members(workspace, group):
+        policy = website_capacity_policy(workspace, group, group_ref, request, ref)
+        policy_ref = capacity_policy_reference(policy)
+        if not submitted_member(workspace, request, ref, policy_ref):
+            if policy is not None:
+                publish_record(workspace, DECISIONS, policy["record_id"], policy)
+            publish_submitted_request(workspace, request, capacity_policy_ref=policy_ref)
 
 
 def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None, draft_tail=None,
@@ -391,13 +432,13 @@ def submit_group(workspace, reviews, snapshot_id, *, confirmed_destination=None,
             draft_tail_binding(workspace, record)
         analysis_plan_binding(workspace, record, draft_tail)
         publish_record(workspace, GROUPS, group_id, record)
-    group, _ = bound_group(workspace, group_id)
-    ensure_members(workspace, group)
+    group, group_ref = bound_group(workspace, group_id)
+    ensure_members(workspace, group, group_ref)
     return group_status(workspace, group_id)
 
 
 def submit_analysis_batch(workspace, reviews, snapshot_id, *, confirmed_destination, draft_tail,
-                          draft_order_sha256, analysis_consumer):
+                          draft_order_sha256, analysis_consumer, website_submission=False):
     """Confirm all remaining reviews; install only the first transport group."""
     require(isinstance(reviews, (list, tuple)) and bool(reviews) and valid_analysis_consumer(analysis_consumer),
             "须有已核对的批量分析项目与分析配置。")
@@ -405,6 +446,8 @@ def submit_analysis_batch(workspace, reviews, snapshot_id, *, confirmed_destinat
     analysis_reviews(frozen, frozen[0]["revision"])
     plan = {"reviews": frozen, "draft_order_sha256": draft_order_sha256,
             "confirmed_destination": confirmed_destination}
+    if website_submission:
+        plan["cloud_capacity_mode"] = WEBSITE_CLOUD_CAPACITY
     analysis_destination(plan)
     return submit_group(workspace, frozen[:GROUP_SIZE], snapshot_id,
                         confirmed_destination=confirmed_destination, draft_tail=draft_tail,
@@ -467,27 +510,29 @@ def member_progress(workspace, request, request_ref):
     return member
 
 
-def group_progress(workspace, group):
-    pairs = list(zip(group["requests"], group["request_refs"], strict=True))
-    if not all(submitted_member(workspace, request, ref) for request, ref in pairs):
+def group_progress(workspace, group, group_ref, *, pairs=None):
+    pairs = effective_members(workspace, group) if pairs is None else pairs
+    if not all(submitted_member(workspace, request, ref, capacity_policy_reference(
+            website_capacity_policy(workspace, group, group_ref, request, ref))) for request, ref in pairs):
         return []
     return [member_progress(workspace, request, ref) for request, ref in pairs]
 
 
 def group_status(workspace, group_id, *, verify_bytes=False, include_batch=True):
     group, group_ref = bound_group(workspace, group_id)
-    item_count = len(group["requests"])
-    members = group_progress(workspace, group)
+    pairs = effective_members(workspace, group)
+    item_count = len(pairs)
+    members = group_progress(workspace, group, group_ref, pairs=pairs)
     counts = {key + "_count": sum(member[key] for member in members)
               for key in ("transferred", "received", "delivered")}
     if not members:
         state = "prepare_pending"
         items = [{"article_id": req["items"][0]["article_id"], "resource_version_id": req["items"][0]["resource_version_id"],
                   "request_id": req["record_id"], "state": "prepare_pending",
-                  **round_state("waiting_transport", "transport_incomplete")} for req in group["requests"]]
+                  **round_state("waiting_transport", "transport_incomplete")} for req, _ in pairs]
     else:
         items = []
-        for member, request, ref in zip(members, group["requests"], group["request_refs"], strict=True):
+        for member, (request, ref) in zip(members, pairs, strict=True):
             try:
                 outcome = project_round(workspace, request, ref, member, verify_bytes=verify_bytes)
             except PROOF_ERRORS:
@@ -560,8 +605,8 @@ def allows_group_transfer(workspace, request_id):
     if group_id is None:
         return True
     try:
-        group, _ = bound_group(workspace, group_id)
-        members = group_progress(workspace, group)
+        group, group_ref = bound_group(workspace, group_id)
+        members = group_progress(workspace, group, group_ref)
         pending = next((member for member in members if not member["transferred"]), None)
         return bool(pending and pending["request_id"] == request_id
                     and not any(member["state"] in TRANSFER_STOPS for member in members))
@@ -574,7 +619,7 @@ def assert_group_download_ready(workspace, request_id, transfer_id):
     request, _ = read_record(workspace, REQUESTS, request_id)
     group_id = request.get("acquisition_group_id")
     group, group_ref = bound_group(workspace, group_id)
-    members = group_progress(workspace, group)
+    members = group_progress(workspace, group, group_ref)
     pending = next((member for member in members if not member["received"]), None)
     require(members and all(member["transferred"] and member["state"] not in TRANSFER_STOPS for member in members)
             and pending and (pending["request_id"], pending["transfer_id"]) == (request_id, transfer_id)
@@ -584,16 +629,17 @@ def assert_group_download_ready(workspace, request_id, transfer_id):
 
 
 def assert_group_delivery_ready(workspace, group_id, request_id):
-    group, _ = bound_group(workspace, group_id)
-    members = group_progress(workspace, group)
+    group, group_ref = bound_group(workspace, group_id)
+    members = group_progress(workspace, group, group_ref)
     require(any(member["request_id"] == request_id for member in members)
             and all(member["received"] and member["state"] not in TRANSFER_STOPS for member in members),
             "须先取得组内同版整目录实收，再核定正式交付。")
 
 
 def recover_group(server, workspace, draft, local, group, group_ref):
-    ensure_members(workspace, group)
-    members = group_progress(workspace, group)
+    ensure_members(workspace, group, group_ref)
+    pairs = effective_members(workspace, group)
+    members = group_progress(workspace, group, group_ref, pairs=pairs)
     if not members or any(member["state"] in TRANSFER_STOPS for member in members):
         return False
     if all(member["delivered"] for member in members):
@@ -629,7 +675,7 @@ def recover_group(server, workspace, draft, local, group, group_ref):
         return True
     if route["mode"] != "paused":
         return False
-    for member, ref in zip(members, group["request_refs"], strict=True):
+    for member, (_, ref) in zip(members, pairs, strict=True):
         if (not member["delivered"] and not batch_control_status(workspace, member["request_id"])["paused"]
                 and delivery_helper(workspace)["ranked_delivery_ready"](workspace, ref, 1)):
             server.start_transfer_worker(member["request_id"], "advance_project_folder")

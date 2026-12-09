@@ -99,7 +99,7 @@ def _connect(path, *, write=False):
     path = Path(path).absolute()
     if path.resolve() != path or path.is_symlink():
         raise ValueError('unbound introduction database')
-    connection = (sqlite3.connect(path, timeout=5) if write else
+    connection = (sqlite3.connect(path, timeout=30) if write else
                   sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5))
     connection.row_factory = sqlite3.Row
     return connection

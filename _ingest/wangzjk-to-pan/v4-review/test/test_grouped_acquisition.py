@@ -153,7 +153,7 @@ class GroupedAcquisitionTests(unittest.TestCase):
         server = SimpleNamespace(snapshot=SimpleNamespace(get=snapshot))
         policy = SimpleNamespace(execution_route=lambda _: {"mode": "paused"})
 
-        def progress(_, group):
+        def progress(_, group, group_ref=None, *, pairs=None):
             return [{"article_id": req["items"][0]["article_id"], "resource_version_id": req["items"][0]["resource_version_id"],
                      "request_id": req["record_id"], "state": "received", "transferred": True,
                      "received": True, "delivered": False} for req in group["requests"]]
@@ -267,12 +267,12 @@ class GroupedAcquisitionTests(unittest.TestCase):
         publish = grouped.publish_submitted_request
         observed = []
 
-        def interrupt(workspace, request):
+        def interrupt(workspace, request, **options):
             observed.append(request["record_id"])
             self.assertIsNotNone(grouped.bound_group(self.root, request["acquisition_group_id"]))
             if len(observed) == 2:
                 raise OSError("simulated interrupted submit")
-            publish(workspace, request)
+            publish(workspace, request, **options)
 
         with patch.object(grouped, "publish_submitted_request", side_effect=interrupt), self.assertRaises(OSError):
             grouped.submit_group(self.root, self.reviews, self.snapshot)

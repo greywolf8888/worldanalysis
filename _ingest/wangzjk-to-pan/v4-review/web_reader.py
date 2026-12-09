@@ -124,15 +124,28 @@ def resolve_edition(local, workspace, book_id):
         value = (project.get("textbook") or {}).get("entry")
         if isinstance(value, str) and web_book_id(obsidian_href(Path(value))) == book_id:
             candidates.append((Path(value), project))
-    if len(candidates) != 1:
+    owners = [(path, project) for path, project in candidates if project["textbook"].get("relation") == "own"]
+    if len(owners) != 1:
         raise ValueError("教材尚未核实或已变化。")
-    path, project = candidates[0]
+    path, project = owners[0]
+    book = project["textbook"]
+    for alias_path, alias in candidates:
+        if alias is project:
+            continue
+        reuse = alias["textbook"]
+        if (alias_path != path or reuse.get("relation") != "same_source_reuse"
+                or (alias.get("acceptance") or {}).get("state") != "same_source_reuse"
+                or reuse.get("state") != "registered_edition_matches"
+                or reuse.get("registered_sha256") != book.get("registered_sha256")
+                or reuse.get("current_sha256") != book.get("current_sha256")
+                or reuse.get("current_sha256") != reuse.get("registered_sha256")):
+            raise ValueError("教材尚未核实或已变化。")
     entry = check_reader_path(path, reader_roots(workspace, local.roots(data)))
     view = local.project_view(project, data, "independently_registered")
     href = obsidian_href(entry)
     if view.get("web_book_id") != book_id or view.get("obsidian_href") != href:
         raise ValueError("教材尚未核实或已变化。")
-    current = project["textbook"]["current_sha256"]
+    current = book["current_sha256"]
     raw = checked_file(entry, entry.parent.parent, BODY_LIMIT)
     if sha256(raw).hexdigest() != current:
         raise ValueError("教材版本已变化。")

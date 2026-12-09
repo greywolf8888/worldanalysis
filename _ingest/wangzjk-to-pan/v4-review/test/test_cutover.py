@@ -746,6 +746,9 @@ class CutoverDisplay(unittest.TestCase):
             tmp=base/'next.json';tmp.write_text('{"changed":true}',encoding='utf-8');tmp.replace(head)
             now=SimpleNamespace(discovery={'checkpoint_sha256':read_bound(head)[1]}, snapshot_id='after', share_locations={})
             with patch('server.open_index',return_value=now),patch('server.LocalProjection',return_value=object()):
+                self.assertIs(current.get()[0],lib)
+                self.assertTrue(current.get()[-1])
+                current.refresh()
                 new,dr,_,pend=current.get();self.assertIs(new,now);self.assertFalse(pend);self.assertEqual(dr.path,draft.path);self.assertEqual(dr.read(),before)
             head.write_text('bad json',encoding='utf-8')
             with patch('server.open_index',side_effect=ValueError('invalid checkpoint')):

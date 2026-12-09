@@ -410,7 +410,7 @@ class WorkspacePathsTest(unittest.TestCase):
                                            "purpose": "read_only_preflight"}), encoding="utf-8")
         for prefix in (TASKS, RECEIPTS):
             (self.workspace / prefix).mkdir(parents=True)
-        with self.assertRaisesRegex(ValueError, "/apps/"):
+        with self.assertRaisesRegex(ValueError, "/Worldanalysis|网盘"):
             self.verify({"cloud_destination": "/普通目录"})
         for invalid in ("/apps/目录\u200b", "/apps/" + "汉" * 257):
             with self.assertRaisesRegex(ValueError, "不可见字符或名称过长"):

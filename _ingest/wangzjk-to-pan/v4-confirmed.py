@@ -17,12 +17,12 @@ from confirm_gate import ordered_items_sha256, receipt_binds, fresh, stamp, vali
 from lib.journal import Journal, root_name_collision_key
 from lib.crawl import CrawlQueue
 
-EXECUTOR_ROUTE='.runtime/dsh-worldanalysis/transfer-route.json'
-GROUP_DOWNLOAD_PURPOSE = 'grouped_saved_download'
-DEDICATED_BINDING='.runtime/dsh-worldanalysis/desktop-session-readback.json'
 LEGACY_BINDING='.runtime/dsh-worldanalysis/legacy-control-binding.json'
 UUID=r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 SESSION_ID=re.compile(r'session-'+UUID)
+EXECUTOR_ROUTE='.runtime/dsh-worldanalysis/transfer-route.json'
+GROUP_DOWNLOAD_PURPOSE = 'grouped_saved_download'
+DEDICATED_BINDING='.runtime/dsh-worldanalysis/desktop-session-readback.json'
 TASKS='_exchange/control/tasks/'
 DECISIONS='_exchange/control/decisions/'
 TRANSFER_REQUESTS='_exchange/control/transfer-requests/'
@@ -441,7 +441,8 @@ def keys_match(record, **expected):
 def historical_hold_for_scope(view, *, request_ref, scope_ref, receipt_ref, account_ref, item, fact, root=WORKSPACE, admission_clock=None):
     """Permit this selected mother folder past the exact obsolete local stop after a fresh official readback."""
     from lib.manual_verification import hold_id
-    from transfer_requests import CURRENT_ACCOUNT_SCOPE_MAX_SECONDS, REQUEST_ID, current_account_selection, current_scope
+    from transfer_requests import (CURRENT_ACCOUNT_SCOPE_MAX_SECONDS, DIRECT_USER_MESSAGE_ID, REQUEST_ID,
+                                   current_account_selection, current_scope, no_target_name_collision)
 
     request,_=pin(request_ref,TRANSFER_REQUESTS,65_536,root)
     choice,_=pin(account_ref,DECISIONS,65_536,root)
@@ -455,7 +456,7 @@ def historical_hold_for_scope(view, *, request_ref, scope_ref, receipt_ref, acco
                            record_id=request_id+'-current-account',confirmation_actor='user',confirmation_channel='codex_direct_user_choice',
                            execution_allowed=False,request_ref=request_ref,origin='https://pan.baidu.com',target=fact['destination'])
                 and isinstance(choice.get('user_message_reference'),str)
-                and re.fullmatch(r'call_[a-f0-9]{16,64}',choice['user_message_reference']))),
+                and re.fullmatch(rf'(?:call_[a-f0-9]{{16,64}}|{DIRECT_USER_MESSAGE_ID})',choice['user_message_reference']))),
             'CURRENT_ACCOUNT_CHOICE_REQUIRED')
     scope_id,task,actual_ref=current_scope(root,request_id,request_ref)
     inputs=task.get('inputs') or {}; rank=inputs.get('item_rank'); ordered=request.get('items')
@@ -483,9 +484,6 @@ def historical_hold_for_scope(view, *, request_ref, scope_ref, receipt_ref, acco
     observed,_=capacity_readback(scope_ref,receipt_ref,request_ref,request_id,
                                  {**identity,'item_rank':rank,'share_sha256':fact['source_sha256']},'project_folder',root)
     occupancy=proof.get('target_occupancy') or {}
-    collisions=occupancy.get('same_name_occupancy')
-    no_collision=collisions is False or (fact.get('capacity_policy_ref') is not None
-                                        and type(collisions) is int and collisions==0)
     require(valid_browser_binding(browser) and receipt.get('task_id')==scope_id
             and current_account_selection(root,account_ref,request_ref,browser,receipt.get('session_id'),readback_ref=receipt_ref)
             and prior_context
@@ -494,7 +492,7 @@ def historical_hold_for_scope(view, *, request_ref, scope_ref, receipt_ref, acco
                            current_official_challenge_visible=False,target=fact['destination'])
             and keys_match(observed,project_folder_visible=True,source_root_id=fact['roots'][0]['source_id'],
                            browser_tab_id=browser['panTab'],size_evidence=fact['size_evidence'])
-            and keys_match(occupancy,direct_layer_only=True,complete=True,terminal_proven=True) and no_collision,
+            and no_target_name_collision(occupancy,fact['destination'],elastic=fact.get('capacity_policy_ref') is not None),
             'CURRENT_OFFICIAL_READBACK_INCOMPLETE')
     revalidate_capacity(proof.get('capacity'),fact['bytes'],clock=receipt_at,
                         capacity_policy_ref=fact.get('capacity_policy_ref'))
@@ -566,8 +564,35 @@ def build_artifacts(task_ref,*,root=WORKSPACE,clock=None,expected_session=None,r
         followup=native_followup_time(root,task_id,task_ref,task['target_session_id'],clock)
         if followup is not None:
             effective_at=followup.isoformat()
+    renewed=None
+    if decision.get('batch_order_ref') is not None and admission_clock is not None and not reconstruct_saved:
+        renewed,renewed_ref=read_record(root,DISPATCHES,task_id,missing=True,suffix='.native-corrective-admission.json')
+        if (renewed or {}).get('reason')=='FRESH_SCOPE_EXPIRED_BEFORE_CLAIM':
+            from formal_folder_renewal import verify_renewal
+
+            active,_=read_record(root,DISPATCHES,task_id,missing=True,suffix='.native-corrective-attempt.json')
+            if active is not None:
+                require(active.get('taskRef')==task_ref and active.get('planRef')==renewed.get('planRef')
+                        and (active.get('corrective') or {}).get('admissionRef')==renewed_ref,
+                        'CURRENT_FORMAL_SCOPE_RENEWAL_REQUIRED')
+            require(verify_renewal(root,task_id,renewed,clock=clock,
+                                 phase='execution' if active is not None else 'before_start'),
+                    'CURRENT_FORMAL_SCOPE_RENEWAL_REQUIRED')
+            effective_at=renewed['observed_at']
+        else:
+            renewed=None
+    if decision.get('batch_order_ref') is not None and admission_clock is not None and not reconstruct_saved and renewed is None:
+        from transfer_requests import NATIVE_SCOPE_CONTRACT_STOP
+
+        first_receipt,_=read_record(root,RECEIPTS,task_id,missing=True)
+        stop=((first_receipt or {}).get('result') or {}).get('confirmed_transfer') or {}
+        if stop.get('reason')==NATIVE_SCOPE_CONTRACT_STOP and fresh({'observed_at':effective_at},1800,clock):
+            from bootstrap_refresh import preflight_contract_refresh
+
+            require(preflight_contract_refresh(root,task_id,task_ref,task,task['inputs']['scope_receipt_ref'],clock),
+                    'CURRENT_PINNED_MOTHER_FOLDER_PREFLIGHT_REQUIRED')
     if (decision.get('batch_order_ref') is not None and admission_clock is not None
-            and not reconstruct_saved and not fresh({'observed_at':effective_at},1800,clock)):
+            and not reconstruct_saved and renewed is None and not fresh({'observed_at':effective_at},1800,clock)):
         from bootstrap_refresh import bootstrap_refresh_time
 
         # The frozen scope keeps its original admission clock. A new actual

@@ -139,6 +139,8 @@ class BootstrapRefreshTest(unittest.TestCase):
             refresh.no_prior_effect(self.root, self.task_id, self.manifest)
         (self.root / path['path']).unlink()
         journal = Mock()
+        journal.path.is_file.return_value = True
+        journal.lock_path.exists.return_value = False
         journal.operations.return_value = [{'article_ids': ['606044'], 'share_url': 'fixture'}]
         with patch.object(refresh, 'run_path', return_value={'Journal': Mock(return_value=journal)}):
             with self.assertRaisesRegex(ValueError, '台账操作'):

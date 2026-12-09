@@ -8,9 +8,9 @@ from batch_work_order import USER_EVENT, validate_user_batch_order
 from catalog_model import digest
 from confirm_gate import fresh, stamp, valid_browser_binding
 from transfer_requests import (
-    CURRENT_ACCOUNT_SCOPE_MAX_SECONDS, DECISIONS, DISPATCHES, RANGES, RECEIPTS, REQUESTS, TASKS,
+    CURRENT_ACCOUNT_SCOPE_MAX_SECONDS, DECISIONS, DISPATCHES, NATIVE_SCOPE_CONTRACT_STOP, RANGES, RECEIPTS, REQUESTS, TASKS,
     base_record, elastic_capacity_observation, native_bootstrap_stop_binds, now, payload,
-    publish_record, ranked_task_id, read_record, reference, require, scope_dispatch, task_record,
+    no_target_name_collision, publish_record, ranked_task_id, read_record, reference, require, scope_dispatch, task_record,
     validate_elastic_capacity, valid_scope_inputs,
 )
 
@@ -20,6 +20,7 @@ INTENT = "native_bootstrap_refresh"
 USER_ORDER = "native_bootstrap_refresh_user_order"
 PLANS = "_exchange/dsh/plans/"
 CLAIMS = "_ingest/wangzjk-to-pan/state/evidence/"
+ROUTES = ".runtime/dsh-worldanalysis/"
 VERSION_FIELDS = ("site_id", "article_id", "article_revision", "resource_version_id")
 SOURCE_FIELDS = (*VERSION_FIELDS, "source_id", "source_revision", "share_sha256", "destination", "roots",
                  "files", "scope", "acquisition_scope", "capacity_policy_ref", "root_count")
@@ -37,7 +38,8 @@ def original_binding(workspace, task_id, task_ref, task, original_receipt_ref):
     inputs = task["inputs"]
     stop, stop_ref = read_record(workspace, RECEIPTS, task_id)
     facts = stop["result"]["confirmed_transfer"]
-    require(facts.get("reason") == REASON
+    reason = facts.get("reason")
+    require(reason in (REASON, NATIVE_SCOPE_CONTRACT_STOP)
             and facts.get("scope_receipt_ref") == original_receipt_ref == inputs.get("scope_receipt_ref")
             and native_bootstrap_stop_binds(workspace, task_id, task_ref, task, stop), "原任务无已证实的发布前浏览器停止。")
     request_ref = inputs["transfer_request_ref"]
@@ -89,6 +91,13 @@ def original_binding(workspace, task_id, task_ref, task, original_receipt_ref):
     refs = {"task_ref": task_ref, "stop_ref": stop_ref, "acceptance_ref": facts["acceptance_ref"],
             "authorization_ref": task["authorization_ref"], "request_ref": request_ref, "scope_ref": original_receipt_ref,
             "scope_task_ref": scope_task_ref, "batch_order_ref": order_ref, "range_manifest_ref": manifest_ref}
+    if reason == NATIVE_SCOPE_CONTRACT_STOP:
+        route, route_ref = read_record(workspace, ROUTES, "transfer-route", max_bytes=4096)
+        require(route.get("schema_version") == 1 and route.get("mode") == "dedicated" and "purpose" not in route
+                and route.get("task_ref") == task_ref and route.get("readback_ref") == original_receipt_ref
+                and route.get("session_id") == task["target_session_id"] and route.get("browser_binding") == browser
+                and route.get("intake_binding") == inputs["intake_binding"], "原正式执行归属已变化。")
+        refs |= {"reason": reason, "route_ref": route_ref}
     return request_id, scope["inputs"], browser, manifest, refs, stamp(facts["observed_at"])
 
 
@@ -106,6 +115,7 @@ def no_prior_effect(workspace, task_id, manifest):
         require(claim_ref.get("path") != TASKS + task_id + ".json", "原任务已有独立申领记录，须按原记录对账。")
     branch = workspace / "_ingest/wangzjk-to-pan"
     journal = run_path(str(branch / "lib/journal.py"))["Journal"](branch / "state")
+    require(journal.path.is_file() and not journal.lock_path.exists(), "网盘台账不可核对，保留原任务。")
     require(not any(manifest["article_id"] in item["article_ids"]
                     or sha256(item["share_url"].encode()).hexdigest() == manifest["share_sha256"]
                     for item in journal.operations()), "原项目已有转存台账操作，须按原记录对账。")
@@ -168,8 +178,7 @@ def register_bootstrap_user_order(workspace, task_id, *, user_thread_id, user_tu
     return publish_record(workspace, DECISIONS, record_id, record)
 
 
-def bootstrap_refresh_time(workspace, task_id, task_ref, task, original_receipt_ref, clock):
-    """Use a new signed scope observation for this task only while current."""
+def _bootstrap_refresh(workspace, task_id, task_ref, task, original_receipt_ref, clock, *, require_new_order):
     intent, intent_ref = read_record(workspace, DECISIONS, task_id + "-bootstrap-refresh", missing=True)
     if intent is None:
         return None
@@ -177,7 +186,7 @@ def bootstrap_refresh_time(workspace, task_id, task_ref, task, original_receipt_
         workspace, task_id, task_ref, task, original_receipt_ref)
     _, expected, refresh_id, refresh = fresh_records(task_id, request_id, scope_inputs, refs, intent["observed_at"])
     require(intent == expected, "发布前续核没有绑定原交接。")
-    receipt, _ = read_record(workspace, RECEIPTS, refresh_id, missing=True)
+    receipt, receipt_ref = read_record(workspace, RECEIPTS, refresh_id, missing=True)
     if receipt is None:
         return None
     refresh_task = pinned(workspace, TASKS, intent["refresh_task_ref"])
@@ -186,13 +195,23 @@ def bootstrap_refresh_time(workspace, task_id, task_ref, task, original_receipt_
     session = task["target_session_id"]
     proof = receipt["result"]["dedicated_transfer_readback"]
     observed = stamp(proof.get("observed_at"))
-    continuation, _ = read_record(workspace, DECISIONS, task_id + "-bootstrap-user-order", missing=True)
-    require(continuation is not None and observed is not None, "发布前续核缺少本次实际用户确认或有效观察时间。")
-    _, expected_order = user_order(workspace, task_id, intent_ref, refs, stopped, observed, continuation)
-    accepted_at = stamp(accepted.get("at"))
-    require(continuation == expected_order and accepted_at is not None
-            and stamp(continuation["confirmed_at"]) <= accepted_at < observed,
-            "本次用户确认与原任务不一致或晚于续查。")
+    contract_stop = refs.get("reason") == NATIVE_SCOPE_CONTRACT_STOP
+    if require_new_order:
+        continuation, _ = read_record(workspace, DECISIONS, task_id + "-bootstrap-user-order", missing=True)
+        require(continuation is not None and observed is not None, "发布前续核缺少本次实际用户确认或有效观察时间。")
+        _, expected_order = user_order(workspace, task_id, intent_ref, refs, stopped, observed, continuation)
+        require(continuation == expected_order and stamp(continuation["confirmed_at"]) < observed,
+                "本次用户确认与原任务不一致或晚于续查。")
+    else:
+        authorization = pinned(workspace, DECISIONS, refs["authorization_ref"])
+        original_acceptance, acceptance_ref = read_record(workspace, DISPATCHES, task_id, suffix=".accepted.json")
+        admitted_at = original_acceptance.get("at")
+        admission_clock = stamp(admitted_at)
+        require(contract_stop and acceptance_ref == refs["acceptance_ref"] and admission_clock
+                and fresh({"observed_at": authorization["scope_activation_at"]}, 1800, admission_clock)
+                and fresh({"observed_at": admitted_at}, 1800, clock), "原正式授权已过期，须走原确认续核入口。")
+    if contract_stop and read_record(workspace, PLANS, task_id, missing=True)[0] is None:
+        no_prior_effect(workspace, task_id, manifest)
     times = (stopped, stamp(intent["observed_at"]), stamp(attempt.get("at")), stamp(accepted.get("at")), observed, clock)
     require(refresh_task == refresh and all(times) and list(times) == sorted(times)
             and scope_dispatch(workspace, refresh_id, intent["refresh_task_ref"]) == ("notification_accepted", session)
@@ -241,9 +260,24 @@ def bootstrap_refresh_time(workspace, task_id, task_ref, task, original_receipt_
     occupancy = proof.get("target_occupancy") or {}
     collisions = occupancy.get("same_name_occupancy")
     capacity = proof.get("capacity") or {}
-    require(all(occupancy.get(key) is True for key in ("direct_layer_only", "complete", "terminal_proven"))
-            and (collisions is False or type(collisions) is int and collisions == 0)
+    clear_target = (no_target_name_collision(occupancy, manifest["destination"], elastic=True) if contract_stop else
+                    all(occupancy.get(key) is True for key in ("direct_layer_only", "complete", "terminal_proven"))
+                    and (collisions is False or type(collisions) is int and collisions == 0))
+    require(clear_target
             and capacity.get("official_full_hint_visible") is not True
             and elastic_capacity_observation(capacity, size.get("bytes"), clock=observed),
             "当前目标同名占用或实际网盘余量未核清。")
-    return observed
+    return observed, {"intent_ref": intent_ref, "refresh_task_ref": intent["refresh_task_ref"],
+                      "refresh_receipt_ref": receipt_ref}
+
+
+def bootstrap_refresh_time(workspace, task_id, task_ref, task, original_receipt_ref, clock):
+    """Extend an expired admission only with a new actual user order and current readback."""
+    result = _bootstrap_refresh(workspace, task_id, task_ref, task, original_receipt_ref, clock, require_new_order=True)
+    return result[0] if result is not None else None
+
+
+def preflight_contract_refresh(workspace, task_id, task_ref, task, original_receipt_ref, clock):
+    """Use an additional exact scope readback during the original formal admission."""
+    result = _bootstrap_refresh(workspace, task_id, task_ref, task, original_receipt_ref, clock, require_new_order=False)
+    return result[1] if result is not None else None

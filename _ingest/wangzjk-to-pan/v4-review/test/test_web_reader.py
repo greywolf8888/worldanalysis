@@ -12,7 +12,7 @@ from web_reader import Edition, asset_content, markdown_blocks, resolve_edition,
 
 class WebReaderTests(unittest.TestCase):
     def setUp(self):
-        work = TemporaryDirectory()
+        work = TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.entry = self.root / "课件/教材.md"
@@ -78,7 +78,7 @@ class WebReaderTests(unittest.TestCase):
             asset_content(self.edition, self.digest("任意文件".encode()))
 
     def test_entry_must_be_registered_currently_and_bytes_must_match(self):
-        textbook = {"entry": str(self.entry), "current_sha256": self.edition.fingerprint}
+        textbook = {"relation": "own", "entry": str(self.entry), "current_sha256": self.edition.fingerprint}
         local = Mock()
         local.reader_data.return_value = {"projects": [{"textbook": textbook}]}
         local.project_view.return_value = {"web_book_id": self.edition.book,
@@ -122,7 +122,7 @@ class WebReaderTests(unittest.TestCase):
         formal = preserved / "formal-reader.json"
         save(formal, {"checks": [{"file": f"{self.root.name}/课件/教材.md", "document_sha256": child,
                                   "mode": "preview", "reopened": True, "reachedBottom": True}]})
-        book = {"entry": str(self.entry), "current_sha256": child, "registered_sha256": parent,
+        book = {"relation": "own", "entry": str(self.entry), "current_sha256": child, "registered_sha256": parent,
                 "state": "registered_independent_derivative_matches",
                 "preservation": {"parent_body_sha256": parent, "derived_body_sha256": child,
                                  "formal_reader_state": "verified"}}

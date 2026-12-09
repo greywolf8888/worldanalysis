@@ -184,9 +184,16 @@ def file_version(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_nlink)
 
 
-def local_file(workspace, path, *, size, fingerprint):
-    before = no_links(workspace, path, file=True)
+def local_file(workspace, path, *, size, fingerprint, verify_bytes=True, file_observation=None):
+    require(file_observation is None or verify_bytes is False, '缓存观察仅用于展示读取')
+    require(path.is_relative_to(workspace), '实收文件不属于工作区')
+    before = file_observation.file(path) if file_observation is not None else no_links(workspace, path, file=True)
     require(before.st_size == size, '实收文件字节数不同')
+    if not verify_bytes:
+        after = file_observation.file(path) if file_observation is not None else no_links(workspace, path, file=True)
+        require(file_version(after) == file_version(before),
+                '观察期间实收文件已变化')
+        return {'bytes': size, 'sha256': fingerprint, 'mtime_ns': before.st_mtime_ns}
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     with os.fdopen(os.open(path, flags), 'rb') as stream:
         require(file_version(os.fstat(stream.fileno())) == file_version(before), '核验时实收文件已变化')
@@ -293,7 +300,8 @@ def verified_transfer(policy, workspace, authorization, task_ref, journal):
 
 
 def verify_download_receipt(workspace, *, authorization_ref, transfer_task_ref, expected_session,
-                            receipt_ref=None, journal=None, for_execution_gate=False):
+                            receipt_ref=None, journal=None, for_execution_gate=False, verify_bytes=True,
+                            file_observation=None):
     """Return progress and exact local file facts for one already-approved item.
 
     File states are awaiting_evidence, pending, captured, blocked, reconcile,
@@ -301,6 +309,9 @@ def verify_download_receipt(workspace, *, authorization_ref, transfer_task_ref, 
     a file is usable. The caller checks a live execution gate before any action.
     """
     workspace = Path(workspace).resolve(strict=True)
+    require(type(verify_bytes) is bool and (verify_bytes or not for_execution_gate),
+            '执行门禁必须核对真实字节')
+    require(file_observation is None or verify_bytes is False, '缓存观察仅用于展示读取')
     require(isinstance(expected_session, str) and SESSION.fullmatch(expected_session), '需要已核验的专用 DSH 会话')
     policy = runpy.run_path(str(BRANCH / 'v4-confirmed.py'))
     pin = policy['pin']
@@ -376,7 +387,8 @@ def verify_download_receipt(workspace, *, authorization_ref, transfer_task_ref, 
         if receipt is None:
             return {**progress, 'state': 'awaiting_evidence'}
         return {**progress, **frozen_folder_progress(workspace, policy, auth, receipt, authorization_ref,
-                                                     task_id, output, scope, targets)}
+                                                     task_id, output, scope, targets, verify_bytes=verify_bytes,
+                                                     file_observation=file_observation)}
     require(provider != WINDOWS_CLIENT, '官方 Windows 客户端入口只用于经过授权的母文件夹')
     expected = {row['file']: row['bytes'] for row in scope['files']}
     require(bool(expected), '没有可核实的逐文件下载范围')
@@ -411,7 +423,8 @@ def verify_download_receipt(workspace, *, authorization_ref, transfer_task_ref, 
             require(status == 'completed' and saved is True and type(row.get('bytes')) is int
                     and row['bytes'] == expected[name] and isinstance(fingerprint, str) and HASH.fullmatch(fingerprint),
                     '下载未取得同一文件的可核保存结果')
-            files.append({'file': name, **local_file(workspace, local_root / name, size=expected[name], fingerprint=fingerprint)})
+            files.append({'file': name, **local_file(workspace, local_root / name, size=expected[name], fingerprint=fingerprint,
+                                                    verify_bytes=verify_bytes, file_observation=file_observation)})
             states[name] = 'bytes_verified'
     complete = len(files) == len(expected)
     return {

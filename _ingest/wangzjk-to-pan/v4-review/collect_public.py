@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
@@ -19,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from lxml import etree, html
 from catalog_model import ART, ORIGIN, ROOT, SEMANTIC_DB, SITE, compact, read_bound, safe_image, safe_text
 from intro_inputs import choose_intro, legacy_intro, read_attempts, record_attempt, should_retry
-from project_detail import project
+from project_detail import project, visible_blocks
 
 STATE = SEMANTIC_DB.parent / 'codex-public.json'
 SCHEMA = 'wa-v4-codex-public-source.v1'
@@ -126,7 +127,8 @@ def headline(markup, limit):
     if not isinstance(markup, str) or len(markup) > 12_000:
         return ''
     try:
-        return safe_text(html.fragment_fromstring(markup, create_parent='div').text_content(), limit)
+        sequence, _, _ = visible_blocks(markup, 400_000)
+        return safe_text(' '.join(row['text'] for row in sequence if row['kind'] == 'text'), limit)
     except etree.LxmlError:
         return ''
 
@@ -567,6 +569,10 @@ def collect(path, max_pages, max_details, seed, *, intro_db=None, only_seed=Fals
         state['official_site_hold'] = exc.reason in {'official_publisher_gate', 'publisher_verification_required'}
         state['last_http'] = exc.status
         return status(exc.reason)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, 'sqlite_errorcode', None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        return status('local_index_busy')
 
 
 def recover_public_verification(path):

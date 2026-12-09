@@ -207,14 +207,27 @@ function preservationStatus(preservation,cleanup){
  }
  const usage=progressSection('本地保存空间');
  const volume=cleanup?.local_volume;
- const delta=cleanup?.actual_local_release_bytes;
+ const maintenance=cleanup?.maintenance;
+ const delta=maintenance&&counted(volume?.free_bytes)?volume.free_bytes-maintenance.baseline_free_bytes:cleanup?.actual_local_release_bytes;
  const deltaLabel=Number.isSafeInteger(delta)?(delta<0?'减少 '+bytes(-delta):delta?'增加 '+bytes(delta):bytes(0)):'待核实';
- const deltaTime=batchEvent('实测时间',cleanup?.actual_local_release_observed_at);
+ const deltaTime=batchEvent('实测时间',volume?.observed_at||maintenance?.observed_at||cleanup?.actual_local_release_observed_at);
  usage.append(factTable([['保存位置',volume?.root],['已用',bytes(volume?.used_bytes)],['可用',bytes(volume?.free_bytes)],
-  ['清理后卷可用空间实测变化',deltaLabel]]));
+  ['本轮磁盘净变化',deltaLabel]]));
  if(deltaTime)usage.append(deltaTime);
+ if(maintenance){
+  for(const operation of maintenance.operations||[])usage.append(factTable([
+   [operation.title,fmt(operation.files)+' 件 · 实测变化 '+showSize(operation.observed_volume_delta_bytes)]
+  ]));
+  if(counted(volume?.free_bytes)&&counted(volume?.total_bytes)&&volume.free_bytes<volume.total_bytes/10)
+   usage.append(el('p','可用空间低于 10%。安排下载或大型取材前，请先核对本项峰值预算。','status-note'));
+ }
  const originals=progressSection('本地课程原件');
- originals.append(factTable([['清理后已确认可读',known(preservation?.verified_post_cleanup_reopens)]]));
+ const reopenedIds=new Set((maintenance?.completed_retirement_readers||[]).map(item=>item.project_id));
+ if(cleanup?.objects_available&&groups)for(const item of [...(groups.local_originals||[]),...(groups.redundant_copies||[])])
+  if(item.state==='recycled'&&item.project_id)reopenedIds.add(item.project_id);
+ const reopened=reopenedIds.size?reopenedIds.size:cleanup?.objects_available?0:
+  cleanup?.sync_state==='live'?preservation?.verified_post_cleanup_reopens:undefined;
+ originals.append(factTable([['清理后已确认可读',known(reopened)]]));
  appendObjects(originals,'local_originals');
  const copies=progressSection('冗余副本');
  copies.append(factTable([
@@ -222,20 +235,30 @@ function preservationStatus(preservation,cleanup){
   ['已清理的副本',known(preservation?.cleanup_states?.removed)]
  ]));
  appendObjects(copies,'redundant_copies');
- const cloud=progressSection('百度网盘副本');
+ const cloud=progressSection('百度网盘');
+ const currentCloud=maintenance?.current_cloud;
+ if(currentCloud){
+  cloud.append(factTable([
+   ['本次核对目录',currentCloud.target],
+   ['官网已用 / 总容量',currentCloud.capacity?.raw_display],
+   ['直属项目',counted(currentCloud.direct_child_count)?fmt(currentCloud.direct_child_count):null],
+   ['课程资料',currentCloud.cloud_submissions===0?'本轮未清理':null]
+  ]));
+  if(maintenance.cloud_empty_test?.completed)cloud.append(factTable([
+   ['专门空目录验证','删除、恢复和再次回收均已确认'],['测试目录现状','已移入回收站']
+  ]));
+ }
  cloud.append(factTable([
   ['新增可清理候选',known(cleanup?.sync_state==='live'?cleanup.new_delete_candidates:null)],
-  ['已核实的历史回收',known(cleanup?.historic_exact_recycled)],
-  ['本轮实际回收',bytes(cleanup?.actual_cloud_recycle_bytes)]
+  ['历史账号回收记录',known(cleanup?.historic_exact_recycled)],
+  ['本轮课程资料回收',currentCloud?.cloud_submissions===0?'未执行':bytes(cleanup?.actual_cloud_recycle_bytes)]
  ]));
  appendObjects(cloud,'cloud_roots');
- const unresolved=progressSection('用途待确认');
- if(!appendObjects(unresolved,'unidentified')){
-  unresolved.append(el('p','NC 的用途和位置、Alink 关联的版本仍待核实，已保留。','status-note'));
- }
  const settings=el('a','保存位置','detail-link');
  settings.href='/control#control-paths';
- return [usage,originals,copies,cloud,unresolved,settings];
+ const hasCopies=Boolean(groups?.redundant_copies?.length||preservation?.cleanup_states?.candidate_present>0
+  ||preservation?.cleanup_states?.removed>0);
+ return [usage,originals,...(hasCopies?[copies]:[]),cloud,settings];
 }
 let productionReader;
 function readProductionPanel(title){
@@ -564,7 +587,7 @@ async function webTextbookPanel(params){
  const companion=params.get('companion'),edition=params.get('edition');
  const thisBook=new URLSearchParams({book});
  if(companion){thisBook.set('companion',companion);thisBook.set('edition',edition);}
- const back=el('a','返回教材库','detail-link');back.href='/?panel=textbooks';
+  const back=el('a','返回教材库','detail-link');back.href=textbookBrowseURL();
  try{
   const data=await api('/api/textbook/content?'+thisBook,undefined,{signal:reader.signal});
   if(!canRenderProduction(reader))return;
@@ -607,11 +630,40 @@ async function webTextbookPanel(params){
  }
 }
 function textbookPath(page,filters){
- const values=new URLSearchParams({page});
+ const values=new URLSearchParams({page,page_size:32});
  for(const [key,value] of Object.entries(filters))if(value)values.set(key,value);
  return '/api/textbooks?'+values;
 }
-function renderTextbookPage(box,data,{filters,retry,onPage}){
+const textbookBrowseKey='wa-v4-textbook-browse';
+function textbookBrowseURL(){
+ try{
+  const saved=new URL(localStorage.getItem(textbookBrowseKey)||'/?panel=textbooks',location.origin);
+  if(saved.origin===location.origin&&saved.pathname==='/'&&saved.searchParams.get('panel')==='textbooks'
+    &&!saved.searchParams.has('book'))return saved.pathname+saved.search;
+ }catch{}
+ return '/?panel=textbooks';
+}
+function textbookCard(item){
+ const card=el('article',null,'textbook-card');
+ const title=el('h2',null),link=!item.display_only&&bookLink(item.web_book_id,item.title||'教材');
+ title.append(link||el('span',item.title||'教材'));card.append(title);
+ const status=projectStatus(item);
+ if(status)card.append(el('span',status,'textbook-badge'));
+ const dates=el('p',null,'textbook-dates');
+ const analysis=shortDate(item.analysis_date?.date||item.analysis_date);
+ const production=shortDate(item.production_date?.date||item.production_date);
+ if(analysis)dates.append(el('span','分析完成 '+analysis));
+ if(production)dates.append(el('span','原件制作 '+production+
+  (item.production_date?.certainty==='estimated'?'（约，已知最早）':item.production_date?.certainty==='known_earliest'?'（已知最早）':'')));
+ if(!dates.children.length)dates.append(el('span','日期待核实'));
+ card.append(dates);
+ if(item.topic_label)card.append(el('p',item.topic_label,'textbook-topic'));
+ const actions=el('div',null,'project-actions'),native=textbook(item,'用 Obsidian 阅读');
+ if(native)actions.append(native);
+ if(actions.children.length)card.append(actions);
+ return card;
+}
+function renderTextbookPage(box,data,{filters,retry,onPage,view}){
  box.replaceChildren();
  if(!textbookPageAvailable(data)){
   box.append(retryNotice('教材记录暂不可读。',retry));
@@ -623,7 +675,11 @@ function renderTextbookPage(box,data,{filters,retry,onPage}){
    '部分教材记录待核实。',retry));
  }
  const overviews=el('div',null,'project-actions');
- const sources=Array.isArray(data.overviews)?data.overviews:[];
+ const overviewHrefs=new Set();
+ const sources=(Array.isArray(data.overviews)?data.overviews:[]).filter(item=>{
+  if(!item?.obsidian_href||overviewHrefs.has(item.obsidian_href))return false;
+  overviewHrefs.add(item.obsidian_href);return true;
+ });
  for(const overview of sources){
   if(!overview||typeof overview.title!=='string')continue;
   const label=sources.length===1?'在 Obsidian 打开总览':overview.title.replace(/^\d+_/,'')+'总览';
@@ -633,15 +689,20 @@ function renderTextbookPage(box,data,{filters,retry,onPage}){
  if(overviews.children.length)box.append(overviews);
  if(data.items.length||data.display_only){
   const list=el('div',null,'local-project-list');box.append(list);
-  localPage(list,data,page=>textbookPath(page,filters),onPage);
+  localPage(list,data,page=>textbookPath(page,filters),onPage,{view,order:filters.order});
  }
- else if(data.sync_state==='live')box.append(el('p',Object.values(filters).some(Boolean)?
+ else if(data.sync_state==='live')box.append(el('p',['q','scope','topic'].some(key=>Boolean(filters[key]))?
   '没有符合条件的教材。':'暂无可打开的教材。','status-note'));
 }
 async function textbookPanel(){
  const params=new URLSearchParams(location.search);
  if(webBookId.test(params.get('book')||''))return webTextbookPanel(params);
  const reader=readProductionPanel('我的教材'),box=$('workspace-body');
+ const browseParams=new URLSearchParams(location.search);
+ if(![...browseParams.keys()].some(key=>key.startsWith('book_'))){
+  for(const [key,value] of new URL(textbookBrowseURL(),location.origin).searchParams)
+   if(key.startsWith('book_'))browseParams.set(key,value);
+ }
  const fields=el('form',null,'textbook-filters');
  fields.setAttribute('role','search');
  function withLabel(label,input,id){
@@ -651,26 +712,39 @@ async function textbookPanel(){
   field.append(name,input);
   return field;
  }
- const query=el('input');query.type='search';query.maxLength=200;query.value='';
+ const query=el('input');query.type='search';query.maxLength=200;query.value=browseParams.get('book_q')||'';
  const scope=el('select');
  for(const [value,label] of textbookScopes){const choice=el('option',label);choice.value=value;scope.append(choice);}
- scope.value='';
+ scope.value=browseParams.get('book_scope')||'';
  const topic=el('select');
  const topicDefault=el('option','全部主题');topicDefault.value='';topic.append(topicDefault);topic.value='';
  const submit=button('搜索教材','primary');submit.type='submit';
+ const order=el('select');
+ for(const [value,label] of [['analysis','分析完成 · 最近在前'],['production','原件制作 · 最早在前'],['name','教材名称']]){
+  const option=el('option',label);option.value=value;order.append(option);
+ }
+ order.value=['analysis','production','name'].includes(browseParams.get('book_order'))?browseParams.get('book_order'):'analysis';
  fields.append(withLabel('教材标题',query,'textbook-search'),withLabel('可读范围',scope,'textbook-scope'),
-  withLabel('主题',topic,'textbook-topic'),submit);
+  withLabel('主题',topic,'textbook-topic'),withLabel('排序',order,'textbook-order'),submit);
+ let view=browseParams.get('book_view')==='timeline'?'timeline':'cards';
+ const views=el('div',null,'textbook-views');views.setAttribute('role','group');views.setAttribute('aria-label','教材浏览方式');
+ const cardsView=button('教材库'),timelineView=button('每日总览');
+ function chooseView(next){
+  view=next;if(view==='timeline'&&order.value==='name')order.value='analysis';
+  cardsView.setAttribute('aria-pressed',String(view==='cards'));timelineView.setAttribute('aria-pressed',String(view==='timeline'));
+ }
+ chooseView(view);views.append(cardsView,timelineView);
  const results=el('div');
  const previous=lastBookPosition();
  const resume=previous?bookLink(previous.book,'继续阅读 · '+previous.title):null;
  if(resume)resume.href+='&resume=1';
- box.replaceChildren(...[resume,fields,results].filter(Boolean));
+ box.replaceChildren(...[resume,views,fields,results].filter(Boolean));
  let sequence=0,request,filterKey,visiblePage=1;
  async function search(page=1){
   request?.abort();
   request=new AbortController();
   const resultSignal=request.signal,token=++sequence;
-  const filters={q:query.value.trim(),scope:scope.value,topic:topic.value};
+  const filters={q:query.value.trim(),scope:scope.value,topic:topic.value||browseParams.get('book_topic')||'',order:order.value};
   const path=textbookPath(page,filters);
   const filterSignature=textbookPath(1,filters);
   if(filterSignature!==filterKey){
@@ -682,9 +756,13 @@ async function textbookPanel(){
    if(textbookPageAvailable(data)){
     visiblePage=Number.isSafeInteger(data.page)?data.page:page;
     lastTextbookPage={filterKey,data};
+    const locationState=new URLSearchParams({panel:'textbooks',book_page:visiblePage,book_order:filters.order,book_view:view});
+    for(const [key,value] of Object.entries(filters))if(value&&key!=='order')locationState.set('book_'+key,value);
+    const saved='/?'+locationState;
+    history.replaceState(history.state,'',saved);try{localStorage.setItem(textbookBrowseKey,saved);}catch{}
    }
    renderTextbookPage(results,data,{
-    filters,retry:()=>void search(visiblePage),onPage:render
+    filters,retry:()=>void search(visiblePage),onPage:render,view
    });
   }
   const fallback=()=>filterKey===lastTextbookPage?.filterKey?readonlyTextbookPage(lastTextbookPage.data):null;
@@ -697,6 +775,7 @@ async function textbookPanel(){
     });
     topic.replaceChildren(topicDefault,...options);
     topic.value=filters.topic;
+    browseParams.delete('book_topic');
    }
    render(textbookPageAvailable(data)?data:fallback());
   }catch{
@@ -705,14 +784,31 @@ async function textbookPanel(){
  }
  reader.signal.addEventListener('abort',()=>request?.abort(),{once:true});
  fields.addEventListener('submit',event=>{event.preventDefault();void search();});
- await search();
+ cardsView.addEventListener('click',()=>{chooseView('cards');void search(visiblePage);});
+ timelineView.addEventListener('click',()=>{chooseView('timeline');void search(1);});
+ await search(Math.max(1,Number.parseInt(browseParams.get('book_page')||'1',10)||1));
 }
-function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,onPage){
+function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,onPage,options={}){
  const body=el('div',null),controls=el('div',null,'actions local-project-controls');
  const reader=productionReader,signal=reader?.signal;
  let request=0;
  function draw(p,i){
   const notices=el('div');
+  const pageSize=p.page_size||16;
+  if(onPage){
+   body.className=options.view==='timeline'?'textbook-timeline':'textbook-grid';
+   const contents=[];let lastDay;
+   for(const item of p.items.filter(Boolean)){
+    const x=p.display_only?{...item,display_only:true}:item;
+    if(options.view==='timeline'){
+     const dateField=options.order==='production'?x.production_date:x.analysis_date;
+     const day=shortDate(dateField?.date||dateField)||'日期待核实';
+     if(day!==lastDay){contents.push(el('h2',day,'textbook-day'));lastDay=day;}
+    }
+    contents.push(textbookCard(x));
+   }
+   body.replaceChildren(notices,...contents);
+  }else{
   body.replaceChildren(notices,...p.items.filter(Boolean).map(item=>{
    const x=p.display_only?{...item,display_only:true}:item;
    const detail=el('details',null,'local-project'),state=projectStatus(x);
@@ -722,9 +818,10 @@ function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,
    if(state)heading.append(el('span',state,'local-project-state'));
    detail.append(heading,projectState(x,false,state));return detail;
   }));
+  }
   const prev=button('上一页'),next=button('下一页');
   const count=p.count??p.visible_count;
-  prev.disabled=i<=1;next.disabled=!counted(count)||i*16>=count;
+  prev.disabled=i<=1;next.disabled=!counted(count)||i*pageSize>=count;
   async function load(j){
    const k=++request;
    notices.replaceChildren();prev.disabled=next.disabled=true;
@@ -732,7 +829,7 @@ function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,
     const result=await api(pathForPage(j),undefined,{signal});
     if(!(onPage?textbookPageAvailable(result):projectPageAvailable(result)))throw new Error();
     if(k===request&&area.isConnected&&canRenderProduction(reader)){
-     if(onPage)onPage({...result,page:j});else draw(result,j);
+     if(onPage)onPage(result);else draw(result,result.page||j);
     }
    }catch{
     if(k!==request||!area.isConnected||!canRenderProduction(reader))return;
@@ -741,13 +838,13 @@ function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,
      if(onPage)onPage(previous);else draw(previous,i);
      return;
     }
-    prev.disabled=i<=1;next.disabled=!counted(count)||i*16>=count;
+    prev.disabled=i<=1;next.disabled=!counted(count)||i*pageSize>=count;
     notices.replaceChildren(retryNotice('这一页暂不可读。',()=>void load(j)));
    }
   }
   if(p.display_only)notices.append(textbookReadNotice(p,()=>void load(i)));
   prev.addEventListener('click',()=>void load(i-1));next.addEventListener('click',()=>void load(i+1));
-  if(count>16||i>1)controls.replaceChildren(prev,el('span','第 '+i+' 页','muted'),next);
+  if(count>pageSize||i>1)controls.replaceChildren(prev,el('span','第 '+i+' 页 · 共 '+fmt(count)+' 项','muted'),next);
   else controls.replaceChildren();
  }
  area.append(body,controls);draw(page,Number.isSafeInteger(page.page)&&page.page>0?page.page:1);
@@ -979,28 +1076,29 @@ function renderTransferRequest(container, result, reload){
  const formChecks=result.scope_blockers?.share_form_unverified;
  const scopeProgress=result.scope_progress;
  const states={
-  await_dsh_scope:'申请已保存，等待核对。',
-  scope_submission_incomplete:'申请已保存，核对任务待恢复。',
-  notification_accepted:'已安排办理，等待核对结果。',
-  reconcile_required:'上次操作结果还未确认，请检查原申请。',
-  scope_response_received:'资料范围已核对，请在本机确认。',
-  scope_response_expired:'本次范围核对已过期。',
+  await_dsh_scope:'已保存，等待检查网盘。',
+  scope_submission_incomplete:'已保存，等待接续网盘检查。',
+  notification_accepted:'正在检查网盘。',
+  reconcile_required:'上次操作结果待确认，请查看原申请。',
+  scope_response_received:'可以转存，请在本机确认。',
+  scope_response_expired:'请重新检查网盘。',
   scope_needs_followup:unavailableTool?'专用 DSH 暂时无法使用提取码工具。重开专用 DSH 后继续核对原申请。':
    formChecks?formChecks+' 项分享已打开，提取码表单待核对。':
+   result.scope_blockers?.target_name_occupied?'接收目录已有同名项目，等待核对。':
    scopeProgress?.target_listing_unconfirmed?'接收目录的同名情况待完整核对，可沿原申请继续。':
    scopeProgress?.cloud_capacity_elastic&&scopeProgress?.cloud_capacity_ready!==true?'等待核实官方网盘当前可用空间。网盘已满时，保留已完成项目并暂停后续转存。':
-   scopeProgress?.whole_folder_size_missing&&!scopeProgress?.cloud_capacity_elastic?'已核对项目母文件夹，等待同版整项容量依据。':
-   result.scope_project_folder_refresh?'母文件夹的容量核对已过期，可沿原申请更新。':
-   scopeProgress?.project_folder_verified?'母文件夹已核对，请查看整项转存条件。':
-   scopeProgress?.project_folder_only?'分享已打开，可按原申请核对项目母文件夹。':
+   scopeProgress?.whole_folder_size_missing&&!scopeProgress?.cloud_capacity_elastic?'这笔旧申请需要整套大小或按网盘余量办理的确认。':
+   result.scope_project_folder_refresh?'请重新检查网盘可用空间。':
+   scopeProgress?.project_folder_verified?'已找到项目文件夹，请查看转存条件。':
+   scopeProgress?.project_folder_only?'已打开分享，等待核对项目文件夹。':
    accessCodes?accessCodes+' 项分享需要提取码，等待 DSH 核对。':'资料范围尚未核实，请查看 DSH 的核对结果。',
   authorized_for_dsh:'已确认，等待正式任务派发。',
-  project_folder_authorized:'已确认母文件夹，等待正式任务派发。',
+  project_folder_authorized:'已确认整目录转存，等待开始。',
   execution_notification_accepted:'已开始办理，等待转存结果。',
-  execution_blocked_before_save:'专用 DSH 的正式执行入口待恢复，本项未发起转存。',
-  execution_scope_blocked:'本项在转存前校验时停止，未发起转存。请沿原任务核对。',
-  execution_reconcile_required:'正式任务结果待对账，请沿原操作核实。',
-  authorization_expired:'本次确认已过期，请核对原任务的执行结果和授权。',
+  execution_blocked_before_save:'转存未提交，等待恢复。',
+  execution_scope_blocked:'转存未提交，请查看停止原因。',
+  execution_reconcile_required:'网盘结果待核实，后续操作已暂停。',
+  authorization_expired:'确认已过期，请先查看网盘结果。',
   execution_response_received:awaitingStrictDelivery(result)?
    (result.active_item_rank<result.item_count?'本项交付后继续下一项。':'等待本项正式交付。'):
    projects.length?'':'执行结果已回传。'
@@ -1153,7 +1251,10 @@ function renderAcquisitionGroup(report){
   const row=el('li');
   const status=entry.continuation_paused===true?'接续已暂停':entry.processing_round_status==='finished'?
    roundOutcomeLabels[entry.outcome_type]||'本轮已处理':entry.processing_round_status==='repair_required'?
-    '需要修复':acquisitionItemStates[entry.state]||'待核实';
+    '需要修复':entry.processing_round_status==='in_progress'?
+     (entry.analysis_offer?.work_failed_at?'分析中断，等待核对':
+      ['work_started','first_artifact'].includes(entry.analysis_offer?.state)?'分析中':'已领取'):
+     acquisitionItemStates[entry.state]||'待核实';
   row.append(el('strong',entry.title||'第 '+(index+1)+' 项'),el('p',status,'status-note'));
   appendRoundStatus(row,entry);
   if(/^transfer-[a-f0-9]{40}$/.test(entry.request_id||'')){

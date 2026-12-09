@@ -9,14 +9,14 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
 from course_queue_evidence import codex_rollout, observed_moment, queued_turn, verified_product
 from grouped_acquisition import (CONSUMER_KEYS, CONSUMER_SETTING, CONSUMER_THREAD, GROUPS, PROOF_ERRORS,
-                                 bound_group, group_paths, valid_analysis_consumer)
+                                 bound_group, effective_members, group_paths, valid_analysis_consumer)
 from transfer_requests import (REQUESTS, batch_control_status, base_record, download_status, publish_record,
                                protocol_path, ranked_task_id, read_record)
 from workspace_paths import BASE, REGISTRY, digest, dispatch_paths, read_bindings, read_object
@@ -30,7 +30,9 @@ PENDING = "待处理"
 CLOSED_FOR_INTAKE = {"待补原件", "已验收", "已验收（配套待补）", "已分析（核心待补）"}
 UUID = CONSUMER_THREAD
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+COURSE_DISPATCH_TIMEOUT_SECONDS = 600
 CHECK_AGAIN = 60
+WORK_ARTIFACT_POLL_SECONDS = 0.5
 RETRY_LATER = 75
 ACTIVE = "处理中"
 NO_EFFECT = "failed_known_no_effect"
@@ -123,15 +125,34 @@ def active_group_requests(workspace, config, *, group_id=None):
         group, _ = bound_group(workspace, current_group)
         if not matches_group_consumer(group, config):
             continue
-        for request, expected in zip(group["requests"], group["request_refs"], strict=True):
+        for request, expected in effective_members(workspace, group):
             request_id = request["record_id"]
             current, ref = read_record(workspace, REQUESTS, request_id, missing=True)
             if current == request and ref == expected and not batch_control_status(workspace, request_id)["paused"]:
                 yield current_group, request_id, request["items"][0]
 
 
+def matches_intake_row(registered_source, row, intake):
+    version = intake["resource_version_id"]
+    project_name = row.get("project_name")
+    row_name = row.get("name")
+    if (row.get("id") != intake.get("local_project_id")
+            or not isinstance(project_name, str) or project_name in {"", ".", ".."}
+            or "/" in project_name or "\\" in project_name or row_name != f"{version}/{project_name}"
+            or (registered_source / row_name).as_posix() != intake.get("source_folder")
+            or row.get("metadata") != intake.get("files")):
+        return False
+    # Claim records v4_order after the first offer, so only a pending row may lack it.
+    if "v4_order" not in row:
+        return row.get("status") == PENDING
+    order = row["v4_order"]
+    return (isinstance(order, dict) and order.get("queue_item_id") == intake["queue_item_id"]
+            and order.get("resource_version_id") == version and order.get("batch_id") == intake.get("batch_id"))
+
+
 def candidates(workspace, config):
-    group_items = {}
+    intakes_by_project = {}
+    item_ids = set()
     for group_id, request_id, item in active_group_requests(workspace, config):
         item_id = item["queue_item_id"]
         intake, intake_ref = read_record(workspace, INTAKE, item_id, missing=True, max_bytes=4_000_000)
@@ -140,10 +161,14 @@ def candidates(workspace, config):
                 and intake.get("resource_version_id") == item["resource_version_id"]
                 and intake.get("analysis_ready") is True and intake.get("download_complete") is True
                 and intake.get("download_receipt_ref")):
-            if item_id in group_items:
+            project_id = intake.get("local_project_id")
+            if not isinstance(project_id, str) or not project_id:
+                continue
+            if item_id in item_ids or project_id in intakes_by_project:
                 raise ValueError("同一原件绑定了多个取得申请")
-            group_items[item_id] = (group_id, request_id, intake, intake_ref)
-    if not group_items:
+            item_ids.add(item_id)
+            intakes_by_project[project_id] = (group_id, request_id, intake, intake_ref)
+    if not intakes_by_project:
         return {}, ()
 
     _, bindings = read_bindings(workspace)
@@ -155,24 +180,24 @@ def candidates(workspace, config):
             continue
         manifest = Path(binding["manifest"])
         revisions.append((str(manifest), manifest.stat().st_mtime_ns))
-        if binding.get("layout") != "unified_version_container":
+        batch = read_object(manifest)
+        if batch.get("dispatch_layout") != "unified_version_container":
             continue
-        for row in read_object(manifest)["projects"]:
+        registered_source = Path(binding["source"]).relative_to(workspace)
+        for row in batch["projects"]:
             if row.get("status") != PENDING or not row.get("ready_at"):
                 continue
-            order = row.get("v4_order") or {}
-            item_id = order.get("queue_item_id")
-            if item_id not in group_items:
+            match = intakes_by_project.get(row.get("id"))
+            if not match:
                 continue
-            group_id, request_id, intake, intake_ref = group_items[item_id]
-            if (row.get("id") != intake.get("local_project_id")
-                    or order.get("resource_version_id") != intake["resource_version_id"]
-                    or order.get("batch_id") != intake.get("batch_id")
-                    or row.get("metadata") != intake.get("files")):
+            group_id, request_id, intake, intake_ref = match
+            if not matches_intake_row(registered_source, row, intake):
                 continue
+            item_id = intake["queue_item_id"]
+            version = intake["resource_version_id"]
             identity = {
                 "request_id": request_id, "queue_item_id": item_id,
-                "resource_version_id": intake["resource_version_id"],
+                "resource_version_id": version,
                 "local_project_id": row["id"], "manifest": str(manifest),
                 "sequence": row["sequence"], "intake_ref": intake_ref,
             }
@@ -215,8 +240,9 @@ def dispatch_course(workspace, *flags):
     paths = dispatch_paths(workspace)
     args, directory = course_command(workspace, "batch", "dispatch", paths["input"], "--registry",
                                      paths["registry"], *flags)
+    # Intake and dispatch may revalidate the contents of a large, completed download.
     result = subprocess.run(
-        args, cwd=directory, capture_output=True, encoding="utf-8", timeout=55,
+        args, cwd=directory, capture_output=True, encoding="utf-8", timeout=COURSE_DISPATCH_TIMEOUT_SECONDS,
         creationflags=CREATE_NO_WINDOW, check=True,
     )
     return json.loads(result.stdout)
@@ -409,14 +435,14 @@ def course_row(workspace, config, offer):
             or not intake.get("download_receipt_ref") or intake.get("download_complete") is not True
             or intake.get("analysis_ready") is not True):
         raise ValueError("原申请已暂停或同版完整实收已变化")
-    manifest = Path(identity["manifest"]).resolve(strict=True)
-    if not manifest.is_relative_to(workspace.resolve()):
+    expected_manifest = Path(identity["manifest"])
+    manifest = expected_manifest.resolve(strict=True)
+    if manifest != expected_manifest or not manifest.is_relative_to(workspace.resolve()):
         raise ValueError("原批次不在项目工作区")
     batch = read_object(manifest)
     row = next((row for row in batch["projects"] if row.get("sequence") == identity["sequence"]), None)
-    if (not row or not matches_selection(dict(row, manifest=str(manifest), status=PENDING), identity)
-            or (row.get("v4_order") or {}).get("batch_id") != intake.get("batch_id")
-            or row.get("metadata") != intake.get("files")):
+    if (not row or batch.get("dispatch_layout") != "unified_version_container"
+            or not matches_intake_row(Path(batch["source"]).relative_to(workspace), row, intake)):
         raise ValueError("原领取顺位与同版来件不符")
     return manifest, batch, row
 
@@ -441,7 +467,8 @@ def consume_claim(workspace, config, offer, offer_ref, package):
         intent = phase_record(workspace, offer, offer_ref, "claim_intent", turn_id=ack["turn_id"], package=str(package))
         args, directory = course_command(workspace, "batch", "claim", manifest, offer["course"]["sequence"], package)
         subprocess.run(args, cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=55, creationflags=CREATE_NO_WINDOW, check=True)
+                        stderr=subprocess.DEVNULL, timeout=COURSE_DISPATCH_TIMEOUT_SECONDS,
+                        creationflags=CREATE_NO_WINDOW, check=True)
         manifest, _, row = course_row(workspace, config, offer)
     if (intent["turn_id"] != ack["turn_id"] or intent["package"] != str(package)
             or row.get("status") != ACTIVE or row.get("package") != str(package)
@@ -462,13 +489,15 @@ def claimed_course(workspace, config, offer, offer_ref):
     return claimed, batch, row
 
 
-def consume_artifact(workspace, offer, offer_ref, claimed, artifact):
+def consume_artifact(workspace, offer, offer_ref, claimed, artifact, *, settled_before=None):
     if saved := read_phase(workspace, offer, offer_ref, "first_artifact"):
         return saved
     started = read_phase(workspace, offer, offer_ref, "work_started")
     if not started or started.get("turn_id") != claimed["turn_id"] or started.get("source_sha256") != claimed["source_sha256"]:
         raise ValueError("本次正式取材尚无实际启动回证")
     fingerprint = verified_product(Path(claimed["package"]), artifact, started_at=started["observed_at"])
+    if settled_before is not None and observed_moment(fingerprint["modified_at"]) > settled_before:
+        raise ValueError("首个取材文件仍可能在写入")
     return phase_record(workspace, offer, offer_ref, "first_artifact", moment=fingerprint["modified_at"],
                         turn_id=claimed["turn_id"], source_sha256=claimed["source_sha256"], artifact=fingerprint)
 
@@ -494,19 +523,47 @@ def consume_work(workspace, config, offer, offer_ref, claimed, batch, row):
                           stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW) as process:
         result = phase_record(workspace, offer, offer_ref, "work_started", moment=launch_at, pid=process.pid,
                               turn_id=claimed["turn_id"], source_sha256=claimed["source_sha256"])
-        process.wait()
+        artifact = None
+        while artifact is None:
+            try:
+                process.wait(timeout=WORK_ARTIFACT_POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                settled_before = datetime.now(timezone.utc) - timedelta(seconds=WORK_ARTIFACT_POLL_SECONDS)
+                artifact = earliest_product(workspace, offer, offer_ref, claimed, settled_before=settled_before)
+            else:
+                break
+        else:
+            process.wait()
         exited = phase_record(workspace, offer, offer_ref, "work_exit", pid=process.pid, exit_code=process.returncode,
                               turn_id=claimed["turn_id"], source_sha256=claimed["source_sha256"])
-    return earliest_product(workspace, offer, offer_ref, claimed) or (exited if exited["exit_code"] else result)
+    return artifact or earliest_product(workspace, offer, offer_ref, claimed) or (exited if exited["exit_code"] else result)
 
 
-def earliest_product(workspace, offer, offer_ref, claimed):
+def earliest_product(workspace, offer, offer_ref, claimed, *, settled_before=None):
     work = Path(claimed["package"]) / ".course" / "work"
-    products = [*work.glob("资料/*/*-native-text.txt"), *work.glob("* 转写.md")]
-    for product in sorted(products, key=lambda path: (path.stat().st_mtime_ns, str(path))):
+    try:
+        if saved := read_phase(workspace, offer, offer_ref, "first_artifact"):
+            return saved
+        started = read_phase(workspace, offer, offer_ref, "work_started")
+        if not started:
+            return None
+        earliest_ns = int(observed_moment(started["observed_at"]).timestamp() * 1_000_000_000)
+        latest_ns = int(settled_before.timestamp() * 1_000_000_000) if settled_before is not None else None
+        products = []
+        for pattern in ("资料/*/*-native-text.txt", "* 转写.md"):
+            for product in work.glob(pattern):
+                try:
+                    modified = product.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if modified >= earliest_ns and (latest_ns is None or modified <= latest_ns):
+                    products.append((modified, product))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    for _, product in sorted(products, key=lambda item: (item[0], str(item[1]))):
         try:
-            return consume_artifact(workspace, offer, offer_ref, claimed, product)
-        except (OSError, ValueError):
+            return consume_artifact(workspace, offer, offer_ref, claimed, product, settled_before=settled_before)
+        except (OSError, ValueError, KeyError, TypeError):
             continue
     return None
 
@@ -557,7 +614,8 @@ def request_offer_status(workspace, request_id, *, group_id=None):
     group_ids = None
     if group_id is not None:
         group, _ = bound_group(workspace, group_id)
-        item = next((request["items"][0] for request in group["requests"] if request["record_id"] == request_id), None)
+        item = next((request["items"][0] for request, _ in effective_members(workspace, group)
+                     if request["record_id"] == request_id), None)
         if item is None:
             return None
         # Use the page's frozen request group for history, with the same verified analysis role.

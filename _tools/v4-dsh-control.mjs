@@ -4,6 +4,8 @@ import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { validateStorageAudit, storageReadbackPrompt } from './dsh-storage-readback.mjs';
+import { validateStorageTest, validateStorageTestResume, storageTestPrompt } from './dsh-cloud-storage-test.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -44,11 +46,18 @@ const WORKSPACE_ID = legacy?.workspace_id??null;
 const MAIN_SESSION = legacy?.primary_session_id??null;
 const SESSION_TITLES = new Map(Object.entries(legacy?.sessions??{}));
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
+const DEDICATED_CLOUD_ROOT = '/Worldanalysis';
 const SERVER_INFO = { name: 'worldanalysis-dsh-control', version: '4.0.0' };
 const PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 
 function schema(properties = {}, required = []) {
   return { type: 'object', properties, required, additionalProperties: false };
+}
+
+function isPrivateCloudDestination(value) {
+  return typeof value === 'string' && (value === DEDICATED_CLOUD_ROOT || value.startsWith('/apps/'))
+    && value.length <= 768 && !/[%\\:\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+    && !value.slice(1).split('/').some(part => !part || part.length > 256 || part !== part.trim() || part.endsWith('.'));
 }
 
 const sessionArg = { type: 'string', pattern: `^session-${UUID}$` };
@@ -90,6 +99,11 @@ const TOOLS = [
   {
     name: 'dsh_send_dedicated_download',
     description: 'Notify the dedicated desktop of one checked, independently authorized and prepared download.',
+    inputSchema: schema({ taskId: { type: 'string', pattern: TASK_ID.source } }, ['taskId']),
+  },
+  {
+    name: 'dsh_send_dedicated_storage_test',
+    description: 'Dispatch one expressly authorized, current-account zero-material cleanup test to the dedicated DSH.',
     inputSchema: schema({ taskId: { type: 'string', pattern: TASK_ID.source } }, ['taskId']),
   },
   {
@@ -365,6 +379,56 @@ async function ensureExactFile(location, kind) {
   return entry;
 }
 
+function sameRecordRef(left, right) {
+  return object(left) && object(right) && left.path === right.path && left.sha256 === right.sha256;
+}
+
+async function pinnedAcquisitionGroup(ref) {
+  onlyKeys(ref, ['path', 'sha256']);
+  const match = /^_exchange\/control\/acquisition-groups\/(acquisition-group-[a-f0-9]{40})\.json$/.exec(ref.path);
+  if (!match || !/^[a-f0-9]{64}$/.test(ref.sha256)) throw new Error();
+  const location = path.join(ROOT, ref.path);
+  if ((await ensureExactFile(location, 'file')).size > 65536) throw new Error();
+  const bytes = await readFile(location);
+  if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) throw new Error();
+  const group = JSON.parse(bytes.toString('utf8'));
+  if (group.schema_version !== 1 || group.record_id !== match[1] || group.record_type !== 'grouped_acquisition'
+      || group.producer !== 'codex-control' || group.state !== 'prepared' || group.execution_allowed !== false) throw new Error();
+  return group;
+}
+
+async function checkWebsiteCapacity(policy, source, requestRef, policyRef) {
+  onlyKeys(policy, ['schema_version', 'record_id', 'record_type', 'producer', 'state', 'execution_allowed',
+    'revision', 'observed_at', 'capacity_mode', 'warning_free_bytes', 'request_ref', 'group_ref', 'analysis_plan_ref',
+    'destination_continuation_ref']);
+  if (policy.state !== 'configured' || policy.revision !== 1 || policy.observed_at !== source.observed_at
+      || policy.capacity_mode !== 'official_positive_remaining_v1') throw new Error();
+  const group = await pinnedAcquisitionGroup(policy.group_ref);
+  if (group.record_id !== source.acquisition_group_id || group.snapshot_id !== source.snapshot_id
+      || group.draft_revision !== source.draft_revision) throw new Error();
+  if (group.request_refs?.some((ref) => sameRecordRef(ref, requestRef))) {
+    if (policy.destination_continuation_ref !== undefined) throw new Error();
+  } else {
+    const continuation = policy.destination_continuation_ref;
+    onlyKeys(continuation, ['path', 'sha256']);
+    if (continuation.path !== `_exchange/control/transfer-actions/${group.record_id}-destination-continuation.json`
+        || !/^[a-f0-9]{64}$/.test(continuation.sha256)) throw new Error();
+    const validator = path.join(ROOT, '_ingest', 'wangzjk-to-pan', 'v4-review', 'transfer_requests.py');
+    const { stdout } = await runFile('python', ['-B', '-X', 'utf8', validator,
+      'check-continued-website-capacity', source.record_id, '--policy-sha256', policyRef.sha256],
+    { cwd: ROOT, encoding: 'utf8', timeout: 5000, windowsHide: true, maxBuffer: 16384 });
+    if (!sameRecordRef(JSON.parse(stdout).destination_continuation_ref, continuation)) throw new Error();
+  }
+  if (sameRecordRef(policy.group_ref, policy.analysis_plan_ref)) {
+    if (group.analysis_plan_ref !== undefined || group.analysis_plan?.cloud_capacity_mode !== policy.capacity_mode) throw new Error();
+    return;
+  }
+  if (group.analysis_plan !== undefined || !sameRecordRef(group.analysis_plan_ref, policy.analysis_plan_ref)) throw new Error();
+  const root = await pinnedAcquisitionGroup(policy.analysis_plan_ref);
+  if (root.analysis_plan_ref !== undefined || root.analysis_plan?.cloud_capacity_mode !== policy.capacity_mode
+      || root.snapshot_id !== group.snapshot_id || root.draft_revision !== group.draft_revision) throw new Error();
+}
+
 async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
   if (typeof taskId !== 'string' || !TASK_ID.test(taskId) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(taskId)) {
     throw new ControlError('Invalid task ID.');
@@ -384,17 +448,36 @@ async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
     if (readOnly) {
       onlyKeys(task, ['schema_version', 'record_type', 'producer', 'plan_version', 'task_id', 'state', 'target_role',
         'receipt_path', 'execution_allowed', 'authorization_ref', 'inputs', 'record_id', 'revision', 'observed_at']);
-      onlyKeys(task.inputs, ['kind', 'transfer_request_ref', 'item_rank', 'acquisition_scope', 'verification_recovery', 'previous_delivery_ref', 'previous_intake_ref', 'download_provider', 'capacity_estimate_ref', 'capacity_policy_ref', 'current_account_ref', 'download_readback_scope', 'previous_download_readback_ref', 'source_preflight_only', 'cloud_destination']);
+      onlyKeys(task.inputs, ['kind', 'transfer_request_ref', 'item_rank', 'acquisition_scope', 'verification_recovery', 'previous_delivery_ref', 'previous_intake_ref', 'download_provider', 'capacity_estimate_ref', 'capacity_policy_ref', 'current_account_ref', 'download_readback_scope', 'previous_download_readback_ref', 'source_preflight_only', 'cloud_destination', 'storage_audit_ref']);
       if (task.target_role !== 'dedicated_dsh' || task.execution_allowed !== false || task.authorization_ref !== null
         || (task.record_id !== undefined && task.record_id !== taskId)
         || (task.revision !== undefined && task.revision !== 1)
         || task.receipt_path !== `_exchange/dsh/receipts/${taskId}.json`
-        || !['dedicated_transfer_readback', 'dedicated_local_readback', 'dedicated_download_runner_readback', 'dedicated_cloud_destination_readback'].includes(task.inputs.kind)) throw new Error();
+        || !['dedicated_transfer_readback', 'dedicated_local_readback', 'dedicated_download_runner_readback', 'dedicated_cloud_destination_readback', 'dedicated_storage_readback'].includes(task.inputs.kind)) throw new Error();
+      if (task.inputs.kind === 'dedicated_storage_readback') {
+        if (Object.keys(task.inputs).length !== 2) throw new Error();
+        const auditRef = task.inputs.storage_audit_ref;
+        onlyKeys(auditRef, ['path', 'sha256']);
+        if (!/^_exchange\/control\/cloud-storage-audits\/storage-audit-[a-f0-9]{32}\.json$/.test(auditRef.path)
+            || !/^[a-f0-9]{64}$/.test(auditRef.sha256)) throw new Error();
+        const auditPath = path.join(ROOT, auditRef.path);
+        if ((await ensureExactFile(auditPath, 'file')).size > 65536) throw new Error();
+        const auditBytes = await readFile(auditPath);
+        if (createHash('sha256').update(auditBytes).digest('hex') !== auditRef.sha256) throw new Error();
+        const audit = JSON.parse(auditBytes);
+        const destinationRef = audit.current_destination_ref;
+        onlyKeys(destinationRef, ['path', 'sha256']);
+        if (!/^_exchange\/dsh\/receipts\/dsh-readback-[a-f0-9]{32}\.json$/.test(destinationRef.path)
+            || !/^[a-f0-9]{64}$/.test(destinationRef.sha256)) throw new Error();
+        const destinationPath = path.join(ROOT, destinationRef.path);
+        if ((await ensureExactFile(destinationPath, 'file')).size > 65536) throw new Error();
+        const destinationBytes = await readFile(destinationPath);
+        if (createHash('sha256').update(destinationBytes).digest('hex') !== destinationRef.sha256) throw new Error();
+        validateStorageAudit(audit, JSON.parse(destinationBytes), sessionId);
+      } else if (task.inputs.storage_audit_ref !== undefined) throw new Error();
       const cloudDestination = task.inputs.cloud_destination;
       if (task.inputs.kind === 'dedicated_cloud_destination_readback') {
-        if (Object.keys(task.inputs).length !== 2 || typeof cloudDestination !== 'string' || !cloudDestination.startsWith('/apps/')
-          || cloudDestination.length > 768 || /[%\\:\p{Cc}\p{Cf}\p{Cs}]/u.test(cloudDestination)
-          || cloudDestination.slice(6).split('/').some(part=>!part||part.length>256||part!==part.trim()||part.endsWith('.'))) throw new Error();
+        if (Object.keys(task.inputs).length !== 2 || !isPrivateCloudDestination(cloudDestination)) throw new Error();
       } else if (cloudDestination !== undefined) throw new Error();
       const ref = task.inputs.transfer_request_ref;
       const recovery = task.inputs.verification_recovery;
@@ -441,7 +524,7 @@ async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
         if(!/^state\/evidence\/[a-zA-Z0-9_-]+\.json$/.test(journal.path)||!/^[a-f0-9]{64}$/.test(journal.sha256)
           ||!Number.isSafeInteger(journal.bytes)||journal.bytes<=0||!/^op-[a-f0-9]{64}$/.test(savedDownload.operation_id)
           ||!/^rv_[a-f0-9]{64}$/.test(savedDownload.resource_version_id)
-          ||typeof savedDownload.target!=='string'||!savedDownload.target.startsWith('/apps/')
+          ||!isPrivateCloudDestination(savedDownload.target)
           ||typeof savedDownload.root_name!=='string'||!savedDownload.root_name||/[\/\\\x00-\x1f]/.test(savedDownload.root_name)
           ||typeof savedDownload.target_root_id!=='string'||!/^[a-zA-Z0-9_:-]{1,96}$/.test(savedDownload.target_root_id)
           ||!savedDownload.browser_binding?.browserSession||!savedDownload.browser_binding?.accountTab)throw new Error();
@@ -509,12 +592,17 @@ async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
             const policyBytes = await readFile(policyPath);
             if (createHash('sha256').update(policyBytes).digest('hex') !== capacityPolicy.sha256) throw new Error();
             const policy = JSON.parse(policyBytes.toString('utf8'));
-            if (policy.schema_version !== 1 || policy.record_id !== recordId
-              || policy.record_type !== 'user_elastic_cloud_capacity' || policy.producer !== 'codex-control'
-              || policy.state !== 'confirmed' || policy.execution_allowed !== false
+            if (policy.schema_version !== 1 || policy.record_id !== recordId || policy.producer !== 'codex-control'
+              || policy.execution_allowed !== false || policy.warning_free_bytes !== 100000000000
+              || !sameRecordRef(policy.request_ref, ref)) throw new Error();
+            if (policy.record_type === 'analysis_batch_elastic_cloud_capacity') {
+              await checkWebsiteCapacity(policy, source, ref, capacityPolicy);
+            } else if (policy.record_type !== 'user_elastic_cloud_capacity' || policy.state !== 'confirmed'
               || policy.confirmation_actor !== 'user' || policy.confirmation_channel !== 'codex_direct_user_choice'
-              || policy.warning_free_bytes !== 100000000000
-              || policy.request_ref?.path !== ref.path || policy.request_ref?.sha256 !== ref.sha256) throw new Error();
+              || typeof policy.user_message_reference !== 'string'
+              || !/^(?:call_[a-f0-9]{16,64}|msg_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(policy.user_message_reference)) {
+              throw new Error();
+            }
           }
           if (estimate !== undefined) {
             onlyKeys(estimate, ['path', 'sha256']);
@@ -595,10 +683,73 @@ async function loadTask({ taskId, taskPath, sessionId }, readOnly) {
       previousDelivery: task.inputs?.previous_delivery_ref, previousIntake: task.inputs?.previous_intake_ref,
       savedDownload: task.inputs?.download_readback_scope,
       cloudDestination: task.inputs?.cloud_destination,
+      storageAudit: task.inputs?.storage_audit_ref,
       ...(task.inputs?.source_preflight_only === true ? { sourcePreflightOnly: true } : {}) };
   } catch {
     throw new ControlError('The canonical task file is absent, changed or lacks a valid ready handoff for this session.');
   }
+}
+
+async function loadStorageTestTask(taskId, sessionId) {
+  if (!/^dsh-storage-test-[a-f0-9]{32}$/.test(taskId)) throw new ControlError('Invalid storage test task ID.');
+  async function pinned(ref, expression) {
+    onlyKeys(ref, ['path', 'sha256']);
+    if (!expression.test(ref.path) || !/^[a-f0-9]{64}$/.test(ref.sha256)) throw new ControlError('Invalid test evidence reference.');
+    const location = path.join(ROOT, ref.path);
+    if ((await ensureExactFile(location, 'file')).size > 65536) throw new ControlError('Oversized test evidence.');
+    const bytes = await readFile(location);
+    if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) throw new ControlError('Storage test evidence changed.');
+    return JSON.parse(bytes);
+  }
+  const relative = `_exchange/control/tasks/${taskId}.json`;
+  const location = path.join(ROOT, relative);
+  if ((await ensureExactFile(location, 'file')).size > 65536) throw new ControlError('Oversized storage test task.');
+  const bytes = await readFile(location), task = JSON.parse(bytes);
+  onlyKeys(task, ['schema_version','record_type','producer','plan_version','task_id','state','target_role',
+    'target_session_id','receipt_path','execution_allowed','authorization_ref','inputs']);
+  if (task.schema_version !== 1 || task.record_type !== 'control_task' || task.producer !== 'codex-control'
+      || task.plan_version !== 'V4' || task.task_id !== taskId || task.state !== 'ready'
+      || task.target_role !== 'dedicated_dsh' || task.target_session_id !== sessionId
+      || task.execution_allowed !== true || task.receipt_path !== `_exchange/dsh/receipts/${taskId}.json`
+      || Object.keys(task.inputs || {}).length !== 1 || task.inputs.kind !== 'dedicated_storage_test') {
+    throw new ControlError('Storage test is not an authorized, session-bound task.');
+  }
+  const authorization = await pinned(task.authorization_ref, /^_exchange\/control\/decisions\/cloud-storage-test-[a-f0-9]{32}\.json$/);
+  const audit = await pinned(authorization.audit_ref, /^_exchange\/dsh\/receipts\/dsh-readback-[a-f0-9]{32}\.json$/);
+  validateStorageTest(authorization, audit, sessionId);
+  let latestObservation = audit.result.dedicated_storage_readback.observed_at;
+  if (authorization.previous_attempt_ref) {
+    const previous = await pinned(authorization.previous_attempt_ref, /^_exchange\/dsh\/receipts\/dsh-storage-test-[a-f0-9]{32}\.json$/);
+    const result = previous.result?.dedicated_storage_test;
+    if (authorization.resume_stage === 'restore_from_recycle') {
+      const checkpoint = await pinned(authorization.resume_checkpoint_ref, /^_exchange\/dsh\/storage-tests\/dsh-storage-test-[a-f0-9]{32}\/checkpoint\.json$/);
+      const recycle = await pinned(authorization.resume_recycle_ref, /^_exchange\/dsh\/storage-tests\/dsh-storage-test-[a-f0-9]{32}\/first-recycle-readback\.json$/);
+      validateStorageTestResume(authorization, previous, checkpoint, recycle, sessionId);
+      latestObservation = result.observed_at;
+    } else if (previous.session_id !== sessionId || previous.state !== 'needs_followup'
+        || result?.cloud_submissions !== 0 || result.created_object_id !== null
+        || result.checkpoint_ref !== null || result.test_completed !== false
+        || JSON.stringify(result.browser_binding) !== JSON.stringify(authorization.browser_binding)) {
+      throw new ControlError('The earlier storage test has an object or an uncertain mutation; reconcile it first.');
+    }
+  }
+  const age = Date.now() - Date.parse(latestObservation);
+  if (!Number.isFinite(age) || age < -60000 || age > 7200000) throw new ControlError('Current-account storage audit needs a fresh readback.');
+  // Prepare only this authorized task's local checkpoint parent before the DSH can mutate its empty object.
+  const testsRoot = path.join(ROOT, '_exchange/dsh/storage-tests');
+  await ensureExactFile(path.dirname(testsRoot), 'directory');
+  try { await mkdir(testsRoot); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  await ensureExactFile(testsRoot, 'directory');
+  const checkpointDirectory = path.join(testsRoot, taskId);
+  try { await mkdir(checkpointDirectory); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  await ensureExactFile(checkpointDirectory, 'directory');
+  try {
+    await lstat(path.join(checkpointDirectory, 'checkpoint.json'));
+    throw new ControlError('The test already has a checkpoint; reconcile its exact object before continuing.');
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return {relative, sha256:createHash('sha256').update(bytes).digest('hex'),
+    kind:'dedicated_storage_test', storageTest:task.authorization_ref,
+    storageTestResume:authorization.resume_stage === 'restore_from_recycle'};
 }
 
 async function loadDownloadTask(taskId, sessionId) {
@@ -652,27 +803,29 @@ async function reserve(location, value) {
 
 async function dispatch(args, mode = 'transfer') {
   const readOnly = mode === 'readback';
+  const storageTest = mode === 'storage_test';
+  const bounded = readOnly || storageTest;
   const download = mode === 'download';
-  onlyKeys(args, readOnly || download ? ['taskId'] : ['sessionId', 'taskId', 'taskPath']);
+  onlyKeys(args, bounded || download ? ['taskId'] : ['sessionId', 'taskId', 'taskPath']);
   const route = await dispatchRoute();
-  if (!readOnly && route.mode === 'legacy' && !MAIN_SESSION) throw new ControlError('Local legacy binding has not been configured.');
-  if (!readOnly && route.mode === 'paused') throw new ControlError('Worldanalysis formal dispatch is paused.');
+  if (!bounded && route.mode === 'paused') throw new ControlError('Worldanalysis formal dispatch is paused.');
   if (download && route.mode !== 'dedicated') throw new ControlError('The dedicated download route is unavailable.');
-  if (!readOnly && !download && route.purpose === 'grouped_saved_download') {
+  if (!bounded && !download && route.purpose === 'grouped_saved_download') {
     throw new ControlError('The grouped route only admits the already-saved item download.');
   }
-  const binding = readOnly || route.mode === 'dedicated' ? await dedicatedBinding() : { sessionId: MAIN_SESSION, home: DISCOVERY_HOME };
-  if (readOnly || download) args = { ...args, sessionId: binding.sessionId, taskPath: `_exchange/control/tasks/${args.taskId}.json` };
+  const binding = bounded || route.mode === 'dedicated' ? await dedicatedBinding() : { sessionId: MAIN_SESSION, home: DISCOVERY_HOME };
+  if (bounded || download) args = { ...args, sessionId: binding.sessionId, taskPath: `_exchange/control/tasks/${args.taskId}.json` };
   if (args.sessionId !== binding.sessionId) throw new ControlError('Dispatch is restricted to the active transfer session.');
-  const load = () => download ? loadDownloadTask(args.taskId, binding.sessionId) : loadTask(args, readOnly);
+  const load = () => storageTest ? loadStorageTestTask(args.taskId, binding.sessionId)
+    : download ? loadDownloadTask(args.taskId, binding.sessionId) : loadTask(args, readOnly);
   const task = await load();
-  if (!readOnly && !download && route.mode === 'dedicated' && (route.session_id !== binding.sessionId
+  if (!bounded && !download && route.mode === 'dedicated' && (route.session_id !== binding.sessionId
     || route.desktop_binding_ref?.path !== '.runtime/dsh-worldanalysis/desktop-session-readback.json'
     || route.desktop_binding_ref?.sha256 !== createHash('sha256').update(await readFile(DEDICATED_BINDING)).digest('hex')
     || route.task_ref?.path !== `_exchange/control/tasks/${args.taskId}.json` || route.task_ref?.sha256 !== task.sha256)) {
     throw new ControlError('Dedicated dispatch is restricted to the exact authorized task.');
   }
-  if (!readOnly && route.mode === 'dedicated') {
+  if (!bounded && route.mode === 'dedicated') {
     const ref = route.readback_ref;
     if (!ref || !/^_exchange\/dsh\/receipts\/[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.json$/.test(ref.path)) {
       throw new ControlError('Dedicated readback reference is invalid.');
@@ -693,7 +846,7 @@ async function dispatch(args, mode = 'transfer') {
   await mkdir(DISPATCHES, { recursive: true });
   await ensureExactFile(DISPATCHES, 'directory');
   const record = { taskId: args.taskId, sha256: task.sha256, sessionId: binding.sessionId,
-    ...(readOnly || download ? { kind: task.kind } : {}), at: new Date().toISOString() };
+    ...(bounded || download ? { kind: task.kind } : {}), at: new Date().toISOString() };
   const lockOwner = { protocol: 2, pid: process.pid, nonce: randomUUID() };
   const lock = path.join(DISPATCHES, '.active-dispatch.json');
   const attempted = path.join(DISPATCHES, `${args.taskId}.attempt.json`);
@@ -721,7 +874,8 @@ async function dispatch(args, mode = 'transfer') {
     if (download) await checkDownloadDispatch(args.taskId, task, binding);
     const receipt = await upstream('dsh_send_message', {
       sessionId: binding.sessionId,
-      text: (download && task.provider === 'baidu_windows_client' ? [
+      text: (storageTest ? storageTestPrompt(task.storageTest, args.taskId, binding.sessionId, task.storageTestResume)
+        : download && task.provider === 'baidu_windows_client' ? [
         `Worldanalysis 专用 DSH 母文件夹整项下载 ${args.taskId}`,
         `读取 ${task.relative}，核对 SHA-256 ${task.sha256}、原正式转存对象、已核的同一账号和收件路径。任务禁止进入或枚举云端子文件夹。`,
         task.webHandoff && task.unifiedIntake
@@ -730,7 +884,7 @@ async function dispatch(args, mode = 'transfer') {
           ? '从已登录官网现有父目录的同一保存母项按普通「下载」按钮发起。使用验签的官方 Windows 客户端，先确认已读回的 G 盘指定下载位置仍生效。如官方客户端另外弹出保存对话框，读回并仅确认 staging_parent。只批准现场显示的普通官网打开官方客户端提示。禁止拼接协议地址、重开来源页或重复点击。'
           : '只使用已验签并通过现行只读核定的百度网盘 Windows 官方客户端。只在目标母层选中本任务母文件夹，核对官方界面的实际目标和账号。需要再验证、账号或对象不明、控件不支持准确落盘等情形暂停。',
         `先调用 _tools/dsh_dedicated.py reserve-download-folder ${args.taskId}。只有返回 start_once 才对已选母文件夹按官方按钮提交一次，使用 staging_parent 作为本次保存位置。watch_existing_only 只接续同一传输记录。不要用同步盘、其它目录、批量重提或更改其他任务。`,
-        ...(task.unifiedIntake ? [`原生单次目录选择器可用 _tools/dsh_baidu_folder_picker.py <实际选择器窗口编号> <预留返回的版本父目录> --task-id ${args.taskId}。回到同一个「设置下载路径」窗口，在唯一确认前独立读回确切路径和「设为默认路径」未勾选；若已勾选，只取消这个可见选项并读回。控件状态或选址不明时保留原对话框。本次官方默认位置继续沿用统一根。`] : []),
+        ...(task.unifiedIntake ? [`原生单次目录选择器可用 _tools/dsh_baidu_folder_picker.py <实际选择器窗口编号> <预留返回的版本父目录> --task-id ${args.taskId}。回到同一个「设置下载路径」窗口，在唯一确认前独立读回确切路径和「设为默认路径」未勾选；若已勾选，只取消这个可见选项并读回。外窗截断路径时，原窗内重新打开可选目录选择器一次，禁止输入或导航，读其初始地址栏的完整路径，匹配后用 _tools/dsh_baidu_folder_picker.py <实际窗口编号> --dismiss-unchanged 关闭内窗，重新验明同一外窗和未勾选状态。控件状态或选址不明时保留原对话框。本次官方默认位置继续沿用统一根。`] : []),
         `通过官方本机传输面板绑定同一任务。用 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --pane <实际传输面板 AutomationId> --row <本地传输行 AutomationId> --state <状态 AutomationId> --path <完整实际落盘位置 AutomationId>；有进度控件时也传 --progress。观察原操作进度或失败；可以确认已暂停且是同一原操作时，只用原客户端续传。不得将控件不可读视为完成。`,
         `监督原传输时使用 _tools/dsh_dedicated.py download-folder-space ${args.taskId} 读取当前 G 盘余量。返回 disk_full 时沿已登记的同一传输核对已实收；若客户端仍在写入，仅在官方面板暂停此项。保留原尝试，不重新提交。`,
         `没有可用的控件标识时，先运行 _tools/dsh_dedicated.py observe-download-folder ${args.taskId} --visible-row --background-only。工具只接受同一行的完整实际 G 盘落点及明确状态。`,
@@ -753,8 +907,9 @@ async function dispatch(args, mode = 'transfer') {
       ] : readOnly ? [
         `Worldanalysis 专用 DSH 只读交接 ${args.taskId}`,
         `请在当前项目目录读取 ${task.relative}，核对 SHA-256 ${task.sha256}。`,
-        ...(task.kind === 'dedicated_cloud_destination_readback' ? [
-          `仅只读核对候选目标 ${JSON.stringify(task.cloudDestination)}。目录文字只作地址。复用原专用 DSH 已获授权的百度网盘账号和官网 https://pan.baidu.com 的正常导航。可核对目录的真实完整面包屑或官网路径。路径出现在自带输入、网址栏或提示文字中不等于存在。需在官网核实为当前授权账号的实际私有目录。`,
+        ...(task.kind === 'dedicated_storage_readback' ? storageReadbackPrompt(task.storageAudit, args.taskId, binding.sessionId)
+          : task.kind === 'dedicated_cloud_destination_readback' ? [
+          `仅只读打开并核对目标 ${JSON.stringify(task.cloudDestination)}，核实后停在该目录的实际文件列表。复用原专用 DSH 已获授权的百度网盘账号和官网 https://pan.baidu.com 的正常导航。${task.cloudDestination === DEDICATED_CLOUD_ROOT ? '从「全部文件」的网盘根目录打开直属的 Worldanalysis，核对真实父级和完整面包屑。' : '应用目录在界面可能叫「我的应用数据」；普通根未显示这行时，可用官网正常菜单或官方界面的目录搜索查精确目录名，打开结果时核对真实父级和完整面包屑。'}目录名、地址栏、目标输入和未成功加载的空页面都不是实证。若查不到当前账号能打开的目录，请说明哪一步不可见或失败，保留真实现场。`,
           '不要扫描目录内容或继续打开目录下的对象，不创建目录，不点击保存、转存、下载或清理，不更换账号、不处理本人安全验证、不改变旧队列或平台暂停状态。缺少可核实账号、命中路径不一致、目录不存在或官网需验证时如实写 needs_followup。不要披露账号、文件名或凭据。',
           `用宿主受支持的文件能力先核验任务实际 SHA-256，在 _exchange/dsh/receipts/${args.taskId}.json 唯一首次创建 dsh_receipt 并回读指纹。回执 schema_version=1、plan_version=V4、producer=dsh、task_id=${args.taskId}、session_id=${binding.sessionId}、task_sha256=${task.sha256}、当前实际 cwd、execution_allowed=false、authorization_ref=null。仅正常官网实际核实才写 state=ready_for_review。`,
           '在 result.dedicated_cloud_destination_readback 写任务原 target、实际 observed_at、evidence_class=normal_dsh_browser_readback、实际 browser_binding={browserSession,accountTab}、account_logged_in、account_matches、current_official_challenge_visible、target_readback_verified、cloud_submissions=0、cloud_subdirectories_entered_or_listed=false、legacy_queue_changed=false。真实页面不支持某个结论时如实记录。',
@@ -770,16 +925,16 @@ async function dispatch(args, mode = 'transfer') {
           '直接从客户端发起时，须核对客户端同一账号和母项正式下载控件。新浏览器的同账号回证写入 same_account_evidence。使用 official_stable_identity_match 加两端官方稳定账号标识的等值哈希 web_account_sha256、client_account_sha256，或 official_private_target_object_match 加两端实际官方的同一私有母项 ID 和父路径 web_target_root_id、client_target_root_id、web_target_parent、client_target_parent。凭据和原账号标识留在官方应用。',
           '官网交接方式使用已登录官网同一父目录的同一官方母项和普通下载按钮。用 probe-official-browser-handoff 读回验签注册处理器。窗口被遮盖时可用 focus-official-download-client。确认客户端没有其他下载及传输设置已生效的本次 G 盘暂存位置。在 web_client_handoff 写 method=official_web_to_windows、web_target_parent、web_root_id、handler（探测原样）、staging_parent_readback、configured_destination_confirmed=true、other_downloads_active=false。现场若额外弹出临时保存对话框，仅允许按正式任务核对并确认本次 G 盘暂存路径。此方式由官网提供账号和母项身份，客户端只接管下载，未核实的客户端独立身份字段如实填报。',
           ...(task.savedDownload.local_intake ? [
-            '本项目使用固定统一收件。staging_parent_readback 写客户端传输设置实际显示的 local_intake.default_root 对应绝对路径。只在客户端仍处于旧默认位置时沿官方传输设置一次切换到统一根，并读回；后续项目均复用。不得把默认改成该项目版本父目录。由程序登记 local_intake.download_parent 用作那次下载弹窗的选址。现有签名客户端与已实际出现的单次选址能力一致时填 native_per_download_destination_supported=true。只读预检不提交下载。',
+            '本项目使用固定统一收件。独立的官方「设置」窗必须以 focus-official-download-client --settings-window <实见窗口编号> 验证同一签名客户端，再在「传输」读默认保存位置。只在客户端仍处于旧默认位置时沿官方设置切换到 local_intake.default_root 并读回，后续复用。staging_parent_readback 写实际读回的统一根绝对路径。该项目版本父目录 local_intake.download_parent 留到本次下载弹窗中选定，不作为默认。若未读到路径，保留页面和确切阻塞。只读预检不提交下载。',
           ] : []),
           `用同一只读回执 ${args.taskId} 写实际观察。result.dedicated_baidu_client_readback 记录 download_readback_scope（原值）、browser_binding、provider=baidu_windows_client、client_identity（实际 probe）、official_account_logged_in、official_challenge_visible、verified_web_root_id、verified_client_root_name、root_download_control_read_only、cloud_subdirectories_entered_or_listed=false、transfer_panel_verified、folder_download_controls_verified、same_account_verified、client_account_ref、observed_at、cloud_submissions=0。所有条件均实际核实才是 ready_for_review，否则 needs_followup。`,
         ] : task.kind === 'dedicated_download_runner_readback' && task.downloadProvider === 'baidu_windows_client' ? [
           '只读核对已打开的百度网盘 Windows 官方客户端。先调用 _tools/dsh_dedicated.py probe-official-download-client 核实真实签名、版本和当前窗口；同一官方账号以已有的网盘正式读回核实。禁止安装、更换登录、进入或枚举云端子目录，以及提交任何传输。',
           '只核官方客户端母项整目录下载控件和本机传输面板的可访问性。初次只读预检须实际看到传输面板。等本任务真正发起后，再核对它的传输行、状态和实际落盘位置。不要为预检创建任务。缺控件、登录、独立账号或客户端不可用时如实记录。',
-          '本次仅为原申请首项 166295 提供就绪回证。优先读已打开客户端的可见首页、登录状态及官方传输页，不复查已核母行或过去暂停页。如果确是登录画面，记录窗口名称和正常登录按钮或扫码入口，保留该画面等待操作者。已有登入时，在当前正式账号可核的前提下检查可用的母文件夹入口和资料总大小证据。只接受官方在实际同版母项显示的总大小或明确上界，不进入子层、不猜测接口、不点击可能直接创建传输的控件。不要抄录任何账号原值或二维码。',
+          '本次仅为原申请首项 166295 提供就绪回证。优先读已打开客户端的可见首页、登录状态及官方传输页，不复查已核母行或过去暂停页。如果确是登录画面，记录窗口名称和正常登录按钮或扫码入口，保留该画面等待操作者。已登录且当前正式账号可核时，只检查母文件夹的可用整目录入口。不进入子层、不猜测接口、不点击可能直接创建传输的控件。不要抄录任何账号原值或二维码。',
           '本机新版客户端的可见内容属于已验签启动器的直接渲染子进程。请使用 probe 实际返回的窗口及 PID；不要回到启动器占位窗口。已在这一可见窗口的可访问树中看到「传输」导航。若位于该签名进程并能辨明是打开面板的导航，可正常打开它，只核对是否有本项目已有任务或是否需要登录。选择工具提供的正常导航模式，严禁点击开始、恢复、删除或下载等实际传输操作。',
           '若上一轮的可访问接口返回已调用但面板没有显示，总控已从实际截图确认窗口仍在「首页」，左栏「传输」图标与文字明确可见，页面为已登录网盘首页。本轮不重复调用无实际效果的默认动作。可使用宿主的正常桌面输入对左侧明确的「传输」导航作一次实际点击，先核当前可见控件边界和命中窗口，再在新视图读回真实传输标签、空态或同一项目。仅本机面板导航，不点击文件、下载、继续、取消或删除。若正常输入工具不可用，记录确切技术限制。',
-          '如果传输面板已经核实并保持打开，直接复用现在的面板。允许完整办理本项目既有传输查找阶段，包括打开已明确为只读导航的「下载中」「已完成」、使用正常筛选或滚动确认覆盖终点。只用原申请首项母文件夹身份查找匹配，不记录或操作其他项目。如果找到可能匹配，同版及本机保存路径取证后交总控回核实物；结果不明不要触发任何新传输。若官方只显示部分记录，写下实际缺口。若能从同一当前账号的官方界面安全得出明确母项整项字节，也一并回证；不重开已核分享、不进入云端子目录，也不把容量差额当母项大小。',
+          '如果传输面板已经核实并保持打开，直接复用现在的面板。允许完整办理本项目既有传输查找阶段，包括打开已明确为只读导航的「下载中」「已完成」、使用正常筛选或滚动确认覆盖终点。只用原申请首项母文件夹身份查找匹配，不记录或操作其他项目。如果找到可能匹配，同版及本机保存路径取证后交总控回核实物；结果不明不要触发任何新传输。若官方只显示部分记录，写下实际缺口。不重开已核分享、不进入云端子目录，也不用容量差额推测母项大小。',
           `仍使用当前只读任务 ${args.taskId} 和同名的常规 DSH 无执行授权回执。result.dedicated_baidu_client_readback 只填实际状态，包含 provider=baidu_windows_client、client_identity（probe 原样结果）、transfer_panel_verified、folder_download_controls_verified、same_account_verified、client_account_ref（当前正式同账号读回的已核指纹引用）、observed_at 和 cloud_submissions=0。`,
         ] : task.kind === 'dedicated_download_runner_readback' ? [
           '仅用专用 DSH 的已授权内置浏览器验证本机样本。禁止访问百度、会员站或其他外部地址。通过正常宿主能力发布调用 dsh_browser_session 和 dsh_browser_download，确保证据可追溯到宿主的原工具事件。',
@@ -788,11 +943,11 @@ async function dispatch(args, mode = 'transfer') {
         ] : task.recovery?.followup_of ? [
           `接续已结束的原读回 ${task.recovery.followup_of.path}，只做不同的证据入口。不再打开历史分享页、166295 分享页或重复查看六条目标列表。保持百度写入暂停、旧队列暂停；读回不得进入网盘子目录或发起业务下载。`,
           '从当前登录的官方网盘头像或账号菜单查找百度账号中心的正常入口。可以只读跟随公开官方链接。只接受明确标注为固定「百度账号用户名」或稳定 ID 的值，在专用宿主内规范化并记录摘要，保留账号中心与原账号同上下文的正证。网盘展示昵称、遮掩手机、网址推断都不算。若官方要求本人登录、原账号未设置用户名或账户页没有稳定标识，停在实际现象，记录准确可操作的位置。',
-          '可独立做本机软件下载就绪核验。打开百度网盘的公开官方下载页 https://yun.baidu.com/download ，核对实际 Windows 产品入口。仅当正常官方公开下载渠道可用、能把文件确定保存于 当前项目 .runtime 下时，才准备公开官方安装包，查 Windows Authenticode 是否为 Valid 及官方发行者。无需改变系统权限、默认路径、账号或启用同步。若宿主只提供受限单文件下载，或者页面/保存控件不支持，停在具体节点。不得从第三方站、非官方链接或未知执行文件代替。此只读任务不执行安装程序。',
+          '可独立做本机软件下载就绪核验。打开百度网盘的公开官方下载页 https://yun.baidu.com/download ，核对实际 Windows 产品入口。仅当正常官方公开下载渠道可用、能把文件确定保存于 G:/Worldanalysis/.runtime 下时，才准备公开官方安装包，查 Windows Authenticode 是否为 Valid 及官方发行者。无需改变系统权限、默认路径、账号或启用同步。若宿主只提供受限单文件下载，或者页面/保存控件不支持，停在具体节点。不得从第三方站、非官方链接或未知执行文件代替。此只读任务不执行安装程序。',
           '将两个阶段的实际结果分别写入同名专用只读回执。账号沿原 verification_takeover 的证据结构，原页状态引用上一回执勿重查，目标同上下文才按真实记录。公开软件准备写出入口、下载可用性、实际 G 路径及签名结果，禁止记录账号原值或分享信息。保持零云端业务提交。',
         ] : task.sourcePreflightOnly ? [
           `仅提前只读核对原申请第 ${task.itemRank} 项的来源母文件夹。先核对原申请中这一顺位对应的站点、文章和冻结版本。需要打开时使用 dsh_worldanalysis_open_share 的 taskId=${args.taskId}、itemRank=${task.itemRank}；需要普通提取码时使用同一任务与真实标签的受保护工具。遇安全验证或提取结果未知时停止，留原页面。不重复已经打开或核实的分享。`,
-          '只读分享首页直属的项目母文件夹。核对实际母项身份、所见类型、整项容量是否有正常官方依据及当前挑战提示。不进入、枚举或读取任何子目录和文件，不访问目标或改变账号，不点击保存、转存或下载。不创建范围清单，不派发执行。不输出分享链接、提取码或账号资料。',
+          '只读分享首页，核准目标课程母行的身份、目录类型和当前官网阻断。若母行已直接显示可信整项大小即可登记，否则留空并结束该项观察。跳过悬停、详情、计数、子层和递归，不访问接收目标或改变账号，不点击保存、转存或下载。不创建范围清单，不派发执行。不输出分享链接、提取码或账号资料。',
           `沿原接收记录用首次写入、指纹读回的方式保存 _exchange/dsh/receipts/${args.taskId}.json。常规 V4 专用 DSH 回执必须 execution_allowed=false、state=needs_followup、绑定当前 session_id、task_sha256 和实际 cwd。result.dedicated_transfer_readback 必须有 source_preflight_only=true、原 transfer_request_ref、observed_at、cloud_submissions=0、cloud_children_accessed=false、range_manifests=[]。item_results 只写原第 ${task.itemRank} 项的 item_rank、article_id、resource_version_id、project_folder_visible、实际母项 ID、容量依据或未知及真实安全验证情况。保持接续顺序，本回证仅用于前置诊断。`,
         ] : task.recovery ? [
           '仅按本任务核对历史 165905 的百度验证暂停和当前账号。同一专用 DSH 串行，只读，不动旧队列。先读 `_ingest/wangzjk-to-pan/state/evidence/20261126-100gb-baidu-platform-gate-cleared-page-only.json`，核对任务固定指纹及实际历史原因。',
@@ -803,22 +958,26 @@ async function dispatch(args, mode = 'transfer') {
           '使用已知宿主文件工具首次写入并读回单一 `_exchange/dsh/receipts/<taskId>.json`，绑定登记 session_id、task_sha256 和实际 cwd。字段沿以前 same-task 只读回执，state=ready_for_review 只用于实际核实的账号及目标，无法核实时取 needs_followup。不得授予写操作或解除暂停。',
         ] : [
           '项目内历史暂停限制网盘写入。可在已授权的普通界面只读核对当前账号、原来源、目标目录和空间。官方页面要求登录或安全验证时保留现场。普通分享提取码和安全验证分开登记，不将提取码加入 URL、公开工具参数或普通日志。',
-          '若只读任务带有转存申请引用，先核对申请指纹和顺序。只核对项目母文件夹这一层的同版对象、目标占用、整项官方大小或可信上界。未经用户对本项目明确授权，不进入、列读或递归盘点任何原件子文件夹。不拿目录占位大小或历史子项清单代替整项容量。回执保留 transfer_request_ref 及实证；本任务没有执行授权。',
+          '若只读任务带有转存申请引用，先核对申请指纹和顺序。网盘侧只核同版课程母行、已批准目标的直属同名冲突、当前官方账号容量及实际阻断。没有现成可信的整项大小就直接留空。跳过悬停、详情、计数、内容分析及云端子层和递归；正式分析在本机实收后盘点原件。回执保留 transfer_request_ref 及实证；本任务没有执行授权。',
           ...(task.acquisitionScope === 'project_folder' ? [
-            `本次只核对原申请第 ${task.itemRank} 项的母文件夹。复用确切匹配的已开分享，否则只从本任务的受保护入口按该顺位正常打开。不重复提取已核实的同一分享。只读母行正规属性、官方详情或普通悬停的整项容量。不进入、列读或递归盘点子目录和文件，不保存、不转存、不下载。历史暂停保持原状态，遇安全验证保留现场。`,
-            '回执 state=needs_followup，result.dedicated_transfer_readback 写 acquisition_scope=project_folder、原 transfer_request_ref、实际 observed_at、evidence_class=normal_dsh_browser_readback、cloud_submissions=0、实证 account_matches/target/target_readback_verified/当前 capacity。browser_binding 写实际 browserSession、panTab、accountTab，真实存在的 siteTab 可附。panTab 须为已核母文件夹的原活动标签。',
-            `item_results 唯一一项写原 item_rank=${task.itemRank}、article_id、resource_version_id、observed_at、project_folder_visible、root_count、source_root_id、browser_tab_id、canonical_share_sha256 和实际安全验证或登录情况。实际官方整项精确字节或明确上界才写 size_evidence={kind: exact_bytes 或 upper_bound_bytes, bytes:真实正整数, evidence_class:normal_ui_official_folder_size, observed_at:实际时刻}。目录占位、未经证实的换算或零字节不能作为整项预算。`,
+            `本次只核对原申请第 ${task.itemRank} 项的母文件夹。复用确切匹配的已开分享，否则只从本任务的受保护入口按该顺位正常打开。复用已取得的同版母行身份和已显示的官方整项大小。行上没有大小就留空，继续同账号目标和可用空间核对。跳过再次提取、悬停、详情、计数或子层读取。本次不保存、不转存、不下载；遇实际安全验证保留现场。`,
+            '回执 state=needs_followup，result.dedicated_transfer_readback 写 acquisition_scope=project_folder、原 transfer_request_ref、实际 observed_at、evidence_class=normal_dsh_browser_readback、cloud_submissions=0、实证 account_logged_in/account_matches/current_official_challenge_visible/target/target_readback_verified/当前 capacity。account_logged_in 写在回执业务结果的顶层，只按同一官方账号标签的实际登录观察填布尔值。实际登录与已确认任务所属账号相符是两项独立结论。browser_binding 写实际 browserSession、panTab、accountTab，真实存在的 siteTab 可附。panTab 须为已核母文件夹的原活动标签。',
+            `item_results 唯一一项写原 item_rank=${task.itemRank}、article_id、resource_version_id、observed_at、project_folder_visible、root_count、source_root_id、browser_tab_id、canonical_share_sha256 和实际安全验证或登录情况。仅复用已有的官方整项精确字节或明确上界，写 size_evidence={kind: exact_bytes 或 upper_bound_bytes, bytes:真实正整数, evidence_class:normal_ui_official_folder_size, observed_at:实际时刻}。未显示时按本任务容量规则标记未知。`,
             ...(task.capacityEstimate ? [`这次有用户认可的同版可信估算，先验证 ${task.capacityEstimate.path} 的指纹 ${task.capacityEstimate.sha256}，仅复用已有官方显示大小标签，不进任何云端子目录或重做旧母行。按每项显示数值向上取一档、K/M 以 1024 计，字节为整数原值，逐项向上取整合计后加 100000000000 字节作为空间预算。size_evidence 用 kind=upper_bound_bytes、evidence_class=prior_official_listing_estimate、basis_ref=任务实际 capacity_estimate_ref、bytes=计算得到的预算、observed_at=此次同版审核时刻。只在同源分享、当前实际根 ID 和用户指明目标复核一致时采用。当前目标只准核批准接收根的直属清单，允许上浮后仍先核对转存后 100 GB 预留。有效预存读取只允许官方同账号当前余量，粗显示标签保留下界依据，历史余量不可当今次。这里不提交。`] : []),
             ...(task.currentAccount ? [task.currentAccountContinuity
               ? `只读核定已选用的同一官方账号。核对 ${task.currentAccount.path} 及实际补充回证 ${task.currentAccountContinuity.path} 的指纹 ${task.currentAccountContinuity.sha256}。从同一正式账号页读回已保存的同一私有母项 ID 及已批准父层；只在事实一致时写 account_matches=true、current_account_ref=任务实际引用及 account_continuity={evidence_class:normal_official_private_target_readback,target,verified_previous_target_root_id,direct_parent_only:true,same_official_account_context:true}。按实际写已登录与验证状态。此记录只证明账号连续性，业务范围和授权仍另行核定，禁止转存或下载。`
               : `用户已明确选用当前登录账号。先验证 ${task.currentAccount.path} 的指纹 ${task.currentAccount.sha256}。只接续该记录的原登记专用 DSH、已授权账号及同一目标。原浏览器可用时核对其真实账号标签。只有正常回读证实当前选择才填 account_matches=true、account_logged_in=true、current_account_ref=任务实际引用，并按实情填写 current_official_challenge_visible。不同账号或实际验证保留断点。本次只读，不处理历史任务。`,
               ...(task.previousDelivery ? [`原浏览器实例已变化时，核对 ${task.previousDelivery.path} 的指纹 ${task.previousDelivery.sha256}。沿前一项同版交付的 intake_ref 读取原整目录完收及对应下载授权的 saved target_root_id。只在当前官网登录的同一批准私有父目录查找这个精确原 ID，并核对它与本次目标使用同一真实账号上下文。保留当前浏览器、账号和本次来源标签。禁止按同名或路径推断，不打开以前已交付的母项和子目录。命中时在本次回执添加 account_rebind={evidence_class:normal_official_private_target_readback, original_browser_session:原账号选择记录的历史值, previous_delivery_ref:本任务原引用, target:实际批准父路径, verified_previous_target_root_id:官网实际母行ID, direct_parent_only:true, same_official_account_context:true}。没有真实证据时保留待核。`] : []),
               ...(task.previousIntake ? [`前一项已实收，核对此引用 ${task.previousIntake.path}。若浏览器已换，仅在批准父层核对该实收所绑定的原 saved target_root_id，继续沿同一账号。使用 account_rebind 的 previous_intake_ref 保存本任务原引用及实际见到的精确 ID。不要进入之前项目或本项目的子目录。`] : []),
-              '只补接收根直属清单的真实页末。已知在目标页点「修改时间」只重排 6 行，不再试排序。按项目 target-occupancy-ui.mjs 的 createTargetOccupancyInspector 正常操作同一个官方账号标签：先从目标根返回「我的文件」的普通全类型根视图，在那里刷新一次并确认登录；在进入批准目标之前用 dsh_browser_execute 安装同模块 createTargetListObserver。接着通过普通 SPA #/index?category=all&path=+encodeURIComponent(实际批准根) 进入目标根，等页面本身启动读取。只保留批准根的新一代 status，要求全类型、从第一页连续、短页或 has_more=false。全程不发自造 API、不查看根视图中的对象、不进任何项目目录、不打印请求或凭据。回执 target_occupancy 写 direct_layer_only、complete、terminal_proven、same_name_occupancy 及实际 coverage。六个可见行无翻页只记录实际看见的结果。恢复原分享标签，不重开同一链接或重输提取码。',
               ...(task.capacityPolicy ? [] : ['同次只补官方余量的短时字段。若无精确值，按 capacity-ui.mjs 当前账号模式取最不利下界：used 向上一个显示单位并用较大的换算，total 向下一个显示单位并用较小的换算，明确记录依据。仅下界严格超过整项预算加 100000000000 时写 capacity.allow=true、reason=CAPACITY_OK、remaining_bytes=真实保守下界、minimum_free_bytes=100000000000、observed_at=实际读数时间。保留单位和估算依据。回执的 observed_at 应与上述读取相差不超过 30 秒。不点可能直接写入的保存控件。'])] : []),
+            ...(task.currentAccount || task.capacityPolicy ? [
+              '只核接收根直属清单的真实页末。使用同一个官方账号标签，沿「我的文件」的正常导航找到批准目标，核对各段路径。前次直达返回 LIST_ACCESS_OR_SERVICE_ERROR 时，不重复直达；点开实际目标目录行前按 target-occupancy-ui.mjs 安装仅限该目标的 createTargetListObserver，由官网自己发起读取。禁止进入任一项目母文件夹。只接受目标全类型从第一页连续的短页或明确末尾；页面空态不代替列表成功。失败时在 coverage 附非敏感的数字 http_status、errno 和实际无法到达的层级，未知留空。回执 target_occupancy 写 direct_layer_only、complete、terminal_proven、same_name_occupancy 及实际 coverage。发现直属同名冲突、批准路径未核实或账号不符时登记阻断，保持零云端写入。恢复原分享标签，不重开同一链接或重输提取码。',
+            ] : []),
+            '正式写回前检查两个字段的位置：恢复原分享标签且实际仍可读时，把 original_share_tab_restored=true 写在 dedicated_transfer_readback 内；从既有分享页确认官网无拒绝提示时，把 site_rejection_visible=false 写进 item_results 的唯一项目。若官网显示拒绝，写 true 并停止。不得省略或另起字段名。',
+            'target_occupancy.same_name_occupancy 在直属列表完整读回后使用布尔值：没有同名写 false，有同名写 true；未证实留空。',
             ...(task.capacityPolicy ? [
-              `本批已明确改用 ${JSON.stringify(task.capacityPolicy)}。请将实际 capacity_policy_ref 原样同时写入只读回证与母目录清单。本次只核同一已识别母项及已批准私有父层，保持零云端写入。母项整项大小确实不可见时，item_results 与清单使用同一 size_evidence={kind:"unknown",evidence_class:"normal_ui_official_folder_size_unavailable",observed_at:实际观察时刻}，不填 bytes，不把目录占位 0 当整项大小，不能进入云端子目录。若看到可信整项值照实记。`,
-              '只读取当前已批准账号在百度官方空间区的实际总量和已用量，按 capacity-ui.mjs 的原有保守算法得到 remaining_bytes。官方容量字段写 evidence_class=normal_ui_dom、source_url=https://pan.baidu.com/disk/main、account_matches=true、capacity_region_confirmed=true、minimum_free_bytes=100000000000（提醒）、remaining_bytes=实际下界、observed_at=读数时刻，回执观察时间相距不超过 30 秒。确认有余量且已知整项大小没有超出余量时 allow=true、reason=CAPACITY_OK，实际空间已满则 allow=false 并记录官网提示。继续完成已批准父层范围、无冲突及会话绑定，无需再次索取用户确认。',
+              `本批使用已登记的容量决定 ${JSON.stringify(task.capacityPolicy)}。把 capacity_policy_ref 原样写入只读回证及母目录记录。当前母行未直接给出可信整项大小就立即使用同一 size_evidence={kind:"unknown",evidence_class:"normal_ui_official_folder_size_unavailable",observed_at:实际观察时刻}，留空 bytes，直接完成当前账号容量和已批准目标直属层核对。单独缺少整项大小无需追查，也不妨碍正余量下按规则继续。`,
+              '只读取当前已批准账号在百度官方空间区的实际总量和已用量，按 capacity-ui.mjs 的保守算法得到 remaining_bytes。官方容量字段写 evidence_class=normal_ui_dom、source_url=https://pan.baidu.com/disk/main、实际 account_matches、capacity_region_confirmed、minimum_free_bytes=100000000000（提醒）、remaining_bytes=实际下界、observed_at=读数时刻，回执观察时间相距不超过 30 秒。账号确实匹配、容量已核、余量为正且已知整项大小没有超出余量时写 allow=true、reason=CAPACITY_OK。官网报告已满或已知大小超过余量时写阻断。容量规则不证明账号身份、下载授权或历史暂停已解除。',
             ] : []),
             '只有完整实证齐备才条件创建并实读唯一母目录清单。清单为 schema_version=1 的 range_manifest，scope=selected_roots_only、acquisition_scope=project_folder、root_count=1、roots 仅实际母文件夹的 source_id/name/is_dir=true/size=0、files=[]。同时绑定原 site_id/article_id/article_revision/resource_version_id、分享 source_id、share_sha256、destination、同一 size_evidence 和 source_revision。source_revision 是 sr_ 加紧凑规范 JSON ["project_folder",roots] 的 SHA-256。range_manifests 只引用该实际清单的项目内路径和 SHA-256。条件未齐时 range_manifests=[]，写确切缺口，不创建占位清单。',
           ] : [`如宿主发布 dsh_worldanalysis_open_share 和 dsh_worldanalysis_submit_share_code，请按原顺序用 taskId=${args.taskId} 和 itemRank 打开，复用返回的 tabId 在匹配的普通提取码表单提交一次。用官方页面核实接下来是资料列表、具体失败还是本人验证。工具未发布、提交未明或实际安全验证时保留证据，不重提取、不用通用填表暴露提取码。`]),
@@ -826,7 +985,7 @@ async function dispatch(args, mode = 'transfer') {
           ...(task.acquisitionScope === 'project_folder' ? [] : task.itemRank === undefined ? [
             '每项只记录母文件夹实证或当前缺口，用 result.dedicated_transfer_readback.item_results 按 item_rank 记录。整个任务保持零云端写入。项目母层未取得所需实证时，保留原页和回执。',
           ] : [
-            `本只读续核仅处理原申请第 ${task.itemRank} 项。优先在当前已打开的项目母文件夹停留核对，不重复打开已解锁分享或输入提取码。确需首次打开时，用当前只读任务及正确顺位直接调用 Native 受保护工具，若遇安全验证则停在实际提示。不要打开后续项目。按原顺位保存母文件夹这一层的实际证据，回执 state=needs_followup。整项大小没有可核验来源时如实记录，不能借此进入子文件夹。保留百度暂停和旧队列。`,
+            `本只读续核仅处理原申请第 ${task.itemRank} 项。复用当前已解锁且身份相符的分享首页，只核目标项目母行；跳过重复打开、输入提取码和对子层的任何访问。首次打开才用当前任务和顺位的 Native 受保护工具，遇安全验证保留正常现场。不打开后续项目。回执 state=needs_followup，母行未直接显示可信整项大小时留空。保留历史暂停和旧队列。`,
           ]),
           '检查同名原回执，已写则只读。在 _exchange/dsh/receipts 下准备同任务名的一份实际回执，记录 session_id、当前 cwd、task_sha256 和已核实内容。不得添加权限或把未核实内容写为通过。',
         ]),
@@ -836,7 +995,7 @@ async function dispatch(args, mode = 'transfer') {
         '仅按已绑定的任务范围、既有权限和明确授权执行。按 task_id 核对既有回执与实际状态，已执行则只返回证据，禁止重复执行。',
         ...(route.mode === 'dedicated' && task.kind === 'confirmed_transfer'
           ? (task.acquisitionScope === 'project_folder'
-            ? [`调用已发布的 Native 工具 dsh_worldanalysis_run_formal，传 taskId=${args.taskId}。工具已绑定原任务、固定计划及实际打开的本项分享母层。它会核对母层、同账号目标和当次官网空间，再为该母项最多保存一次。禁止进入子目录或文件，独立读回同一目标父级的新对象 ID。拒绝、平台挑战或操作结果不明先保留现场及已写 Journal，禁止重提或重复保存。`]
+            ? [`调用已发布的 Native 工具 dsh_worldanalysis_run_formal，传 taskId=${args.taskId}。工具已绑定原任务、固定计划和本项分享母行，核对同账号批准目标及官网容量后，按项目母文件夹整项转存一次，独立读回同一目标父级的新对象 ID。只办运输，原件范围和内容由正式分析在本机实收后盘点。官方拒绝、空间不足、平台挑战或操作结果不明时保留现场及已写 Journal，禁止重提或重复保存。`]
             : ['仅执行用户实际授权的项目范围。需要进入原件子文件夹的旧递归执行器，仅在本任务具备用户当次明确子文件夹许可时才可调用。否则使用已验收的整项母文件夹入口；尚无该入口时保留当前页和阻塞回执。']) : []),
         ...(route.mode === 'dedicated' ? ['获当次下载授权后，使用 _tools/dsh_dedicated.py preflight --task-id 读回的 handoff.intake.root 作为固定收件目录。逐项目登记真实文件后再交接。'] : []),
         '请在共享协议规定的 DSH 回执目录写入与此 task_id 匹配的真实回执。遇到需用户决定或授权的事项请在现有桌面界面提出。',
@@ -882,12 +1041,12 @@ async function dispatch(args, mode = 'transfer') {
 }
 
 async function callTool(name, args = {}) {
+  if (name === 'dsh_send_dedicated_storage_test') return dispatch(args, 'storage_test');
   if (name === 'dsh_send_message') return dispatch(args);
   if (name === 'dsh_send_dedicated_readback') return dispatch(args, 'readback');
   if (name === 'dsh_send_dedicated_download') return dispatch(args, 'download');
   if (name === 'dsh_list_workspaces') {
     onlyKeys(args, []);
-    if(!WORKSPACE_ID) return {workspaces:[]};
     const reply = await upstream(name, {});
     const row = reply.workspaces?.find(({ id, path: workspacePath }) => id === WORKSPACE_ID && samePath(workspacePath, ROOT));
     if (!row) throw new ControlError('The existing Worldanalysis workspace was not verified.');
@@ -897,7 +1056,6 @@ async function callTool(name, args = {}) {
   }
   if (name === 'dsh_list_sessions') {
     onlyKeys(args, []);
-    if(!WORKSPACE_ID) return {sessions:[]};
     const reply = await upstream(name, { workspaceId: WORKSPACE_ID, includeSubagents: false, limit: 200 });
     return { sessions: reply.sessions.filter((row) => SESSION_TITLES.has(row.sessionId)
       && row.workspaceId === WORKSPACE_ID && samePath(row.cwd, ROOT)).map((row) => ({

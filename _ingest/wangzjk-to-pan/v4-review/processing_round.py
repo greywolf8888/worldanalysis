@@ -61,7 +61,7 @@ def project_round(workspace, request, request_ref, member, *, verify_bytes=False
     if row["status"] == "处理中":
         issue = current_received_issue({"analysis": {"state": "in_progress"},
             "evidence": {"manifest": str(manifest)}, "local_project_id": row["id"]}, workspace)
-        return round_state("repair_required", "received_content_unresolved") if issue else round_state("waiting_review")
+        return round_state("repair_required", "received_content_unresolved") if issue else round_state("in_progress")
     if row["status"] == "待补原件":
         return (round_state("finished", "source_insufficient", "resource_note")
                 if dated_source_note(workspace, item, intake, manifest, row, source, facts, helper)
@@ -74,7 +74,7 @@ def project_round(workspace, request, request_ref, member, *, verify_bytes=False
         return round_state("finished", outcome="resource_archive")
     signature = row["publication"]
     package = helper["workspace_file"](workspace, Path(row["package"]).relative_to(workspace).as_posix())
-    concrete = signed_reader_files(workspace, package, Path(signature["entry"]), signature, verify_hashes=True)
+    concrete = signed_reader_files(workspace, package, Path(signature["entry"]), signature, verify_hashes=verify_bytes)
     if (not concrete.get("files") or signature.get("scope_status") not in EXTERNAL_SCOPES | {"完整验收"}):
         return round_state("repair_required", "received_content_unresolved")
     if signature["scope_status"] in EXTERNAL_SCOPES:

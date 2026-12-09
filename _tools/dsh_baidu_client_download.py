@@ -63,14 +63,21 @@ def local_folder_space(directory, source_budget, *, unified):
     if not ((source_budget is None and unified) or (type(source_budget) is int and source_budget > 0)):
         raise ValueError('缺少母文件夹正式下载容量依据')
     usage = shutil.disk_usage(directory)
-    required = None if source_budget is None else (1 if unified else 2) * source_budget
+    from workspace_storage import peak_budget
+    components = [{'allocation_id': 'received_project', 'peak_bytes': source_budget}]
+    if not unified:
+        components.append({'allocation_id': 'legacy_staging_copy', 'peak_bytes': source_budget})
+    budget = peak_budget(usage.free, components)
+    required = None if budget['unknown_allocations'] else budget['required_free_bytes']
     if usage.free == 0:
         state = 'disk_full'
     elif required is not None and usage.free < required:
         state = 'insufficient'
     else:
         state = 'space_available'
-    return {'state': state, 'free_bytes': usage.free, 'total_bytes': usage.total, 'required_bytes': required}
+    return {'state': state, 'free_bytes': usage.free, 'total_bytes': usage.total, 'required_bytes': required,
+            'peak_budget': budget, 'cloud_capacity_included': False,
+            'existing_runtime_included_in_volume_usage': True}
 
 
 def windows_client():
@@ -517,13 +524,18 @@ def _displayed_prefix(text, expected, minimum):
     return None
 
 
-def _displayed_staging_parent_prefix(text, parent_name):
+def _displayed_staging_parent_prefix(text, parent_name, *, allow_ocr_letter_l=False):
     if parent_name.startswith('rv_'):
         # The signed client uses a narrow column where OCR can read `_` as space and zero as O/o.
         match = re.fullmatch(r'rv[_ ]([0-9a-fOo]{7,64})(\.{2,3}|…+)?', text)
         if match:
             tail, ellipsis = match.groups()
             text = 'rv_' + tail.replace('O', '0').replace('o', '0') + (ellipsis or '')
+        elif allow_ocr_letter_l and text.count('l') == 1:
+            # A single impossible lowercase l is an observed OCR reading of the client's digit 1.
+            match = re.fullmatch(r'rv[_ ]([0-9a-fl]{7,64})(\.\.{1,2}|…+)\Z', text)
+            if match:
+                text = 'rv_' + match[1].replace('l', '1') + match[2]
     prefix = _displayed_prefix(text, parent_name, 10)
     if prefix and re.fullmatch(r'(?:download-[a-f0-9]{1,40}|rv_[a-f0-9]{1,64})', prefix):
         return prefix
@@ -595,12 +607,15 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
         text = row[-1]
         prefix = _displayed_prefix(text, name, 16)
         if prefix:
-            candidates.append((row, prefix, False))
+            candidates.append((row, prefix, None))
+        elif (parent_name.startswith('rv_') and text.endswith('.') and not text.endswith('..')
+              and 24 <= len(text) - 1 < len(name) and name.startswith(text[:-1])):
+            candidates.append((row, text[:-1], 'exact_clip_single_ocr_dot'))
         elif allow_unmarked_title_prefix and 32 <= len(text) < len(name) and name.startswith(text):
-            candidates.append((row, text, True))
+            candidates.append((row, text, 'exact_clip_without_ocr_ellipsis'))
     checks.update(title_matches=len(candidates), candidates=[])
     matched = []
-    for title, title_prefix, unmarked_title in candidates:
+    for title, title_prefix, title_reading in candidates:
         candidate = {}
         if len(checks['candidates']) < 3:
             checks['candidates'].append(candidate)
@@ -614,7 +629,8 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
                                               or row[-1] in ('已取消', '失败', '重试') for row in right)
         if candidate['conflicting_status']:
             continue
-        locations = [(row, fragment) for row in right if (fragment := _displayed_staging_parent_prefix(row[-1], parent_name))]
+        locations = [(row, fragment) for row in right if (fragment := _displayed_staging_parent_prefix(
+            row[-1], parent_name, allow_ocr_letter_l=True))]
         sizes = [row for row in right if _DISPLAYED_SIZE.fullmatch(row[-1])]
         times = [row for row in right if _DISPLAYED_TIME.fullmatch(row[-1])]
         candidate.update(locations=len(locations), sizes=len(sizes), times=len(times))
@@ -623,13 +639,13 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
         location, fragment = locations[0]
         size, stamp = sizes[0], times[0]
         row_at = _row_time(stamp[-1], reserved_at, now)
-        if unmarked_title:
-            # The client draws its truncation mark separately from the title.
-            # An exact OCR prefix must share the row with a unique version marker.
-            version_rows = sum(_displayed_staging_parent_prefix(row[-1], parent_name) is not None
+        if title_reading:
+            # Weak OCR truncation markers need one matching version token in the whole signed frame.
+            version_rows = sum(_displayed_staging_parent_prefix(row[-1], parent_name, allow_ocr_letter_l=True) is not None
                                for row in _ocr_boxes(ocr_rows, .70))
+            minimum_version_digits = 12 if title_reading == 'exact_clip_without_ocr_ellipsis' else 8
             candidate['unique_unmarked_title_version'] = bool(
-                re.fullmatch(r'rv_[a-f0-9]{12,64}', fragment) and version_rows == 1)
+                fragment.startswith('rv_') and len(fragment[3:]) >= minimum_version_digits and version_rows == 1)
             if not candidate['unique_unmarked_title_version']:
                 continue
         candidate.update(column_order=location[2] <= size[0] < size[2] <= stamp[0],
@@ -639,7 +655,7 @@ def _completed_row_evidence(image, ocr_rows, name, parent_name, sibling_names, l
         if not all(candidate[key] for key in ('column_order', 'unique_parent', 'bytes_match', 'time_matches', 'birth_matches')):
             continue
         matched.append({'title_prefix': title_prefix, 'staging_parent_prefix': fragment,
-                        **({'title_reading': 'exact_clip_without_ocr_ellipsis'} if unmarked_title else {}),
+                        **({'title_reading': title_reading} if title_reading else {}),
                         'displayed_size': size[-1], 'client_row_time': row_at.isoformat()})
     checks['matching_rows'] = len(matched)
     return matched[0] if len(matched) == 1 else None
@@ -813,11 +829,14 @@ def unified_folder_path(workspace, binding, version, mother):
     return root / version / mother
 
 
-def stable_local_file(workspace, path, *, size, fingerprint):
+def stable_local_file(workspace, path, *, size, fingerprint, verify_bytes=True, file_observation=None):
     from dsh_download_receipt import local_file
 
+    if not verify_bytes and file_observation is not None:
+        return local_file(workspace, path, size=size, fingerprint=fingerprint,
+                          verify_bytes=False, file_observation=file_observation)
     if os.name != 'nt':
-        return local_file(workspace, path, size=size, fingerprint=fingerprint)
+        return local_file(workspace, path, size=size, fingerprint=fingerprint, verify_bytes=verify_bytes)
     kernel = ctypes.WinDLL('Kernel32', use_last_error=True)
     create = kernel.CreateFileW
     create.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
@@ -830,12 +849,13 @@ def stable_local_file(workspace, path, *, size, fingerprint):
     if handle in (None, ctypes.c_void_p(-1).value):
         raise ValueError('实收文件正在写入、不可读取或已被替换')
     try:
-        return local_file(workspace, path, size=size, fingerprint=fingerprint)
+        return local_file(workspace, path, size=size, fingerprint=fingerprint, verify_bytes=verify_bytes)
     finally:
         close(handle)
 
 
-def frozen_folder_progress(workspace, policy, auth, receipt, auth_ref, task_id, output, scope, targets):
+def frozen_folder_progress(workspace, policy, auth, receipt, auth_ref, task_id, output, scope, targets, *,
+                           verify_bytes=True, file_observation=None):
     from dsh_download_receipt import HASH, ID, TASKS, checked_time, no_links, require
 
     _, task_bytes = policy['pin']({'path': TASKS + task_id + '.json', 'sha256': receipt.get('task_sha256')},
@@ -890,14 +910,15 @@ def frozen_folder_progress(workspace, policy, auth, receipt, auth_ref, task_id, 
         require(started <= closed_at and closed_at + timedelta(seconds=STABILITY_WINDOW_SECONDS) <= observed,
                 '文件正式完成后尚未达到核验条件')
         if transfer['state'] != 'complete':
-            file_observation, _ = policy['pin'](row.get('observation_ref'), OBSERVATIONS, 65_536, workspace)
-            require(policy['keys_match'](file_observation, schema_version=1, record_type='official_client_transfer_observation',
+            closed_file_observation, _ = policy['pin'](row.get('observation_ref'), OBSERVATIONS, 65_536, workspace)
+            require(policy['keys_match'](closed_file_observation, schema_version=1, record_type='official_client_transfer_observation',
                                          attempt_ref=attempt_ref, task_id=task_id, operation_id=transfer['operation_id'],
                                          scope='local_file', file=row['file'], state='complete', staging_folder=staging)
-                    and row['completed_at'] == file_observation.get('observed_at'), '部分实收文件缺少本机已完成的传输行')
+                    and row['completed_at'] == closed_file_observation.get('observed_at'), '部分实收文件缺少本机已完成的传输行')
         else:
             require(closed_at >= native_observed, '整项目本地文件的核验早于正式完成回证')
-        collected = stable_local_file(workspace, local / row['file'], size=row['bytes'], fingerprint=row['sha256'])
+        options = {} if verify_bytes else {'verify_bytes': False, 'file_observation': file_observation}
+        collected = stable_local_file(workspace, local / row['file'], size=row['bytes'], fingerprint=row['sha256'], **options)
         checked.append({'file': row['file'], **collected})
     total = sum(row['bytes'] for row in checked)
     require(budget is None or total <= budget, '实收范围越出原整项目的容量预算')
@@ -913,7 +934,8 @@ def frozen_folder_progress(workspace, policy, auth, receipt, auth_ref, task_id, 
                 '客户端整项完成回证缺少零待办与零失败')
         actual = set()
         actual_dirs = set()
-        directories = [local]
+        # A display reads only the committed file list. New actions still verify the whole tree and bytes.
+        directories = [local] if verify_bytes else []
         while directories:
             directory = directories.pop()
             no_links(workspace, directory)
@@ -925,7 +947,7 @@ def frozen_folder_progress(workspace, policy, auth, receipt, auth_ref, task_id, 
                     no_links(workspace, path)
                     actual_dirs.add(path.relative_to(local).as_posix().casefold())
                     directories.append(path)
-        require(actual == names and actual_dirs == {name.casefold() for name in expected_dirs}
+        require((not verify_bytes or actual == names and actual_dirs == {name.casefold() for name in expected_dirs})
                 and (scope['size_evidence']['kind'] != 'exact_bytes' or total == scope['bytes']),
                 '正式收件有未核文件，或实收文件集合与官方整项大小不同')
     result_state = {'complete': 'bytes_verified', 'failed': 'reconcile', 'unknown': 'reconcile',

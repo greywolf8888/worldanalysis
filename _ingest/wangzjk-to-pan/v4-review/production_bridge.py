@@ -16,12 +16,12 @@ from typing import NamedTuple
 from urllib.parse import unquote
 from course_completion import checked_file, completion_fields, current_received_issue, verified_companion_install
 from course_followups import CourseFollowups
-from cleanup_projection import cleanup_objects
+from cleanup_projection import cleanup_objects, maintenance_status
 from catalog_model import ROOT, SITE, digest, exact_root_fact, now, read_bound, safe_text, source_key
 from catalog_topics import BUSINESS_CATEGORIES
 from native_reader import OBSIDIAN_OPEN, obsidian_href
 from workspace_paths import (INPUT, REGISTRY, RESULTS, UNIFIED_INTAKE_LAYOUT, inspect_path, normalize_path,
-                             overlaps, path_bindings, read_bindings, read_object, reader_roots)
+                             overlaps, path_bindings, read_bindings, read_object, reader_roots, FileObservation)
 
 BASE=ROOT.parents[2]
 CONTRACT=BASE/'_exchange/control/decisions/v4-local-integration-classified-r4.json'
@@ -507,10 +507,11 @@ def batch_reference(workspace, prefix, reference, *, max_bytes=65_536):
 
 
 def batch_intake(workspace, request, request_ref, item):
-    from transfer_requests import DECISIONS, TASKS, ranked_task_id, read_record
+    from transfer_requests import DECISIONS, MAX_LOCAL_INTAKE_BYTES, TASKS, ranked_task_id, read_record
 
     queue_item = item['queue_item_id']
-    intake, _ = read_record(workspace, '_exchange/codex/intake/', queue_item, missing=True)
+    intake, _ = read_record(workspace, '_exchange/codex/intake/', queue_item, missing=True,
+                            max_bytes=MAX_LOCAL_INTAKE_BYTES)
     allowed_tasks = {request['record_id'], ranked_task_id(request['record_id'], item['item_rank'])}
     if (not intake or intake.get('producer') != 'codex-course' or intake.get('record_type') != 'local_intake'
             or intake.get('state') != 'matched' or intake.get('record_id') != queue_item
@@ -546,18 +547,21 @@ def received_file_facts(workspace, folder, files):
     if folder is None or not isinstance(files, list) or not files:
         return None
     bytes_present, paths = 0, set()
+    observation = FileObservation()
     try:
         for row in files:
             if not isinstance(row, dict) or not isinstance(row.get('file'), str) or Path(row['file']).anchor:
                 return None
             path = normalize_path(workspace, folder / row['file'])
-            if not path.is_relative_to(folder) or path in paths or inspect_path(path, 'file')[0] != 'observed':
+            if not path.is_relative_to(folder) or path in paths:
                 return None
-            info = path.lstat()
+            info = observation.file(path)
             if (info.st_size, info.st_mtime_ns) != (row.get('bytes'), row.get('mtime_ns')):
                 return None
             paths.add(path)
             bytes_present += info.st_size
+        if not observation.unchanged():
+            return None
         return {'files': len(paths), 'bytes': bytes_present, 'free_bytes': disk_usage(folder).free}
     except (OSError, ValueError, TypeError):
         return None
@@ -1034,9 +1038,14 @@ class LocalProjection:
         exact={p for p in l.values() if p in ids}
         fresh=s['sync_state'] in ('live','partial')
         statuses=[preservation_view(p.get('textbook') or {},p.get('cleanup') or {}) for p in rows] if fresh else []
-        stages={'installed_verified':sum(t['preservation_state']=='installed_verified' for t in statuses),
+        reopened_ids={p['local_project_id'] for p in rows if fresh and preservation_view(
+            p.get('textbook') or {},p.get('cleanup') or {})['local_cleanup_reader_state']=='verified'}
+        retirement_readers=(maintenance_status(BASE) or {}).get('completed_retirement_readers', [])
+        reopened_ids.update(row['project_id'] for row in retirement_readers if isinstance(row,dict)
+                            and isinstance(row.get('project_id'),str))
+        stages={'installed_verified':sum(t['preservation_state']=='installed_verified' for t in statuses) if fresh else None,
                 'cleanup_states':dict(Counter(t['local_cleanup_state'] for t in statuses)),
-                'verified_post_cleanup_reopens':sum(t['local_cleanup_reader_state']=='verified' for t in statuses),
+                'verified_post_cleanup_reopens':len(reopened_ids) if fresh or reopened_ids else None,
                 'observed_at':s['observed_at'],'released_bytes':None}
         sync_state = s['sync_state']
         try:
@@ -1189,15 +1198,17 @@ class LocalProjection:
         ordered.extend(path for path in entries if path not in overview_paths)
         return formal, readers, ordered, overviews, roots, history_ready, history_observed_at, history_count_known
 
-    def textbooks(self, page, *, q='', scope='', topic=''):
+    def textbooks(self, page, *, q='', scope='', topic='', order='analysis', page_size=16):
+        if order not in ('analysis', 'production', 'name') or page_size not in (16, 32, 64):
+            raise ValueError('教材排序或分页条件无效')
         query = tuple(q.casefold().split())
-        cache_key = (page, query, scope, topic)
+        cache_key = (page, query, scope, topic, order, page_size)
         with self.textbook_guard:
             observation = self.get()
             if observation['sync_state'] not in ('live', 'partial'):
                 cached = self.textbook_pages.get(cache_key)
                 # A past display is neither a current file check nor authority for any action.
-                return {'sync_state': 'pending_sync', 'page': page,
+                return {'sync_state': 'pending_sync', 'page': page, 'page_size': page_size, 'order': order,
                         'observed_at': cached['observed_at'] if cached else observation['observed_at'],
                         'history_sync_state': 'pending_sync',
                         'history_observed_at': cached['history_observed_at'] if cached else None,
@@ -1223,15 +1234,37 @@ class LocalProjection:
                 if scope and TEXTBOOK_SCOPE.get(completion.get('textbook')) != scope:
                     continue
                 selected.append((path, topic_key))
-            start = (page - 1) * 16
+            def day(row, name):
+                value = ((row.get('dates') or {}).get(name) if row.get('dates') else row.get(name + '_date'))
+                if isinstance(value, dict):
+                    value = value.get('date')
+                return int(value.replace('-', '')) if isinstance(value, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) else None
+
+            def sorting(selected_item):
+                path, _ = selected_item
+                row = formal.get(path, readers.get(path, {}))
+                analysis_day, production_day = day(row, 'analysis'), day(row, 'production')
+                name = (row.get('title') or path.stem).casefold()
+                if order == 'name':
+                    return (name, str(path))
+                if order == 'production':
+                    return (production_day is None, production_day or 0,
+                            analysis_day is None, -(analysis_day or 0), name, str(path))
+                return (analysis_day is None, -(analysis_day or 0),
+                        production_day is None, production_day or 0, name, str(path))
+
+            selected.sort(key=sorting)
+            page = min(page, max(1, (len(selected) + page_size - 1) // page_size))
+            start = (page - 1) * page_size
             items = []
-            for path, topic_key in selected[start:start+16]:
+            for path, topic_key in selected[start:start+page_size]:
                 row = (self.project_view(formal[path], data, 'independently_registered')
                        if path in formal else readers[path])
                 if row['course_completion'].get('textbook'):
                     items.append({**row, 'topic': topic_key, 'topic_label': BUSINESS_CATEGORIES.get(topic_key, '')})
             result = {'sync_state': observation['sync_state'] if history_ready else 'partial',
                       'observed_at': observation['observed_at'], 'display_only': False, 'page': page,
+                      'page_size': page_size, 'order': order,
                       'history_sync_state': 'live' if history_ready else 'pending_sync',
                       'history_observed_at': history_observed_at,
                       'count': len(selected) if history_count_known else None,

@@ -36,7 +36,9 @@ ORDER_MODES = ("ready_ordered", "strict")
 REQUEST_ID = re.compile(r"transfer-[a-f0-9]{40}\Z")
 ACQUISITION_GROUP_ID = re.compile(r"acquisition-group-[a-f0-9]{40}\Z")
 SCOPE_ID = re.compile(r"transfer-[a-f0-9]{40}-scope(?:-[a-f0-9]{24})?\Z")
+DIRECT_USER_MESSAGE_ID = r"msg_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 MAX_BATCH = 4
+MAX_LOCAL_INTAKE_BYTES = 8_388_608
 # The signed scope records selection identity. Live target, quota and challenges
 # are checked again by DSH before a claim or save, with their own shorter windows.
 CURRENT_ACCOUNT_SCOPE_MAX_SECONDS = 900
@@ -144,6 +146,7 @@ def saved_request(workspace, draft_revision, order_mode, ids, *, transport_first
             continue
         row, _ = read_record(workspace, REQUESTS, path.stem)
         if (row.get("record_id") == path.stem and row.get("record_type") == "transfer_request"
+                and "replaces_request_ref" not in row
                 and row.get("acquisition_group_id") == acquisition_group_id
                 and row.get("draft_revision") == draft_revision
                 and (order_mode is None or row.get("order_mode") == order_mode)
@@ -203,6 +206,12 @@ def validate_elastic_capacity(workspace, request_ref, policy_ref):
             "可变网盘预留仅适用原新批次。")
     record_id = request_id + "-elastic-capacity"
     policy, pinned = read_record(workspace, DECISIONS, record_id)
+    require(policy_ref == pinned, "容量规则与原记录不符。")
+    if policy.get("record_type") == "analysis_batch_elastic_cloud_capacity":
+        from grouped_acquisition import validate_website_capacity_policy
+
+        validate_website_capacity_policy(workspace, request, request_ref, policy)
+        return policy
     expected = {"schema_version": 1, "record_type": "user_elastic_cloud_capacity", "producer": "codex-control",
                 "record_id": record_id, "state": "confirmed", "execution_allowed": False, "confirmation_actor": "user",
                 "confirmation_channel": "codex_direct_user_choice", "request_ref": request_ref,
@@ -210,8 +219,8 @@ def validate_elastic_capacity(workspace, request_ref, policy_ref):
     selected_at = stamp(policy.get("confirmed_at"))
     request_at = stamp(request.get("observed_at"))
     user_ref = policy.get("user_message_reference")
-    require(policy_ref == pinned and all(type(policy.get(k)) is type(v) and policy[k] == v for k, v in expected.items())
-            and isinstance(user_ref, str) and re.fullmatch(r"call_[a-f0-9]{16,64}", user_ref)
+    require(all(type(policy.get(k)) is type(v) and policy[k] == v for k, v in expected.items())
+            and isinstance(user_ref, str) and re.fullmatch(rf"(?:call_[a-f0-9]{{16,64}}|{DIRECT_USER_MESSAGE_ID})", user_ref)
             and request_at and selected_at and request_at <= selected_at <= datetime.now(timezone.utc),
             "可变网盘预留未绑定原批次的用户决定。")
     return policy
@@ -228,6 +237,27 @@ def elastic_capacity_observation(fact, budget, *, clock=None):
             and type(remaining) is int and 0 < remaining < 2**53
             and (budget is None or budget <= remaining)
             and fresh(fact, 30, clock or datetime.now(timezone.utc)))
+
+
+def no_target_name_collision(occupancy, target, *, elastic=False):
+    if not isinstance(occupancy, dict) or not all(occupancy.get(key) is True for key in (
+        "direct_layer_only", "complete", "terminal_proven",
+    )):
+        return False
+    same_name = occupancy.get("same_name_occupancy")
+    if same_name is False:
+        return True
+    if not elastic:
+        return False
+    if type(same_name) is int:
+        return same_name == 0
+    coverage = occupancy.get("coverage")
+    match_count = occupancy.get("exact_name_match_count")
+    return (same_name == "none" and type(match_count) is int and match_count == 0
+            and isinstance(coverage, dict) and coverage.get("kind") == "normal_ui_list_pagination"
+            and coverage.get("directory") == target and coverage.get("all_types") is True
+            and coverage.get("returned_count") == 0 and coverage.get("terminal") == "short_page"
+            and coverage.get("http_status") == 200 and coverage.get("errno") == 0)
 
 
 def source_preflight_inputs(request, request_ref, rank):
@@ -585,13 +615,14 @@ def current_account_selection(workspace, selection_ref, request_ref, browser_bin
     require(ref == selection_ref, '当前账号选择凭据已经变化。')
     if selected.get('record_type') == 'dsh_account_continuity':
         return _continuous_dsh_account(workspace, selected, ref, request_ref, browser_binding, session, readback_ref)
+    user_ref = selected.get("user_message_reference")
     require(ref == selection_ref and selected.get("schema_version") == 1
             and selected.get("record_type") == "user_current_dsh_account" and selected.get("producer") == "codex-control"
             and selected.get("record_id") == name and selected.get("request_ref") == request_ref
             and selected.get("confirmation_channel") == "codex_direct_user_choice"
             and selected.get("confirmation_actor") == "user" and selected.get("execution_allowed") is False
             and selected.get("origin") == "https://pan.baidu.com"
-            and re.fullmatch(r"call_[a-f0-9]{32}", selected.get("user_message_reference", ""))
+            and isinstance(user_ref, str) and re.fullmatch(rf"(?:call_[a-f0-9]{{32}}|{DIRECT_USER_MESSAGE_ID})", user_ref)
             and all(isinstance(selected.get(key), str) and selected[key] for key in ("confirmed_at", "desktop_session_id", "browser_session", "account_tab")),
             "当前账号缺少用户的直接选择记录。")
     request, current_ref = read_record(workspace, REQUESTS, request_id)
@@ -697,6 +728,9 @@ def native_followup_time(workspace, task_id, task_ref, session, clock):
     return corrected_at
 
 
+NATIVE_SCOPE_CONTRACT_STOP = "PINNED_BATCH_MOTHER_FOLDER_PREFLIGHT_REQUIRED"
+
+
 def native_bootstrap_stop_binds(workspace, task_id, task_ref, task, receipt):
     """Accept the original DSH report of a Native wrapper stop, before publication."""
     facts = (receipt.get("result") or {}).get("confirmed_transfer") or {}
@@ -710,8 +744,8 @@ def native_bootstrap_stop_binds(workspace, task_id, task_ref, task, receipt):
     rank = inputs.get("request_item_rank")
     reason = facts.get("reason")
     native = {"state": "stopped", "reason": reason, "cloud_submissions": None, "plan_published": False}
-    if reason == "ORIGINAL_BOUND_BROWSER_REQUIRED":
-        native["runner_version"] = "1.0.5"
+    if reason in ("ORIGINAL_BOUND_BROWSER_REQUIRED", NATIVE_SCOPE_CONTRACT_STOP):
+        native["runner_version"] = "1.0.6" if reason == NATIVE_SCOPE_CONTRACT_STOP else "1.0.5"
         scope_ref = inputs.get("scope_receipt_ref")
         if (not isinstance(scope_ref, dict) or facts.get("scope_receipt_ref") != scope_ref
                 or not isinstance(scope_ref.get("path"), str)
@@ -732,6 +766,11 @@ def native_bootstrap_stop_binds(workspace, task_id, task_ref, task, receipt):
                 or any((scope_task.get("inputs") or {}).get(key) != expected for key, expected in
                        (("kind", "dedicated_transfer_readback"), ("acquisition_scope", "project_folder"),
                         ("item_rank", rank), ("transfer_request_ref", inputs.get("transfer_request_ref"))))):
+            return False
+        if reason == NATIVE_SCOPE_CONTRACT_STOP and (
+                facts.get("stopped_at") != "accepted_handoff_scope_receipt_contract_before_plan_publication"
+                or facts.get("transfer_request_ref") != inputs.get("transfer_request_ref")
+                or "operation_id" not in facts or facts["operation_id"] is not None):
             return False
     elif reason != "NATIVE_COMPONENT_UNAVAILABLE":
         return False
@@ -1057,6 +1096,7 @@ def request_status(workspace, request_id):
     project_folder_available = False
     project_folder_reviewable = False
     project_folder_refresh = False
+    project_folder_followup = False
     scope_reconcile_available = False
     reconciled_while_locked = False
     scope_id = None
@@ -1188,14 +1228,25 @@ def request_status(workspace, request_id):
                             current_observation = fresh(proof, scope_age, datetime.now(timezone.utc))
                             needs_target_readback = bool(proof.get("current_account_ref")
                                 and (proof.get("target_occupancy") or {}).get("complete") is not True)
-                            if needs_target_readback:
-                                scope_progress["target_listing_unconfirmed"] = True
+                            target_occupied = False
                             capacity_policy = (scope.get("inputs") or {}).get("capacity_policy_ref")
                             elastic_size_observed = False
                             elastic_observed = False
                             if capacity_policy is not None and proof.get("capacity_policy_ref") == capacity_policy:
                                 try:
-                                    validate_elastic_capacity(workspace, request_ref, capacity_policy)
+                                    rule = validate_elastic_capacity(workspace, request_ref, capacity_policy)
+                                    if rule["record_type"] == "analysis_batch_elastic_cloud_capacity":
+                                        occupancy = proof.get("target_occupancy")
+                                        covered = (isinstance(occupancy, dict) and all(occupancy.get(key) is True
+                                                   for key in ("direct_layer_only", "complete", "terminal_proven")))
+                                        collisions = occupancy.get("same_name_occupancy") if covered else None
+                                        no_collision = no_target_name_collision(occupancy, request["receive_target"],
+                                                                                elastic=True)
+                                        target_occupied = collisions is True or (type(collisions) is int and collisions > 0)
+                                        needs_target_readback = not (
+                                            proof.get("target") == request["receive_target"]
+                                            and proof.get("target_readback_verified") is True
+                                            and (no_collision or target_occupied))
                                     elastic_size_observed = (has_size or (
                                         isinstance(capacity, dict)
                                         and set(capacity) == {"kind", "observed_at", "evidence_class"}
@@ -1206,6 +1257,10 @@ def request_status(workspace, request_id):
                                         proof.get("capacity"), capacity.get("bytes"), clock=stamp(proof.get("observed_at")))
                                 except (OSError, ValueError, KeyError, TypeError):
                                     pass
+                            if needs_target_readback:
+                                scope_progress["target_listing_unconfirmed"] = True
+                            if target_occupied:
+                                scope_blockers["target_name_occupied"] = 1
                             capacity_ready = elastic_observed if capacity_policy is not None else has_size
                             if capacity_policy is not None:
                                 scope_progress["cloud_capacity_elastic"] = True
@@ -1214,7 +1269,18 @@ def request_status(workspace, request_id):
                                     scope_progress["cloud_capacity_warning"] = True
                             project_folder_refresh = ((capacity_ready and (not current_observation or needs_target_readback))
                                                       or (elastic_size_observed and not elastic_observed))
-                            project_folder_reviewable = (capacity_ready and not needs_target_readback and focused_rank == active_rank and task is None
+                            root = selected[0]
+                            target_capacity = proof.get("capacity")
+                            capacity_unconfirmed = (not isinstance(target_capacity, dict)
+                                                    or target_capacity.get("allow") is None)
+                            project_folder_followup = (
+                                proof.get("evidence_class") == "normal_dsh_browser_readback"
+                                and type(root.get("root_count")) is int and root["root_count"] == 1
+                                and isinstance(root.get("source_root_id"), str) and bool(root["source_root_id"])
+                                and (not has_size or capacity_unconfirmed or proof.get("account_matches") is not True)
+                            )
+                            project_folder_reviewable = (capacity_ready and not needs_target_readback and not target_occupied
+                                                         and focused_rank == active_rank and task is None
                                                          and dispatch == "notification_accepted"
                                                          and proof.get("cloud_submissions") == 0
                                                          and current_observation
@@ -1239,12 +1305,20 @@ def request_status(workspace, request_id):
                     and type(proof.get("cloud_submissions")) is int and proof["cloud_submissions"] == 0
                     and isinstance(proof.get("observed_at"), str) and proof["observed_at"]):
                 decision, _ = read_record(workspace, DECISIONS, request_id + "-approved", missing=True)
-                ranked_decision, _ = read_record(workspace, DECISIONS, ranked_task_id(request_id, active_rank) + "-approved",
-                                                 missing=True)
+                ranked_id = ranked_task_id(request_id, active_rank)
+                ranked_decision, _ = read_record(workspace, DECISIONS, ranked_id + "-approved", missing=True)
                 without_formal_attempt = decision is None and ranked_decision is None
+                if project_folder_followup and without_formal_attempt:
+                    formal_paths = ((TASKS, ".json"), (RECEIPTS, ".json"),
+                                    (DISPATCHES, ".attempt.json"), (DISPATCHES, ".accepted.json"))
+                    project_folder_followup = not any(
+                        protocol_path(workspace, prefix, formal_id, suffix=suffix).exists()
+                        for formal_id in (request_id, ranked_id) for prefix, suffix in formal_paths
+                    )
                 project_folder_reviewable = project_folder_reviewable and without_formal_attempt
                 can_continue = without_formal_attempt and scope_progress is None and not project_folder
-                project_folder_available = (without_formal_attempt and (not project_folder or reconciled or project_folder_refresh)
+                project_folder_available = (without_formal_attempt and (not project_folder or reconciled or project_folder_refresh
+                                                                        or project_folder_followup)
                                             and scope_progress is not None and request["order_mode"] == "strict"
                                             and focused_rank == active_rank)
     return {"request_id": request_id, "state": state, "item_count": len(request["items"]),
@@ -1356,13 +1430,22 @@ def prepare_request(workspace, review, snapshot_id, *, transport_first=False, ac
     }
 
 
-def publish_submitted_request(workspace, request):
-    request_id, stamp = request["record_id"], request["observed_at"]
-    ref = publish_record(workspace, REQUESTS, request_id, request)
-    scope_id = request_id + "-scope"
-    inputs = {"kind": "dedicated_transfer_readback", "transfer_request_ref": ref}
+def first_scope_inputs(request, request_ref, capacity_policy_ref=None):
+    inputs = {"kind": "dedicated_transfer_readback", "transfer_request_ref": request_ref}
     if request.get("transport_first") is True:
         inputs.update(item_rank=1, acquisition_scope="project_folder")
+    if capacity_policy_ref is not None:
+        inputs["capacity_policy_ref"] = capacity_policy_ref
+    return inputs
+
+
+def publish_submitted_request(workspace, request, *, capacity_policy_ref=None):
+    request_id, stamp = request["record_id"], request["observed_at"]
+    ref = publish_record(workspace, REQUESTS, request_id, request)
+    if capacity_policy_ref is not None:
+        validate_elastic_capacity(workspace, ref, capacity_policy_ref)
+    scope_id = request_id + "-scope"
+    inputs = first_scope_inputs(request, ref, capacity_policy_ref)
     poll = task_record(scope_id, stamp, inputs)
     publish_record(workspace, TASKS, scope_id, poll)
 
@@ -1606,7 +1689,13 @@ def change_batch_control(workspace, request_id, action, expected, report, *, con
     require(expected == current["expected"] and report["state"] != "projects_delivered", "申请状态已变化，请刷新。")
     require((action == "resume" and current["paused"]) or (action == "pause" and not current["paused"]),
             "申请状态已变化，请刷新。")
-    _, request_ref = read_record(workspace, REQUESTS, request_id)
+    request, request_ref = read_record(workspace, REQUESTS, request_id)
+    if action == "resume" and request.get("acquisition_group_id"):
+        from destination_continuation import continuation_id
+
+        continuation, _ = read_record(workspace, ACTIONS, continuation_id(request["acquisition_group_id"]), missing=True)
+        require(not continuation or continuation.get("original_request_ref") != request_ref,
+                "原保存位置已换用新目录，请从现有申请继续。")
     record_id = request_id + "-batch-continuation"
     record = {
         "record_type": "batch_continuation_control", "request_ref": request_ref,
@@ -1957,7 +2046,8 @@ def advance_project_folder(workspace, request_id):
 
         assert_group_delivery_ready(workspace, group_id, request_id)
     queue_item = request["items"][rank - 1]["queue_item_id"]
-    intake, intake_ref = read_record(workspace, "_exchange/codex/intake/", queue_item, missing=True)
+    intake, intake_ref = read_record(workspace, "_exchange/codex/intake/", queue_item, missing=True,
+                                     max_bytes=MAX_LOCAL_INTAKE_BYTES)
     if not intake or intake.get("download_complete") is not True:
         return None
     if request.get("transport_first") is True and rank < report["item_count"]:
@@ -2017,7 +2107,8 @@ def project_folder_advance_ready(workspace, request, request_ref, report):
         return helper["ranked_delivery_ready"](workspace, request_ref, rank)
     if rank < report["item_count"]:
         queue_item = request["items"][rank - 1]["queue_item_id"]
-        intake, intake_ref = read_record(workspace, "_exchange/codex/intake/", queue_item, missing=True)
+        intake, intake_ref = read_record(workspace, "_exchange/codex/intake/", queue_item, missing=True,
+                                         max_bytes=MAX_LOCAL_INTAKE_BYTES)
         return bool(intake and intake.get("download_complete") is True and helper["validate_ranked_intake"](
             workspace, request_ref, rank, intake_ref, verify_bytes=False))
     return all(helper["ranked_delivery_ready"](workspace, request_ref, item_rank) for item_rank in range(1, rank + 1))
@@ -2092,24 +2183,34 @@ def desktop_action(workspace, request_id, action, expected_scope=None, *, item_r
 def main(argv=None):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("status", "approve", "approve-head", "approve-project-folder", "dispatch-project-folder", "advance-project-folder",
-                                           "approve-user-order", "refresh-elastic-scope",
+                                           "approve-user-order", "refresh-elastic-scope", "check-continued-website-capacity",
                                            "source-preflight", "source-preflight-status",
                                            *("desktop-" + action for action in DESKTOP_ACTIONS)))
     parser.add_argument("request_id")
     parser.add_argument("scope_id", nargs="?")
     parser.add_argument("--item-rank", type=int)
+    parser.add_argument("--policy-sha256")
     args = parser.parse_args(argv)
     from workspace_paths import BASE
 
     try:
         require(REQUEST_ID.fullmatch(args.request_id or "") is not None, "请求编号无效。")
+        check_policy = args.action == "check-continued-website-capacity"
+        require(bool(args.policy_sha256) == check_policy, "只读校验须指定容量规则指纹。")
         source_preflight = args.action in ("source-preflight", "source-preflight-status")
         require((args.item_rank is not None if source_preflight else
                  args.item_rank is None or args.action == "desktop-continue_readback"), "单项仅用于原申请续核。")
         scope_actions = ("refresh-elastic-scope", *("desktop-" + action for action in READBACK_ACTIONS))
         if args.scope_id and (args.action not in scope_actions or not SCOPE_ID.fullmatch(args.scope_id)):
             raise ValueError("只读核对任务无效。")
-        if args.action == "status":
+        if check_policy:
+            require(re.fullmatch(r"[a-f0-9]{64}", args.policy_sha256), "容量规则指纹无效。")
+            _, request_ref = read_record(BASE, REQUESTS, args.request_id)
+            policy_ref = {"path": DECISIONS + args.request_id + "-elastic-capacity.json", "sha256": args.policy_sha256}
+            policy = validate_elastic_capacity(BASE, request_ref, policy_ref)
+            require(policy.get("destination_continuation_ref"), "本项没有核准的换目录容量规则。")
+            result = {"destination_continuation_ref": policy["destination_continuation_ref"]}
+        elif args.action == "status":
             result = request_status(BASE, args.request_id)
         elif args.action == "source-preflight-status":
             result = source_preflight_status(BASE, args.request_id, args.item_rank)

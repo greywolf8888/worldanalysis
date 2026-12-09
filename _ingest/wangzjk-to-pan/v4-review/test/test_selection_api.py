@@ -40,6 +40,7 @@ class SharedSelectionTests(unittest.TestCase):
         progress = Mock()
         progress.read.return_value = {}
         progress.fields.return_value = {}
+        progress.fields.return_value = {}
         modules = patch.multiple('server', LocalProjection=Mock(), CatalogProgress=Mock(return_value=progress))
         modules.start()
         self.addCleanup(modules.stop)

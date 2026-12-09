@@ -1,14 +1,14 @@
 """Project verified DSH handoffs into the catalog without operating the queue."""
 
 from collections import Counter, defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import runpy
 from threading import Lock
 from time import monotonic
 
-from workspace_paths import INPUT, REGISTRY, RESULTS, WORKTREE
+from workspace_paths import INPUT, REGISTRY, RESULTS, WORKTREE, FileObservation
 
 
 HANDOFF_PATH = Path('_tools/course_production/handoff_order.py')
@@ -130,6 +130,40 @@ def registry_stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+@contextmanager
+def catalog_observation(workspace, handoff):
+    """Display a committed receipt against current metadata, never admit an action."""
+    policy = runpy.run_path(str(handoff['v4_policy_path'](workspace)))
+    journal = policy['Journal'](workspace / '_ingest/wangzjk-to-pan/state')
+    read_scope = getattr(journal, 'catalog_read_operations', None)
+    files = FileObservation()
+    with read_scope() if read_scope else nullcontext(journal) as read_journal:
+        def observe(candidate_workspace, plan, item, intake):
+            if candidate_workspace != workspace:
+                raise ValueError('教材目录的观察范围已变化')
+            reference = plan['confirmation_task_ref']
+            verifier, session = handoff['download_verifier'](workspace, reference)
+            result = verifier(workspace, authorization_ref=intake['download_authorization_ref'],
+                              receipt_ref=intake['download_receipt_ref'], transfer_task_ref=reference,
+                              expected_session=session, journal=read_journal, verify_bytes=False,
+                              file_observation=files)
+            observed = handoff['stable_download_files'](result)
+            expected = {row['file']: (row['bytes'], row['mtime_ns']) for row in intake['files']}
+            if (not observed or observed != expected
+                    or result['download_complete'] != intake['download_complete']
+                    or result['queue_item_id'] != item['queue_item_id']
+                    or result['source_folder'] != intake['source_folder']
+                    or result['source_revision'] != item['source_revision']
+                    or result['range_manifest_ref'] != item['range_manifest_ref']
+                    or 'observed_names' in intake
+                    and handoff['observed_download_names'](result) != intake['observed_names']):
+                raise ValueError('下载回证与当前实收记录不同')
+            return result
+        yield observe
+        if not files.unchanged():
+            raise ValueError('展示观察期间的实收目录已变化')
+
+
 class CourseFollowups:
     """A short-lived, read-only view of committed local intake identities."""
 
@@ -163,9 +197,7 @@ class CourseFollowups:
                 handoff = active_handoff(self.workspace) if state.get('plans') and state.get('intakes') else {}
                 index = {}
                 if handoff:
-                    catalog_verifier = handoff.get('catalog_intake_verifier')
-                    scope = catalog_verifier(self.workspace) if catalog_verifier else nullcontext()
-                    with scope as verify_download:
+                    with catalog_observation(self.workspace, handoff) as verify_download:
                         index = verified_bindings(self.workspace, registry, handoff, verify_download=verify_download)
                 if registry_stamp(exact_file(self.workspace, REGISTRY)) != stamp:
                     raise ValueError('正式记录在核对期间变化')

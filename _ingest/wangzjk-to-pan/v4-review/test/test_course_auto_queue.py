@@ -20,6 +20,8 @@ class CourseAutoQueue(unittest.TestCase):
         self.workspace = Path(folder.name).resolve()
         self.manifest = self.workspace / "batch.json"
         self.manifest.touch()
+        self.source = self.workspace / "分析目标下载地址/储存"
+        self.project_name = "课程母目录"
         self.thread = "11111111-1111-4111-8111-111111111111"
         self.queue_id = "22222222-2222-4222-8222-222222222222"
         self.config = {"group_id": "group", "thread_id": self.thread, "model": "gpt-6.2-sol",
@@ -28,7 +30,7 @@ class CourseAutoQueue(unittest.TestCase):
                         "resource_version_id": "version", "item_rank": 1}]}
         self.second_request = {"record_id": "second", "items": [{"queue_item_id": "other",
                                "resource_version_id": "second-version", "item_rank": 1}]}
-        self.group = {"requests": [self.request, self.second_request],
+        self.group = {"record_id": "group", "requests": [self.request, self.second_request],
                       "request_refs": [{"sha256": "request"}, {"sha256": "second"}]}
         registered = patch.object(queue, "bound_group", return_value=(self.group, {}))
         registered.start()
@@ -36,9 +38,11 @@ class CourseAutoQueue(unittest.TestCase):
         self.intake = {"record_type": "local_intake", "state": "matched", "producer": "codex-course",
                        "queue_item_id": "item", "resource_version_id": "version", "analysis_ready": True,
                        "download_complete": True, "download_receipt_ref": {"sha256": "receipt"},
+                       "source_folder": (self.source / "version" / self.project_name).relative_to(self.workspace).as_posix(),
                        "local_project_id": "project", "batch_id": "child", "files": [{"file": "lesson.mp4"}]}
         order = {"queue_item_id": "item", "resource_version_id": "version", "batch_id": "child"}
         self.row = {"status": queue.PENDING, "ready_at": "ready", "id": "project", "sequence": 4,
+                    "name": "version/" + self.project_name, "project_name": self.project_name,
                     "metadata": self.intake["files"], "v4_order": order}
         self.selection = {**self.row, "manifest": self.manifest.as_posix()}
         self.identity = {"request_id": "request", "queue_item_id": "item", "resource_version_id": "version",
@@ -58,14 +62,14 @@ class CourseAutoQueue(unittest.TestCase):
             return original(workspace, prefix, record_id, **kwargs)
 
         group_id = group_id or self.config["group_id"]
-        groups = {self.config["group_id"]: {"requests": [], "request_refs": []}, group_id: self.group}
-        binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest}
+        groups = {self.config["group_id"]: {"record_id": self.config["group_id"], "requests": [], "request_refs": []}, group_id: self.group}
+        binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest, "source": self.source.as_posix()}
         with (patch.object(queue, "read_record", side_effect=read),
               patch.object(queue, "bound_group", side_effect=lambda _, name: (groups[name], {})),
               patch.object(queue, "configured_group_ids", return_value=tuple(groups)),
               patch.object(queue, "batch_control_status", return_value={"paused": paused}),
               patch.object(queue, "read_bindings", return_value=("observed", [binding])),
-              patch.object(queue, "read_object", return_value={"projects": [self.row]})):
+              patch.object(queue, "read_object", return_value={"dispatch_layout": "unified_version_container", "source": self.source.as_posix(), "projects": [self.row]})):
             return queue.candidates(self.workspace, config or self.config)[0]
 
     def test_only_exact_complete_ready_item_while_partner_has_no_intake(self):
@@ -116,7 +120,7 @@ class CourseAutoQueue(unittest.TestCase):
         original_id = self.config["group_id"]
         exact = {key: self.config[key] for key in queue.CONSUMER_KEYS}
         plan = dict(self.group, analysis_plan={"reviews": ["frozen by the group"]}, analysis_consumer=exact)
-        records = {original_id: {"requests": [], "request_refs": []}, "new-batch": plan,
+        records = {original_id: {"record_id": self.config["group_id"], "requests": [], "request_refs": []}, "new-batch": plan,
                    "old-unrelated": self.group}
         real_reader = queue.read_record
 
@@ -129,13 +133,13 @@ class CourseAutoQueue(unittest.TestCase):
                 return self.intake, {"sha256": "intake"}
             return real_reader(workspace, prefix, record_id, **kwargs)
 
-        binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest}
+        binding = {"state": "observed", "layout": "unified_version_container", "manifest": self.manifest, "source": self.source.as_posix()}
         with (patch.object(queue, "read_record", side_effect=read),
               patch.object(queue, "group_paths", return_value=list(records)),
               patch.object(queue, "bound_group", side_effect=lambda _, name: (records[name], {})),
               patch.object(queue, "batch_control_status", return_value={"paused": False}),
               patch.object(queue, "read_bindings", return_value=("observed", [binding])),
-              patch.object(queue, "read_object", return_value={"projects": [self.row]})):
+              patch.object(queue, "read_object", return_value={"dispatch_layout": "unified_version_container", "source": self.source.as_posix(), "projects": [self.row]})):
             self.assertEqual(queue.configured_group_ids(self.workspace, self.config), (original_id, "new-batch"))
             pending, _ = queue.candidates(self.workspace, self.config)
             self.assertEqual(set(pending), {"item"})
@@ -363,7 +367,7 @@ class CourseAutoQueue(unittest.TestCase):
             self.assertEqual("queued", queue.enqueue(self.workspace, self.config, pending, self.selection))
 
         next_config = {**self.config, "group_id": "next-group"}
-        group = {"requests": [self.request, self.second_request]}
+        group = {"record_id": self.config["group_id"], "requests": [self.request, self.second_request], "request_refs": self.group["request_refs"]}
         with (patch.object(queue, "configuration", return_value=next_config),
               patch.object(queue, "bound_group", return_value=(group, {})),
               patch.object(queue, "send_queue") as send):
@@ -433,7 +437,7 @@ class CourseAutoQueue(unittest.TestCase):
             row.update(status=queue.ACTIVE, package=str(package), source_sha256="a" * 64,
                        last_changed=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
-        def write_product():
+        def write_product(timeout=None):
             work = package / ".course/work/资料/document"
             work.mkdir(parents=True)
             (work / "f000001-native-text.txt").write_text("原件正文", encoding="utf-8")

@@ -43,7 +43,7 @@ function harness(api, extra = {}) {
   const document = Object.assign(new EventTarget(), {hidden: false, getElementById: () => null});
   const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
-    location: {pathname: '/', search: ''}, history: {replaceState(){}}, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {},
+    location: {pathname: '/', search: '', origin:'http://127.0.0.1:8772'}, history: {replaceState(){}}, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {},
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
     ...extra,
   });
@@ -831,7 +831,7 @@ test('original group progress keeps each timed analysis receipt when the project
 
 const books = (overrides = {}) => ({
   sync_state: 'live', observed_at: '2026-12-01T11:00:00+08:00', display_only: false,
-  count: 1, page: 1,
+  count: 1, page: 1, page_size:32,
   items: [{title: '课程甲', project_id: 'local-course', analysis_state: 'queued',
     course_completion: {textbook: 'historical_readable'}, obsidian_href: 'obsidian://open?path=G%3A%2Fcourse'}],
   overviews: [{title: '课程总览', obsidian_href: 'obsidian://open?path=G%3A%2Foverview'}],
@@ -846,14 +846,14 @@ test('a dated cached textbook page remains visible without reader or priority ac
   const labels = texts(get('workspace-body'));
   assert.ok(labels.includes('课程甲'));
   assert.match(labels.join(' '), /上次核对/);
-  assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开/);
+  assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开|用 Obsidian 阅读/);
   assert.equal(priorityCalls, 0);
   assert.equal(view.projectPageAvailable(cached), false, 'operational pages must still reject cached observations');
 });
 
 test('a stale historical item preserves the title and disables the reader while the live formal item keeps it', async () => {
   const {get,view}=harness(async path => {
-    assert.equal(path,'/api/textbooks?page=1');
+    assert.equal(path,'/api/textbooks?page=1&page_size=32&order=analysis');
     return books({sync_state:'partial',history_observed_at:'2026-12-01T10:59:59+08:00',
       count:null,visible_count:2,items:[
         {...books().items[0],web_book_id:'a'.repeat(64)},
@@ -873,7 +873,7 @@ test('a first unavailable textbook read does not claim an empty library', async 
   await view.textbookPanel();
   const labels = texts(get('workspace-body'));
   assert.ok(labels.includes('教材记录暂不可读。'));
-  assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开/);
+  assert.doesNotMatch(labels.join(' '), /暂无可打开|在 Obsidian 打开|用 Obsidian 阅读/);
 });
 
 test('network refresh failure preserves last textbooks as read-only until recovery', async () => {
@@ -883,18 +883,18 @@ test('network refresh failure preserves last textbooks as read-only until recove
     return books({items: [{...books().items[0], title: phase === 'recovered' ? '课程乙' : '课程甲'}]});
   });
   await view.textbookPanel();
-  assert.ok(texts(get('workspace-body')).includes('在 Obsidian 打开教材'));
+  assert.ok(texts(get('workspace-body')).includes('用 Obsidian 阅读'));
   phase = 'failed';
   await view.textbookPanel();
   let labels = texts(get('workspace-body'));
   assert.ok(labels.includes('课程甲'));
   assert.match(labels.join(' '), /上次核对/);
-  assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开/);
+  assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开|用 Obsidian 阅读/);
   phase = 'recovered';
   await view.textbookPanel();
   labels = texts(get('workspace-body'));
   assert.ok(labels.includes('课程乙'));
-  assert.ok(labels.includes('在 Obsidian 打开教材'));
+  assert.ok(labels.includes('用 Obsidian 阅读'));
   assert.doesNotMatch(labels.join(' '), /上次核对|课程甲/);
 });
 
@@ -915,8 +915,8 @@ test('an explicitly verified empty library replaces an older cached page', async
 test('pagination failure and recovery update the overview and every action with the visible page', async () => {
   let failNext = true;
   const {get, view} = harness(async path => {
-    if(path.endsWith('page=2')&&failNext)throw new Error('offline');
-    return books({count: 17, page: path.endsWith('page=2') ? 2 : 1,
+    if(new URL(path,'http://local').searchParams.get('page')==='2'&&failNext)throw new Error('offline');
+    return books({count: 33, page: new URL(path,'http://local').searchParams.get('page')==='2' ? 2 : 1,
       overviews: [{title: '课程总览', obsidian_href: 'obsidian://open?path=G%3A%2F'+(failNext?'old':'current')}]});
   });
   await view.textbookPanel();
@@ -926,12 +926,30 @@ test('pagination failure and recovery update the overview and every action with 
   let labels = texts(body);
   assert.ok(labels.includes('课程甲'));
   assert.match(labels.join(' '), /上次核对/);
-  assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开/);
+  assert.doesNotMatch(labels.join(' '), /在 Obsidian 打开|用 Obsidian 阅读/);
   failNext = false;
   await flatten(body).find(node => node.textContent === '重试').handlers.click();
   await new Promise(resolve => setImmediate(resolve));
   labels = texts(body);
   assert.ok(labels.includes('在 Obsidian 打开总览'));
-  assert.ok(labels.includes('在 Obsidian 打开教材'));
+  assert.ok(labels.includes('用 Obsidian 阅读'));
   assert.doesNotMatch(labels.join(' '), /上次核对/);
+});
+
+test('group shows verified work in progress and preserves repair, interruption and delivery states', () => {
+  const {view} = harness();
+  const item = {title: '课程甲', state: 'received', processing_round_status: 'in_progress',
+    analysis_offer: {state: 'first_artifact'}};
+  const projectLabels = changes => texts(view.renderAcquisitionGroup({
+    state: 'projects_received', processing_round_status: 'in_progress', items: [{...item, ...changes}],
+    transferred_count: 1, received_count: 1, delivered_count: 0,
+  }));
+  const active = projectLabels({});
+  assert.ok(active.includes('分析中'));
+  assert.ok(!active.includes('需要修复'));
+  assert.ok(projectLabels({analysis_offer: {state: 'claimed'}}).includes('已领取'));
+  assert.ok(projectLabels({analysis_offer: {...item.analysis_offer, work_failed_at: '2026-12-09T05:05:00+08:00'}})
+    .includes('分析中断，等待核对'));
+  assert.ok(projectLabels({processing_round_status: 'repair_required'}).includes('需要修复'));
+  assert.ok(projectLabels({processing_round_status: 'finished', outcome_type: 'complete_textbook'}).includes('完整教材'));
 });

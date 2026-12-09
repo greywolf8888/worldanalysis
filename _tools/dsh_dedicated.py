@@ -61,7 +61,8 @@ DOWNLOAD_RUNNER_SAMPLE = b'Worldanalysis dedicated download runner\n'
 DOWNLOAD_FIXTURE_URL = 'http://127.0.0.1:8782/'
 CLOUD_DESTINATION_READBACK = 'dedicated_cloud_destination_readback'
 READBACK_KINDS = frozenset({'dedicated_local_readback', 'dedicated_transfer_readback',
-                            'dedicated_download_runner_readback', CLOUD_DESTINATION_READBACK})
+                            'dedicated_download_runner_readback', CLOUD_DESTINATION_READBACK,
+                            'dedicated_storage_readback'})
 
 
 def exact(path):
@@ -712,7 +713,7 @@ def receipt_path_matches(value, location):
 
 
 def new_readback_task(kind, transfer_request_id=None, *, windows_download_client=False):
-    if kind not in READBACK_KINDS or kind == CLOUD_DESTINATION_READBACK:
+    if kind not in READBACK_KINDS or kind in {CLOUD_DESTINATION_READBACK, 'dedicated_storage_readback'}:
         raise ValueError('仅支持专用 DSH 只读交接任务')
     inputs = {'kind': kind}
     if windows_download_client:
@@ -1356,9 +1357,11 @@ def saved_download_browser_matches(proof, scope, *, client_account=True):
         return (isinstance(browser_account, str) and re.fullmatch(r'[a-f0-9]{64}', browser_account) is not None
                 and identity.get('client_account_sha256') == browser_account)
     if basis == 'official_private_target_object_match':
+        from cloud_destination_readback import is_private_cloud_destination
+
         root_id = scope.get('target_root_id')
         target = scope.get('target')
-        return (isinstance(root_id, str) and root_id.isdigit() and isinstance(target, str) and target.startswith('/apps/')
+        return (isinstance(root_id, str) and root_id.isdigit() and is_private_cloud_destination(target)
                 and identity.get('web_target_root_id') == identity.get('client_target_root_id') == root_id
                 and identity.get('web_target_parent') == identity.get('client_target_parent') == target)
     return False
@@ -2698,7 +2701,9 @@ def main(argv=None):
     folder_space.add_argument('task_id')
     commands.add_parser('probe-official-download-client', help='只核对本机打开的官方百度网盘客户端')
     focus_download = commands.add_parser('focus-official-download-client', help='在当前桌面切换到经过签名核对的下载客户端')
-    focus_download.add_argument('--owned-window', type=int, help='当前验签客户端实际拥有的对话框')
+    focus_kind = focus_download.add_mutually_exclusive_group()
+    focus_kind.add_argument('--owned-window', type=int, help='当前验签客户端实际拥有的下载对话框')
+    focus_kind.add_argument('--settings-window', type=int, help='已确认出自同一签名客户端的实际设置窗口')
     commands.add_parser('probe-official-browser-handoff', help='只核对官方网页转客户端的本机注册处理器')
     observe_folder = commands.add_parser('observe-download-folder', help='读取原尝试对应的本机官方客户端传输行')
     observe_folder.add_argument('task_id')
@@ -2770,7 +2775,7 @@ def main(argv=None):
             record = windows_client()
         elif args.action == 'focus-official-download-client':
             from dsh_baidu_web_handoff import focus_official_download_client
-            record = focus_official_download_client(owned_window=args.owned_window)
+            record = focus_official_download_client(owned_window=args.owned_window, settings_window=args.settings_window)
         elif args.action == 'probe-official-browser-handoff':
             from dsh_baidu_web_handoff import registered_baidu_browser_handoff
             record = registered_baidu_browser_handoff()

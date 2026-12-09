@@ -13,7 +13,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from threading import Event, RLock, Thread
+from threading import Event, Lock, RLock, Thread
+from time import monotonic
 from time import perf_counter
 from urllib.parse import parse_qs, urlsplit
 from catalog_model import CATEGORIES, FILES, STATUS, ROOT, catalog_input_stamp, compact, digest, now, open_index
@@ -24,6 +25,7 @@ from catalog_progress import CatalogProgress, transfer_fields
 from operator_status import latest_batch, review_progress
 from confirm_gate import readiness
 from course_followups import related_followups
+from collect_public import collector_lock
 from analysis_priority import AnalysisPriority, AnalysisPriorityError
 from member_queue import MAX_LIMIT, DEFAULT_NON_PROJECTS, DEFAULT_OBSERVATIONS, build_worklist, read_backfill, read_non_projects, read_observations
 from share_locations import MAX_BROWSER_IMPORT_BYTES, import_browser_share_locations, protected_owner_exports
@@ -35,7 +37,8 @@ from catalog_topics import valid_browse_topic
 from intro_inputs import intro_revision
 from catalog_model import SEMANTIC_DB
 from workspace_paths import BASE
-from transfer_requests import (DECISIONS, DESKTOP_ACTIONS, MAX_BATCH, ORDER_MODES, READBACK_ACTIONS, REQUEST_ID, REQUESTS,
+from transfer_requests import (DECISIONS, DESKTOP_ACTIONS, MAX_BATCH, MAX_LOCAL_INTAKE_BYTES, ORDER_MODES,
+                               READBACK_ACTIONS, REQUEST_ID, REQUESTS,
                                SCOPE_ID, SOURCE_FIELDS,
                                batch_control_status, change_batch_control,
                                current_scope, delivery_helper, desktop_paused, desktop_status, desktop_step, download_status,
@@ -345,7 +348,8 @@ class Draft:
             return done
         item = request['items'][rank - 1]
         item_id = item['queue_item_id']
-        intake, _ = read_record(workspace, '_exchange/codex/intake/', item_id, missing=True)
+        intake, _ = read_record(workspace, '_exchange/codex/intake/', item_id, missing=True,
+                                max_bytes=MAX_LOCAL_INTAKE_BYTES)
         if (intake and intake.get('record_type') == 'local_intake' and intake.get('producer') == 'codex-course'
                 and intake.get('state') == 'matched' and intake.get('record_id') == intake.get('queue_item_id') == item_id
                 and intake.get('batch_id') == child and intake.get('resource_version_id') == item['resource_version_id']
@@ -356,10 +360,11 @@ class Draft:
 
 
 class LiveSnapshot:
-    """Accept an atomic local public checkpoint on demand; no polling thread or I/O to any website."""
+    """Serve an accepted view; the existing coordinator refreshes changed local inputs."""
     def __init__(self, library, draft, local, watch=None, catalog_db=None):
         self.catalog_db=catalog_db
         self.watch=(watch,) if isinstance(watch,Path) else tuple(watch or ());self.lock=RLock();self.current=(library,draft,local)
+        self.refresh_guard=Lock()
         self.last_attempt=self.version() if self.watch else None;self.pending=False
         if self.watch and hasattr(library, 'catalog_inputs_stamp') and (
             library.catalog_inputs_stamp != catalog_input_stamp()
@@ -424,21 +429,38 @@ class LiveSnapshot:
         with self.lock:
             if not self.watch:return (*self.current,False)
             try:
-                key=self.version()
-                if key!=self.last_attempt:
-                    self.pending=True
-                    cur,draft,local=self.current
-                    lib=open_index()
-                    if self.version()!=key:raise ValueError('checkpoint moved')
-                    public_changed=lib.snapshot_id!=cur.snapshot_id
-                    operations_changed=getattr(lib,'operations_snapshot_id',lib.snapshot_id)!=getattr(cur,'operations_snapshot_id',cur.snapshot_id)
-                    if public_changed or lib.share_locations!=cur.share_locations:
-                        self.current=(lib,Draft(draft.path,lib),LocalProjection(lib) if operations_changed else local)
-                        self.resource_cache.clear()
-                    self.last_attempt=key
-                    self.pending=False
+                self.pending=self.version()!=self.last_attempt
             except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):self.pending=True
             return (*self.current,self.pending)
+
+    def refresh(self):
+        if not self.watch or not self.refresh_guard.acquire(blocking=False):return
+        try:
+            key=self.version()
+            with self.lock:
+                if key==self.last_attempt:return
+                self.pending=True
+                cur,draft,local=self.current
+            # A bulk producer owns this existing lock. Keep serving the last accepted view until it commits.
+            for source in self.watch:
+                if source.name == 'codex-public.json':
+                    with collector_lock(source):
+                        pass
+            lib=open_index()
+            if self.version()!=key:raise ValueError('checkpoint moved')
+            public_changed=lib.snapshot_id!=cur.snapshot_id
+            operations_changed=getattr(lib,'operations_snapshot_id',lib.snapshot_id)!=getattr(cur,'operations_snapshot_id',cur.snapshot_id)
+            replacement=(lib,Draft(draft.path,lib),LocalProjection(lib) if operations_changed else local)
+            with self.lock:
+                if self.current[0] is not cur or self.version()!=key:raise ValueError('checkpoint moved')
+                if public_changed or lib.share_locations!=cur.share_locations:
+                    self.current=replacement
+                    self.resource_cache.clear()
+                self.last_attempt=key
+                self.pending=False
+        except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):
+            with self.lock:self.pending=True
+        finally:self.refresh_guard.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -674,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return submit_analysis_batch(workspace, reviews, lib.snapshot_id, confirmed_destination=frozen,
                                          draft_tail=window['draft_tail'], draft_order_sha256=order,
-                                         analysis_consumer=consumer)
+                                         analysis_consumer=consumer, website_submission=True)
         except ValueError as error:
             raise RequestError(422, str(error)) from None
 
@@ -992,7 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, body, mime)
             if p in ('/api/local-projects', '/api/textbooks'):
                 books = p == '/api/textbooks'
-                names = {'page', 'q', 'scope', 'topic'} if books else {'page'}
+                names = {'page', 'q', 'scope', 'topic', 'order', 'page_size'} if books else {'page'}
                 try:
                     pr = parse_qs(u.query, keep_blank_values=True, max_num_fields=len(names))
                 except ValueError as error:
@@ -1004,10 +1026,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not books:
                     return self.send(200, local.local_rows(page))
                 q, scope, topic = (fields.get(name, '') for name in ('q', 'scope', 'topic'))
+                order, page_size = fields.get('order', 'analysis'), fields.get('page_size', '16')
                 if (len(q) > 250 or '\x00' in q or scope and scope not in TEXTBOOK_SCOPE.values()
-                        or topic and topic not in TEXTBOOK_TOPIC.values()):
+                        or topic and topic not in TEXTBOOK_TOPIC.values()
+                        or order not in ('analysis', 'production', 'name') or page_size not in ('16', '32', '64')):
                     raise RequestError(400, '教材筛选条件无效')
-                return self.send(200, local.textbooks(page, q=q, scope=scope, topic=topic))
+                return self.send(200, local.textbooks(page, q=q, scope=scope, topic=topic,
+                                                      order=order, page_size=int(page_size)))
             if p=='/api/preconfirmation' and u.query=='view=analysis':
                 return self.send(200, self.analysis_batch_preview(lib, draft, local, pending))
             if p=='/api/preconfirmation' and not u.query:
@@ -1396,7 +1421,8 @@ class LocalServer(ThreadingHTTPServer):
             child = status.get('active_task_id')
             if rank and child:
                 item = request['items'][rank-1]['queue_item_id']
-                intake, _ = read_record(workspace, '_exchange/codex/intake/', item, missing=True)
+                intake, _ = read_record(workspace, '_exchange/codex/intake/', item, missing=True,
+                                        max_bytes=MAX_LOCAL_INTAKE_BYTES)
                 if not intake or intake.get('download_complete') is not True:
                     if download_status(workspace, child).get('state') == 'verified':
                         return self.refresh_course_intake()
@@ -1454,6 +1480,16 @@ class LocalServer(ThreadingHTTPServer):
     def run_transfer_dispatch(self, stop):
         while not stop.is_set():
             try:
+                self.snapshot.refresh()
+                # Capacity sampling shares this existing coordinator, independent of AI availability.
+                if monotonic() - getattr(self, 'storage_sample_at', -float('inf')) >= 60:
+                    storage_tool = self.path_workspace / '_tools/workspace_storage.py'
+                    if storage_tool.is_file():
+                        if not hasattr(self, 'storage_sampler'):
+                            from runpy import run_path
+                            self.storage_sampler = run_path(str(storage_tool))['sample_pressure']
+                        self.storage_sampler(self.path_workspace)
+                    self.storage_sample_at = monotonic()
                 self.recover_transfer_dispatch()
             except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
                 # No side effect is inferred from a failed tick. The next tick reads the persisted attempt first.

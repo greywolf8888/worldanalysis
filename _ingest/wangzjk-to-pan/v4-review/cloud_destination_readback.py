@@ -13,6 +13,7 @@ KIND = 'dedicated_cloud_destination_readback'
 PREFIX = 'dsh-cloud-destination-'
 SESSION = re.compile(r'session-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z')
 BINDING = Path('.runtime/dsh-worldanalysis/desktop-session-readback.json')
+DEDICATED_ROOT = '/Worldanalysis'
 
 
 def normalize_cloud_destination(path, *, private=False):
@@ -22,12 +23,27 @@ def normalize_cloud_destination(path, *, private=False):
                    for part in path[1:].split('/'))):
         raise ValueError('网盘收件目录需填写完整且唯一的实际路径')
     if private:
-        if not path.startswith('/apps/'):
-            raise ValueError('整目录转存和下载只支持网盘「应用」下的私有收件目录，请填写 /apps/ 开头的完整路径')
+        if path != DEDICATED_ROOT and not path.startswith('/apps/'):
+            raise ValueError('请选择网盘根目录中的 /Worldanalysis，或网盘「应用」内的收件目录。')
         if (len(path.encode('utf-16-le')) > 1536 or any(category(char) in ('Cc', 'Cf') for char in path)
-                or any(len(part.encode('utf-16-le')) > 512 for part in path[6:].split('/'))):
+                or any(len(part.encode('utf-16-le')) > 512 for part in path[1:].split('/'))):
             raise ValueError('网盘收件目录含不可见字符或名称过长')
     return path
+
+
+def is_private_cloud_destination(path):
+    try:
+        normalize_cloud_destination(path, private=True)
+    except ValueError:
+        return False
+    return True
+
+
+def validate_new_cloud_destination(path):
+    target = normalize_cloud_destination(path, private=True)
+    if target != DEDICATED_ROOT and len(target.removeprefix('/apps/').split('/')) > 2:
+        raise ValueError('请在网盘「应用」下选择最多两层的接收目录，给项目母文件夹留一层。')
+    return target
 
 
 def registered_session(workspace):

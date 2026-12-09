@@ -19,7 +19,7 @@ if MODULE_DIRECTORY not in sys.path:
     sys.path.insert(0, MODULE_DIRECTORY)
 
 from cloud_destination_readback import (dispatch_cloud_check, inspect_cloud_destinations, normalize_cloud_destination,
-                                         prepare_cloud_check, public_view)
+                                         prepare_cloud_check, public_view, validate_new_cloud_destination)
 
 
 BASE = Path(__file__).absolute().parents[3]
@@ -131,6 +131,34 @@ def inspect_path(path, kind):
             raise ValueError("配置文件不是普通文件")
         parent = item if directory else parent
     return "observed", parent
+
+
+class FileObservation:
+    """Share parent checks inside one read-only observation, then recheck their identities."""
+
+    def __init__(self):
+        self.parents = {}
+
+    @staticmethod
+    def directory_identity(info):
+        reparse = getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+        if reparse or not stat.S_ISDIR(info.st_mode):
+            raise ValueError('路径经过链接、重解析点或非目录')
+        return info.st_dev, info.st_ino, info.st_mode
+
+    def file(self, path):
+        for parent in reversed(path.parents):
+            if parent not in self.parents:
+                self.parents[parent] = self.directory_identity(parent.lstat())
+        info = path.lstat()
+        reparse = getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+        if reparse or not stat.S_ISREG(info.st_mode):
+            raise ValueError('实收文件是链接、重解析点或非普通文件')
+        return info
+
+    def unchanged(self):
+        return all(self.directory_identity(path.lstat()) == expected
+                   for path, expected in self.parents.items())
 
 
 def observed(workspace, value, kind):
@@ -616,7 +644,7 @@ def _preflight(proposal, workspace, current, config, minimum_free_bytes, *, unif
                                            unified_intake_rebind=unified_intake_rebind)
             if row["key"] in proposal] if combined else []
     if CLOUD_ROLE in proposal:
-        target = normalize_cloud_destination(proposal[CLOUD_ROLE], private=True)
+        target = validate_new_cloud_destination(proposal[CLOUD_ROLE])
         cloud = public_view(inspect_cloud_destinations(workspace, {target})[target])
         rows.append({"key": CLOUD_ROLE, "label": CLOUD_LABEL, "kind": "cloud", "free_bytes": None, **cloud})
     identity = {"revision": current["revision"], "paths": {row["key"]: row["path"] for row in rows},
@@ -690,6 +718,7 @@ def _switch_version(workspace, revision, action, version_id=None):
             version = config["versions"].get(version_id)
         target_cloud = configured_cloud_root(config, version_id)
         if action == "activate" and target_cloud != configured_cloud_root(config, active):
+            validate_new_cloud_destination(target_cloud)
             if inspect_cloud_destinations(workspace, {target_cloud})[target_cloud]["state"] != "verified":
                 raise ValueError("请先由专用 DSH 只读核实拟用网盘目录。")
         if version is not None:
@@ -775,7 +804,7 @@ def save_relocated_version(source_workspace, *, migration_id, workspace=BASE):
 def verify_cloud_destination(*, path, revision, workspace=BASE):
     """Check or request a read-only check, leaving all configured destinations unchanged."""
     workspace = Path(workspace).absolute()
-    target = normalize_cloud_destination(path, private=True)
+    target = validate_new_cloud_destination(path)
     with path_config_lock(workspace):
         current = snapshot(workspace)
         require_revision(current, revision)
@@ -791,6 +820,30 @@ def verify_cloud_destination(*, path, revision, workspace=BASE):
     return {**result, "cloud_verification": verified}
 
 
+def initialize_cloud_destination(*, path, revision, workspace=BASE):
+    """Set the first explicit default without changing existing local path versions."""
+    workspace = Path(workspace).absolute()
+    target = validate_new_cloud_destination(path)
+    with path_config_lock(workspace):
+        config = read_path_config(workspace)
+        current = _snapshot(workspace, config)
+        require_revision(current, revision)
+        if CLOUD_ROLE in config or any(CLOUD_ROLE in version for version in config["versions"].values()):
+            if configured_cloud_root(config, active_versions(config)[0]) == target:
+                return current
+            raise ValueError("网盘默认目录已经设置，请通过保存位置版本切换。")
+        observed = inspect_cloud_destinations(workspace, {target})[target]
+        if observed["state"] != "verified" or not observed.get("task_id"):
+            raise ValueError("请先由专用 DSH 核实本次网盘目录。")
+        config[CLOUD_ROLE] = target
+        config["cloud_initialization"] = {"previous_default": CLOUD_DESTINATION,
+                                          "observed_at": observed["observed_at"],
+                                          "readback_task_id": observed["task_id"]}
+        result = with_path_config(workspace, current, config)
+        write_path_config(workspace, config)
+        return result
+
+
 def main(argv=None):
     parser = ArgumentParser(description="核对 Worldanalysis 保存位置，或恢复上一套路径设置")
     modes = parser.add_mutually_exclusive_group()
@@ -799,6 +852,7 @@ def main(argv=None):
     modes.add_argument("--bindings", action="store_true", help="读取新任务当前可用的保存位置")
     modes.add_argument("--target", choices=PROPOSAL_ROLES, help="读取该任务可直接使用的位置")
     modes.add_argument("--rollback", action="store_true", help="按当前核对版本恢复上一套路径设置")
+    modes.add_argument("--initialize-cloud", metavar="网盘目录", help="设置首次已核实的默认网盘目录")
     modes.add_argument("--relocate-from", type=Path, help="只读核对原项目根到当前项目根的未来位置迁移")
     parser.add_argument("--save-relocation", help="匹配迁移预检后保存为待启用的位置版本")
     parser.add_argument("--revision", help="当前路径登记的核对版本")
@@ -824,6 +878,10 @@ def main(argv=None):
             if len(proposal) != len(args.propose):
                 raise ValueError("同一用途只能提议一个目录")
             result = preflight(proposal, revision=args.revision, minimum_free_bytes=args.min_free_bytes)
+        elif args.initialize_cloud:
+            if not args.revision or args.min_free_bytes is not None:
+                raise ValueError("请先读取设置，再用当前核对版本初始化网盘目录")
+            result = initialize_cloud_destination(path=args.initialize_cloud, revision=args.revision)
         elif args.rollback:
             if not args.revision or args.min_free_bytes is not None:
                 raise ValueError("请先读取设置，再用当前核对版本恢复")
