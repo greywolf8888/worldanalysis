@@ -1,6 +1,6 @@
 """Install the reviewed edition at the reader's existing Obsidian entry."""
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 from urllib.parse import quote, unquote
@@ -374,7 +374,18 @@ def automated_observation(project, publication, state, render_file):
     relative = f"{target.name}/{entry.relative_to(target).as_posix()}"
     sections = tuple(chapters(reading_body(project, publication, state)))
     files = image_outputs(publication)
-    rendered_images = {f"{ENTRY.parent.as_posix()}/原图/{item['name']}" for item in view["images"]}
+    rendered_images = set()
+    for item in view["images"]:
+        # Old flat receipts remain readable; new receipts must identify the actual resource path.
+        image_path = item.get("path") if "path" in item else f"{ENTRY.parent.as_posix()}/原图/{item['name']}"
+        if not isinstance(image_path, str):
+            raise ValueError("渲染配图缺少可核对的实际路径")
+        parsed = PurePosixPath(image_path)
+        if (parsed.is_absolute() or parsed.as_posix() != image_path or "\\" in image_path
+                or ".." in parsed.parts or parsed.parts[:2] != ("课件", "原图")
+                or parsed.name != item.get("name")):
+            raise ValueError("渲染配图的实际路径不属于当前教材原图")
+        rendered_images.add(image_path)
     if (view["file"] != relative or not view.get("reopened")
             or not sections or any(section not in view["sections"] for section in sections)
             or not files.issubset(rendered_images)):

@@ -6,6 +6,23 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { setTimeout: delay } = require("node:timers/promises");
 
+function resourceImagePath(resource, vault, course) {
+  try {
+    const uri = new URL(resource);
+    if (!["app:", "file:"].includes(uri.protocol)) return null;
+    let source = decodeURIComponent(uri.pathname).replaceAll("\\", "/");
+    const base = vault.replaceAll("\\", "/").replace(/\/$/, "");
+    if (/^\/[a-z]:\//i.test(source)) source = source.slice(1);
+    const same = value => /^[a-z]:\//i.test(base) ? value.toLowerCase() : value;
+    if (!same(source).startsWith(same(base + "/"))) return null;
+    const relative = source.slice(base.length + 1);
+    if (!same(relative).startsWith(same(course + "/"))) return null;
+    const result = relative.slice(course.length + 1);
+    if (result.split("/").some(part => !part || part === "." || part === "..")) return null;
+    return result;
+  } catch { return null; }
+}
+
 function linkedFilename(href) {
   const filename = decodeURIComponent(href.split("#", 1)[0]);
   return /\.md$/i.test(filename) ? filename : decodeURIComponent(href);
@@ -344,7 +361,8 @@ async function main(){
           await wait(100);
         }
         if(!renderedTitle())throw Error("reading view did not render: "+target.path);
-        const seen=new Map(), sections=new Set(), urls=new Set(), closedAppendices=new Set(), visibleCitations=new Set();
+        const seen=new Map(), seenNames=new Set(), sections=new Set(), urls=new Set(), closedAppendices=new Set(), visibleCitations=new Set();
+        const resourceImagePath=${resourceImagePath.toString()};
         const tables=new Set();
         let literalMatches=false;
         const appendices=${JSON.stringify(cases?.get(file).appendices || [])};
@@ -393,7 +411,9 @@ async function main(){
             const src=i.getAttribute("src")||"";
             if(i.complete && i.naturalWidth>0){
               const name=decodeURIComponent(src.split("?")[0].split("/").pop());
-              seen.set(name,{width:i.naturalWidth,height:i.naturalHeight,fit:i.getBoundingClientRect().width<=view.clientWidth});
+              const imagePath=resourceImagePath(src,${JSON.stringify(vault)},target.path.split("/")[0]);
+              seenNames.add(name);
+              seen.set(imagePath||src,{name,path:imagePath,width:i.naturalWidth,height:i.naturalHeight,fit:i.getBoundingClientRect().width<=view.clientWidth});
             }
           }
           for(const h of view.querySelectorAll("h2")){
@@ -429,13 +449,13 @@ async function main(){
           const atBottom=view.scrollTop+view.clientHeight>=height-3;
           const sawEnding=expectedSections.every(section=>sections.has(section)) &&
             appendices.every(appendix=>closedAppendices.has(appendix)) &&
-            expectedImages.every(name=>seen.has(name)) &&
+            expectedImages.every(name=>seenNames.has(name)) &&
             (!companion || (tables.size>=companion.tables && (companion.literal===null || literalMatches)));
           // Obsidian can briefly report a smaller document before the next chunks are mounted.
           bottomRepeats=atBottom ? bottomRepeats+1 : 0;
           if(atBottom && sawEnding && bottomRepeats>=2){reachedBottom=true;break;}
           if(bottomRepeats>=4 && !sawEnding && repeats<2){
-            pastMissing.push(expectedImages.filter(name=>!seen.has(name)).length);
+            pastMissing.push(expectedImages.filter(name=>!seenNames.has(name)).length);
             repeats++; bottomRepeats=0; pos=0; view.scrollTop=0; await wait(400); continue;
           }
           if(bottomRepeats>=20)break;
@@ -458,7 +478,7 @@ async function main(){
         });
         return {file:target.path,mode:leaf.view.getMode(),title,expanded,reopened:${installed || companion || Boolean(published)},reachedBottom,repeats,pastMissing,
           sections:[...sections],closedAppendices:[...closedAppendices],
-          images:[...seen].map(([name,size])=>({name,...size})),
+          images:[...seen.values()],
           internal, formula, code, table, rawLinks:urls.size,
           ...(companion ? {renderedTables:tables.size,literalMatches:companion.literal===null ? null : literalMatches} : {}),
           missingRawLinks:[...expectedUrls].filter(url=>!urls.has(url)),visibleCitations:[...visibleCitations],
@@ -508,5 +528,5 @@ async function main(){
     }
   }
 }
-module.exports = {readerWorkingDirectory, cleanupReaderTemp};
+module.exports = {readerWorkingDirectory, cleanupReaderTemp, resourceImagePath};
 if (require.main === module) main().catch(e=>{console.error(e.message);process.exitCode=1;});

@@ -184,7 +184,13 @@ function preservationStatus(preservation,cleanup){
    if(facts.children.length)detail.append(facts);
    if(Array.isArray(item.retained)&&item.retained.length){
     const kept=el('ul',null,'round-gaps');
-    for(const location of item.retained)if(typeof location==='string')kept.append(el('li',location));
+    const places=new Set();
+    for(const location of item.retained)if(typeof location==='string'){
+     const path=location.replaceAll('\\','/');
+     const internal=path.split('/').some(part=>part==='.runtime'||part==='.course-dispatch');
+     places.add(internal?(path.endsWith('/原始资料')?'原片与配套资料保留库':'资料保留库'):location);
+    }
+    for(const place of places)kept.append(el('li',place));
     if(kept.children.length)detail.append(el('p','保留的位置','status-note'),kept);
    }
    section.append(detail);

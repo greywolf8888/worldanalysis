@@ -185,6 +185,363 @@ def peak_budget(available_bytes, components, *, reserve_bytes=0):
             'state': 'unknown' if unknown else 'ready' if available_bytes >= required else 'insufficient'}
 
 
+@contextmanager
+def sealed_video(spec):
+    """Keep verified bytes read-only while permitting our own alias renames."""
+    if os.name != 'nt':
+        raise ValueError('Windows file identities are required')
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = create(spec['path'], 0x80000000, 0x1 | 0x4, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, 'rb') as stream:
+        stat = os.fstat(stream.fileno())
+        actual = (str(stat.st_dev), str(stat.st_ino), stat.st_size, stat.st_mtime_ns, stat.st_nlink)
+        expected = tuple(spec[k] for k in ('volume_id', 'file_id', 'bytes', 'mtime_ns', 'hardlinks'))
+        if actual != expected or hashlib.file_digest(stream, 'sha256').hexdigest() != spec['sha256']:
+            raise ValueError('The retained video identity or bytes changed')
+        yield
+
+
+def alias_dependencies(workspace, plan_path, review_path):
+    """Validate the named, exact closed-isolation scope before any mutation."""
+    def inside(value):
+        path = Path(value)
+        if not path.is_absolute() or not path.is_relative_to(workspace) or path.resolve(strict=True) != path:
+            raise ValueError('All paths must be actual workspace paths')
+        return path
+
+    def bound(ref):
+        path = inside(ref['path'])
+        if path.stat().st_size > 4_000_000 or hashlib.sha256(path.read_bytes()).hexdigest() != ref['sha256']:
+            raise ValueError('A frozen dependency changed')
+        return json.loads(path.read_text('utf-8-sig'))
+
+    plan_file = inside(plan_path)
+    if plan_file.stat().st_size > 4_000_000:
+        raise ValueError('Plan exceeds the bounded input limit')
+    plan_raw = plan_file.read_bytes()
+    plan = json.loads(plan_raw)
+    digest = hashlib.sha256(plan_raw).hexdigest()
+    review_file = inside(review_path)
+    if review_file.stat().st_size > 1_000_000:
+        raise ValueError('Review exceeds the bounded input limit')
+    review_raw = review_file.read_bytes()
+    review = json.loads(review_raw)
+    roles = json.loads((workspace / '整理结果/生产控制/上线状态.json').read_text('utf-8-sig'))
+    who = review.get('reviewer', {})
+    if (not isinstance(roles.get('test_thread'), str) or not roles['test_thread'].strip()
+            or not isinstance(roles.get('analysis_thread'), str) or not roles['analysis_thread'].strip()
+            or roles['test_thread'] == roles['analysis_thread']
+            or review.get('kind') != 'exact_inactive_source_aliases_review' or review.get('decision') != '通过'
+            or who.get('role') != '测试agent' or who.get('thread_id') != roles['test_thread']
+            or not datetime.fromisoformat(who.get('reviewed_at', '')).tzinfo
+            or review.get('approved_plan_sha256') != digest
+            or review.get('executor_sha256') != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            or review.get('preserve_all_paths_and_bytes') is not True
+            or review.get('no_active_writes_or_physical_independence_required') is not True):
+        raise ValueError('Named independent code, scope and dependency review required')
+    author = bound(review['author_dependency'])
+    if (author.get('metadata_candidates', {}).get('sha256') != digest
+            or author.get('this_chat_has_active_write', author.get(f"this_chat_has_active_{plan['sequence']}_write")) is not False
+            or author.get('requires_independent_physical_allocation_for_current_author_task') is not False):
+        raise ValueError('The owning analysis task must close its old isolation dependency')
+    old, current = (bound(plan[k]) for k in ('old_isolation_intake', 'current_formal_intake'))
+    if old != current:
+        raise ValueError('The old and retained intakes differ')
+    originals = {row['file']: row for row in current['sources']}
+    roots = [inside(root) for root in plan['allowed_inactive_roots']]
+    for root in roots:
+        parts = root.relative_to(workspace).parts
+        if (root.name != '原始资料' or not (parts[0] in ('_qa', '_temp')
+                or parts[0] == '.runtime' and len(parts) > 1 and parts[1].startswith('repair-'))):
+            raise ValueError('Only named closed test or repair material roots are eligible')
+    files = plan['files']
+    seen, allocations, keepers = set(), set(), set()
+    if not files or len(files) > 1000 or len(roots) != len(set(roots)):
+        raise ValueError('Invalid bounded alias plan')
+    for row in files:
+        relative = Path(row['name'])
+        expected = originals[row['name']]
+        keeper = inside(row['keeper']['path'])
+        aliases = [inside(path) for path in row['all_candidate_aliases']]
+        candidate = row['candidate_allocation']
+        physical = candidate['volume_id'], candidate['file_id']
+        kept = row['keeper']['volume_id'], row['keeper']['file_id']
+        if (relative.is_absolute() or '..' in relative.parts or relative.suffix.lower() != '.mp4'
+                or expected['sha256'] != row['expected_sha256'] or expected['bytes'] != candidate['bytes']
+                or row['keeper']['bytes'] != candidate['bytes']
+                or not keeper.is_relative_to(workspace / '整理结果/课程教材')
+                or keeper != Path(plan['current_formal_intake']['path']).parents[2] / '原始资料' / relative
+                or keeper in aliases or kept == physical or kept[0] != physical[0]
+                or physical in allocations or kept in keepers
+                or not aliases or len(aliases) != candidate['hardlinks']
+                or len(set(aliases)) != len(aliases) or any(path in seen for path in aliases)
+                or type(candidate.get('allocated_bytes')) is not int or candidate['allocated_bytes'] < 0
+                or any(path not in [root / relative for root in roots] for path in aliases)):
+            raise ValueError('Alias, type, allocation or source identity is outside the approved scope')
+        seen.update(aliases)
+        allocations.add(physical)
+        keepers.add(kept)
+    readers = review.get('required_readers')
+    if not isinstance(readers, list) or not readers:
+        raise ValueError('Exact old reading entries must be included in the named scope')
+    for reader in readers:
+        course = inside(reader['course'])
+        note = Path(reader['note'])
+        if (course not in [root.parent for root in roots] or note.parent != Path('课件')
+                or note.suffix != '.md' or hashlib.sha256(inside(course / note).read_bytes()).hexdigest() != reader['body_sha256']
+                or type(reader['images']) is not int or type(reader['raw_links']) is not int):
+            raise ValueError('Old reader identity changed')
+    return plan, review, digest, hashlib.sha256(review_raw).hexdigest()
+
+
+def inactive_aliases(workspace, plan_path, *, review, phase, maximum_hash_bytes,
+                     evidence_directory, authorization_reference, executable=None):
+    """Convert all aliases, retain one custody link, then release only after named reading."""
+    workspace = workspace.resolve(strict=True)
+    if phase not in ('stage', 'finalize', 'verify') or not authorization_reference:
+        raise ValueError('Explicit phase and current authorization reference required')
+    out = evidence_directory.resolve()
+    if (not out.is_relative_to(workspace / '_exchange/codex/cleanup/inactive-source-aliases')
+            or out == workspace / '_exchange/codex/cleanup/inactive-source-aliases'):
+        raise ValueError('Execution receipts must stay within the workspace')
+    plan, approved, plan_sha, review_sha = alias_dependencies(workspace, plan_path, review)
+    open_facts, _ = toolkit(workspace)
+    from preservation_delivery import locked_windows_candidate, remove_exact_windows_file, single_data_stream
+    from preservation import run_isolated_reader
+    from project import put
+    fields = ('volume_id', 'file_id', 'bytes', 'mtime_ns', 'hardlinks')
+
+    def check(path, expected):
+        actual = open_facts(Path(path))
+        if any(actual[k] != expected[k] for k in fields):
+            raise ValueError('File identity changed: ' + str(path))
+        return actual
+
+    def reading(prefix):
+        if executable is None:
+            raise ValueError('Actual Obsidian is required for pre-release and post-release reading')
+        receipts = []
+        for index, spec in enumerate(approved['required_readers']):
+            target = out / f'{prefix}-reader-{index}.json'
+            if target.exists():
+                raise ValueError('Existing reader attempt must be reconciled; do not overwrite evidence')
+            run_isolated_reader(Path(spec['course']), {'note': spec['note'], 'retained': {}}, target, executable)
+            checks = json.loads(target.read_text('utf-8-sig'))['checks']
+            if (len(checks) != 1 or checks[0]['document_sha256'] != spec['body_sha256']
+                    or not checks[0]['reopened'] or not checks[0]['reachedBottom']
+                    or checks[0]['missingRawLinks'] or checks[0]['horizontalOverflow']
+                    or checks[0]['mode'] != 'preview' or checks[0]['rawLinks'] != spec['raw_links']
+                    or len(checks[0]['images']) != spec['images']
+                    or any(image.get('fit') is not True for image in checks[0]['images'])):
+                raise ValueError('The exact converted old book did not pass native reading')
+            receipts.append({'path': str(target), 'sha256': hashlib.sha256(target.read_bytes()).hexdigest()})
+        return receipts
+
+    cost = 0 if phase == 'verify' else sum(row['candidate_allocation']['bytes'] *
+               (1 + len(row['all_candidate_aliases']) if phase == 'stage' else 2) for row in plan['files'])
+    if cost > maximum_hash_bytes:
+        raise ValueError('Complete operation exceeds the explicit hash budget')
+    out.mkdir(parents=True, exist_ok=True)
+    stage_path, result_path = out / 'inactive-source-alias-stage.json', out / 'inactive-source-alias-result.json'
+    with locked(out / 'inactive-source-alias.lock'):
+        if phase == 'stage':
+            if stage_path.exists() or result_path.exists():
+                raise ValueError('Existing attempt requires reconciliation; do not repeat it')
+            # All paths and link counts are checked before changing the first file.
+            for row in plan['files']:
+                check(row['keeper']['path'], row['keeper'])
+                for alias in row['all_candidate_aliases']:
+                    check(alias, row['candidate_allocation'])
+            state = {'state': 'staging', 'method': 'closed_isolation_exact_video_aliases',
+                     'plan_sha256': plan_sha, 'review_sha256': review_sha,
+                     'executor_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                     'authorization_reference': authorization_reference, 'groups': [], 'pending': None,
+                     'before_free_bytes': shutil.disk_usage(workspace).free, 'hash_bytes_read_at_most': 0,
+                     'media_copies_created': 0, 'started_at': datetime.now(timezone.utc).isoformat()}
+            put(stage_path, state)
+            for i, row in enumerate(plan['files']):
+                aliases = [Path(path) for path in row['all_candidate_aliases']]
+                keeper, candidate = row['keeper'], row['candidate_allocation']
+                custody = out / f'custody-{i:04}.mp4'
+                temporary = [path.with_name('.wa-source-link-' + uuid4().hex) for path in aliases]
+                group = {'index': i, 'custody': str(custody), 'replaced': [], 'temporaries': [str(p) for p in temporary]}
+                state['pending'] = group
+                put(stage_path, state)
+                os.link(aliases[0], custody)
+                check(custody, {**candidate, 'hardlinks': candidate['hardlinks'] + 1})
+                for path in temporary:
+                    os.link(keeper['path'], path)
+                retained = {**keeper, 'hardlinks': keeper['hardlinks'] + len(aliases),
+                            'sha256': row['expected_sha256']}
+                try:
+                    single_data_stream(Path(keeper['path']))
+                    state['hash_bytes_read_at_most'] += keeper['bytes']
+                    with sealed_video(retained):
+                        for j, (alias, temp) in enumerate(zip(aliases, temporary)):
+                            check(temp, retained)
+                            old = {**candidate, 'path': str(alias), 'sha256': row['expected_sha256'],
+                                   'hardlinks': candidate['hardlinks'] + 1 - j}
+                            single_data_stream(alias)
+                            state['hash_bytes_read_at_most'] += candidate['bytes']
+                            group['pending_alias'] = str(alias)
+                            put(stage_path, state)
+                            remove_exact_windows_file(old)
+                            # No overwrite: an unexpected new object is preserved for reconciliation.
+                            temp.rename(alias)
+                            check(alias, retained)
+                            group['replaced'].append(str(alias))
+                            group['pending_alias'] = None
+                            put(stage_path, state)
+                    check(custody, {**candidate, 'hardlinks': 1})
+                except BaseException:
+                    # Restore a just-removed path from its already verified retained alias.
+                    for alias, temp in zip(aliases, temporary):
+                        if not alias.exists() and temp.exists():
+                            check(temp, {**retained, 'hardlinks': open_facts(temp)['hardlinks']})
+                            temp.rename(alias)
+                    state['state'] = 'failed_preserved_requires_reconciliation'
+                    put(stage_path, state)
+                    raise
+                group['keeper_after'] = retained
+                group['custody_after'] = {**candidate, 'path': str(custody), 'hardlinks': 1,
+                                          'sha256': row['expected_sha256']}
+                state['groups'].append(group)
+                state['pending'] = None
+                put(stage_path, state)
+                if i % 10 == 0:
+                    print(json.dumps({'phase': phase, 'groups': i + 1, 'total': len(plan['files'])}), flush=True)
+            state.update(state='staged', staged_at=datetime.now(timezone.utc).isoformat(),
+                         actual_release_bytes=0, custody_allocations=len(state['groups']))
+            put(stage_path, state)
+            return state
+        if result_path.exists() and phase != 'verify':
+            raise ValueError('Existing release result requires reconciliation')
+        state = json.loads(stage_path.read_text('utf-8-sig'))
+        if (state['state'] != 'staged' or state['pending'] is not None or state['plan_sha256'] != plan_sha
+                or state['review_sha256'] != review_sha or state['authorization_reference'] != authorization_reference):
+            raise ValueError('The exact staged operation is required')
+        if len(state['groups']) != len(plan['files']):
+            raise ValueError('Incomplete staged collection')
+        if phase == 'verify':
+            result = json.loads(result_path.read_text('utf-8-sig'))
+            if result['state'] != 'released' or result['pending'] is not None or result['plan_sha256'] != plan_sha:
+                raise ValueError('Only a known fully released collection can be read back again')
+            for row, group in zip(plan['files'], state['groups'], strict=True):
+                if Path(group['custody_after']['path']).exists():
+                    raise ValueError('Release outcome must be reconciled')
+                for alias in row['all_candidate_aliases']:
+                    check(alias, group['keeper_after'])
+            prefix = 'post-' + uuid4().hex
+            result['post_release_readers'] = reading(prefix)
+            result.update(state='verified', verified_at=datetime.now(timezone.utc).isoformat())
+            put(result_path, result)
+            return result
+        pre_readers = reading('pre')
+        result = {'state': 'releasing', 'method': state['method'], 'plan_sha256': plan_sha,
+                  'stage_sha256': hashlib.sha256(stage_path.read_bytes()).hexdigest(),
+                  'review_sha256': review_sha, 'pre_release_readers': pre_readers,
+                  'before_free_bytes': shutil.disk_usage(workspace).free, 'removed': [], 'pending': None,
+                  'hash_bytes_read_at_most': 0, 'replaced_files': sum(len(g['replaced']) for g in state['groups']),
+                  'released_allocated_bytes': 0, 'media_copies_created': 0}
+        put(result_path, result)
+        for row, group in zip(plan['files'], state['groups'], strict=True):
+            keeper, old = group['keeper_after'], group['custody_after']
+            for alias in row['all_candidate_aliases']:
+                check(alias, keeper)
+            check(old['path'], old)
+            single_data_stream(Path(old['path']))
+            single_data_stream(Path(keeper['path']))
+            result['pending'] = group['index']
+            put(result_path, result)
+            result['hash_bytes_read_at_most'] += keeper['bytes'] + old['bytes']
+            with locked_windows_candidate(keeper):
+                remove_exact_windows_file(old)
+            if Path(old['path']).exists():
+                raise ValueError('Custody removal result is unknown')
+            result['removed'].append(group['index'])
+            result['released_allocated_bytes'] += old['allocated_bytes']
+            result['pending'] = None
+            put(result_path, result)
+        result.update(state='released', released_at=datetime.now(timezone.utc).isoformat(),
+                      after_free_bytes=shutil.disk_usage(workspace).free)
+        result['volume_delta_bytes'] = result['after_free_bytes'] - result['before_free_bytes']
+        put(result_path, result)
+        result['post_release_readers'] = reading('post')
+        for row, group in zip(plan['files'], state['groups'], strict=True):
+            for alias in row['all_candidate_aliases']:
+                check(alias, group['keeper_after'])
+        result.update(state='verified', verified_at=datetime.now(timezone.utc).isoformat())
+        put(result_path, result)
+        return result
+
+
+def inactive_alias_operation(workspace, path):
+    """Read bounded completed receipts; staged custody is never counted as release."""
+    try:
+        if path.resolve(strict=True) != path or path.stat().st_size > 4_000_000:
+            return None
+        raw = path.read_bytes()
+        result = json.loads(raw)
+        stage_path = path.with_name('inactive-source-alias-stage.json')
+        if stage_path.resolve(strict=True) != stage_path or stage_path.stat().st_size > 4_000_000:
+            return None
+        stage_raw = stage_path.read_bytes()
+        stage = json.loads(stage_raw)
+        groups = stage['groups']
+        if (result['state'] != 'verified' or result['pending'] is not None or stage['state'] != 'staged'
+                or result['stage_sha256'] != hashlib.sha256(stage_raw).hexdigest()
+                or result['plan_sha256'] != stage['plan_sha256'] or result['review_sha256'] != stage['review_sha256']
+                or set(result['removed']) != {g['index'] for g in groups}
+                or len(result['removed']) != len(groups) or not groups
+                or result['released_allocated_bytes'] != sum(g['custody_after']['allocated_bytes'] for g in groups)
+                or type(result['volume_delta_bytes']) is not int):
+            return None
+        observations = []
+        for key in ('pre_release_readers', 'post_release_readers'):
+            seen = []
+            for ref in result[key]:
+                target = Path(ref['path'])
+                if (target.parent != path.parent or target.resolve(strict=True) != target
+                        or target.stat().st_size > 1_000_000):
+                    return None
+                data = target.read_bytes()
+                if hashlib.sha256(data).hexdigest() != ref['sha256']:
+                    return None
+                check, = json.loads(data)['checks']
+                if (not check['reopened'] or not check['reachedBottom'] or check['missingRawLinks']
+                        or check['horizontalOverflow'] or check['mode'] != 'preview'
+                        or any(image.get('fit') is not True for image in check['images'])):
+                    return None
+                seen.append((check['document_sha256'], len(check['images']), check['rawLinks']))
+            observations.append(sorted(seen))
+        if not observations[0] or observations[0] != observations[1]:
+            return None
+        return {'title': '已闭合验收库的原片重复占用', 'files': len(result['removed']),
+                'preserved_aliases': result['replaced_files'],
+                'retired_allocation_bytes': result['released_allocated_bytes'],
+                'observed_volume_delta_bytes': result['volume_delta_bytes'],
+                'evidence': {'path': path.relative_to(workspace).as_posix(),
+                             'sha256': hashlib.sha256(raw).hexdigest()}}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def refresh_status(workspace):
     workspace = workspace.resolve(strict=True)
     evidence = workspace / '.runtime/v4-storage-audit'
@@ -273,6 +630,11 @@ def refresh_status(workspace):
             'retired_allocation_bytes': row['retired_allocation_bytes'],
             'evidence': {'path': path.relative_to(workspace).as_posix(),
                          'sha256': hashlib.sha256(raw).hexdigest()}})
+    alias_root = workspace / '_exchange/codex/cleanup/inactive-source-aliases'
+    for path in alias_root.glob('*/inactive-source-alias-result.json'):
+        completed = inactive_alias_operation(workspace, path)
+        if completed is not None:
+            operations.append(completed)
     usage = shutil.disk_usage(workspace)
     report = {'schema_version':1, 'record_type':'workspace_storage_status',
               'observed_at':datetime.now(timezone.utc).isoformat(),
@@ -359,12 +721,15 @@ def sample_pressure(workspace):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('deduplicate-reader-snapshots', 'status'))
+    parser.add_argument('operation', choices=('deduplicate-reader-snapshots', 'inactive-video-aliases', 'status'))
     parser.add_argument('workspace', type=Path)
     parser.add_argument('plan', type=Path, nargs='?')
     parser.add_argument('--maximum-hash-gib', type=int)
     parser.add_argument('--authorization-reference')
     parser.add_argument('--evidence-directory', type=Path)
+    parser.add_argument('--review', type=Path)
+    parser.add_argument('--phase', choices=('stage', 'finalize', 'verify'))
+    parser.add_argument('--obsidian-exe', type=Path)
     args = parser.parse_args()
     if args.operation == 'status':
         print(json.dumps(refresh_status(args.workspace), ensure_ascii=False))
@@ -373,6 +738,14 @@ def main():
         parser.error('Hash budget must be between 1 and 128 GiB')
     if not args.authorization_reference:
         parser.error('Provide the actual current user authorization reference')
+    if args.operation == 'inactive-video-aliases':
+        if args.review is None or args.phase is None or args.evidence_directory is None:
+            parser.error('Provide exact independent review, phase and evidence directory')
+        print(json.dumps(inactive_aliases(args.workspace, args.plan, review=args.review, phase=args.phase,
+                         maximum_hash_bytes=args.maximum_hash_gib * 1024 ** 3,
+                         authorization_reference=args.authorization_reference,
+                         evidence_directory=args.evidence_directory, executable=args.obsidian_exe), ensure_ascii=False))
+        return
     print(json.dumps(deduplicate(args.workspace, args.plan,
                      maximum_hash_bytes=args.maximum_hash_gib * 1024 ** 3,
                      authorization_reference=args.authorization_reference,
