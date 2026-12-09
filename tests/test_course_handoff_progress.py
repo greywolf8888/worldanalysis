@@ -372,6 +372,52 @@ class CourseHandoffProgress(unittest.TestCase):
         self.write("整理结果/批次.json", {"source": source, "vault": str(vault), "projects": [self.row]})
         self.assertEqual(handoff.validate_ranked_delivery(self.root, request_ref, 1, ref), proof)
 
+    def test_grouped_round_recognizes_exact_claim_before_package_without_allowing_delivery(self):
+        self.put_partial()
+        request_id = "transfer-" + "c" * 40
+        request_ref = self.write(f"_exchange/control/transfer-requests/{request_id}.json", {
+            "record_id": request_id, "record_type": "transfer_request", "order_mode": "strict",
+            "execution_allowed": False, "transport_first": True, "items": [self.item]})
+        child = handoff.ranked_transfer_id(request_id, 1)
+        intake = {**self.proof, "download_complete": True, "local_project_id": self.row["id"],
+                  "accepted_order_revision": 1, "observed_at": "2026-11-29T12:00:00Z"}
+        self.write(f"_exchange/dsh/plans/{child}.json", self.plan)
+        self.write("_exchange/codex/intake/item-1.json", intake)
+        source = str(self.folder.parent)
+        vault = str(self.root / "整理结果/阅读")
+        manifest_name = "整理结果/批次.json"
+        self.write(handoff.COURSE_REGISTRY, {"schema": 1, "root": str(self.root / "分析目标下载地址"), "bindings": {
+            "技术工具": {"source": source, "vault": vault, "manifest": str(self.root / manifest_name)}}})
+        order = {"queue_item_id": "item-1", "resource_version_id": self.item["resource_version_id"],
+                 "batch_id": self.plan["batch_id"], "item_rank": 1, "order_revision": 1}
+        claimed = {**self.row, "status": batch.ACTIVE, "package": str(self.root / "整理结果/待初始化课程包"),
+                   "package_ready": False, "last_changed": "2026-11-29T12:05:00Z", "v4_order": order,
+                   "source_sha256": "5" * 64}
+
+        def write_row(row):
+            self.write(manifest_name, {"source": source, "vault": vault, "projects": [row]})
+
+        with patch.object(handoff, "ranked_receipt_intake", return_value=(self.plan, self.item, intake)):
+            write_row(claimed)
+            self.assertEqual(handoff.ranked_round_candidate(self.root, request_ref, 1)[-2], claimed)
+            self.assertFalse(handoff.ranked_delivery_ready(self.root, request_ref, 1))
+            self.assertIsNone(handoff.ranked_delivery(self.root, request_ref, 1))
+            for changes in ({"status": batch.COMPLETE}, {"status": "待补原件"}, {"source_sha256": ""},
+                            {"metadata": []}, {"v4_order": {**order, "resource_version_id": "other"}},
+                            {"v4_order": {**order, "batch_id": "other"}},
+                            {"v4_order": {**order, "item_rank": 2}},
+                            {"v4_order": {**order, "order_revision": 2}},
+                            {"v4_order": {**order, "queue_item_id": "other"}},
+                            {"last_changed": "2026-11-29T11:59:00Z"},
+                            {"package": str(self.root.parent / "outside-package")},
+                            {"package": str(self.folder / "讲义.pdf")}):
+                with self.subTest(changes=changes):
+                    write_row({**claimed, **changes})
+                    with self.assertRaises(ValueError):
+                        handoff.ranked_round_candidate(self.root, request_ref, 1)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

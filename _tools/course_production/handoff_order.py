@@ -1068,9 +1068,23 @@ def ranked_delivery_candidate(workspace, original, child_id, *, allow_resource_a
     if not (is_archive or is_unpublished) and row.get("status") not in (
             "已验收", "已验收（配套待补）", "已分析（核心待补）"):
         return None
-    require((is_archive or row.get("package_ready")) and row["metadata"] == intake["files"]
+    order = row.get("v4_order", {})
+    # A formal claim is recorded before its package is initialized. Only the
+    # unpublished-round observer may report this exact, still-active claim;
+    # completed-delivery callers continue to require a ready package.
+    claim_before_package = is_unpublished and row["status"] == "处理中" and row.get("package_ready") is False
+    if claim_before_package:
+        fingerprint(row.get("source_sha256"))
+        require(instant(row.get("last_changed")) >= instant(intake["observed_at"])
+                and order.get("resource_version_id") == item["resource_version_id"]
+                and order.get("batch_id") == plan["batch_id"]
+                and order.get("item_rank") == item["item_rank"]
+                and order.get("order_revision") == intake["accepted_order_revision"], "正式领取未绑定该下载版本")
+        package = workspace_file(workspace, Path(row["package"]).relative_to(workspace).as_posix())
+        require(not package.exists() or package.is_dir(), "正式领取的课程目录无效")
+    require((is_archive or row.get("package_ready") or claim_before_package) and row["metadata"] == intake["files"]
             and (Path(queue["source"]) / row["name"]).relative_to(workspace).as_posix() == intake["source_folder"]
-            and row.get("v4_order", {}).get("queue_item_id") == item["queue_item_id"], "正式批次未签收该下载版本")
+            and order.get("queue_item_id") == item["queue_item_id"], "正式批次未签收该下载版本")
     candidate = (plan_ref, intake_ref, plan, item, intake, queue, row)
     return (*candidate, manifest) if allow_unpublished_round else candidate
 
