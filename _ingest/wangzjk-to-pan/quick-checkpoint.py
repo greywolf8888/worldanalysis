@@ -6,7 +6,7 @@ from pathlib import Path
 from datetime import datetime,timezone
 import argparse,base64,hashlib,json,os,re,stat,sys,uuid
 sys.dont_write_bytecode=True
-from lib.journal import Journal,canonical_share,root_name_collision_key
+from lib.journal import Journal,V4_OPERATION_DESTINATION,canonical_share,root_name_collision_key
 from lib.public_scan import atomic_json
 from lib.crawl import CrawlQueue
 ROOT=Path(__file__).resolve().parent
@@ -112,6 +112,29 @@ def save(kind,value):
     p=STATE/'evidence'/f'quick-{kind}-{uuid.uuid4().hex}.json'
     atomic_json(p,value)
     return p
+
+def approved_operation_destination(module,binding,aid,share,dest,roots,account_ref):
+    task_ref,plan_ref=binding['task_ref'],binding['plan_ref']
+    task,_=module.pin(task_ref,module.TASKS,65_536)
+    plan,_=module.pin(plan_ref,module.PLANS,65_536)
+    inputs=task['inputs']
+    request_ref=inputs['transfer_request_ref']
+    account_choice=inputs['current_account_ref']
+    account,_=module.pin(account_choice,module.DECISIONS,65_536)
+    rank=binding['item_rank']
+    if (dest!=V4_OPERATION_DESTINATION or binding.get('acquisition_scope')!='project_folder'
+            or task.get('execution_allowed') is not True or inputs.get('acquisition_scope')!='project_folder'
+            or inputs.get('receive_target')!=dest or plan.get('confirmation_task_ref')!=task_ref
+            or plan['items'][rank-1].get('receive_target')!=dest or plan['items'][rank-1].get('article_id')!=aid
+            or account.get('record_type')!='user_current_dsh_account' or account.get('request_ref')!=request_ref
+            or account.get('target')!=dest or account.get('desktop_session_id')!=task.get('target_session_id')):
+        raise ValueError('EXACT_V4_OPERATION_DESTINATION_REQUIRED')
+    return save('v4-operation-destination',{'kind':'v4_operation_destination','acquisition_scope':'project_folder',
+        'operation_id':Journal._key(share,account_ref),'article_id':aid,'destination':dest,'account_ref':account_ref,
+        'source_sha256':hashlib.sha256(share.encode()).hexdigest(),
+        'roots':[{key:row[key] for key in ('source_id','name','is_dir','size')} for row in roots],
+        'task_ref':task_ref,'plan_ref':plan_ref,'transfer_request_ref':request_ref,'current_account_ref':account_choice})
+
 p=argparse.ArgumentParser();p.add_argument('mode',choices=['claim','receipt','verify']);p.add_argument('--data',required=True)
 a=p.parse_args();o=json.loads(base64.b64decode(a.data,validate=True).decode('utf-8'));j=Journal(STATE)
 if a.mode=='claim':
@@ -181,7 +204,10 @@ if a.mode=='claim':
     if any(root_name_collision_key(x['name']) in occupied for x in roots):raise ValueError('SAME_NAME_TARGET_ALREADY_VISIBLE')
     save('target-occupancy',{'kind':'normal_target_occupancy','article_id':aid,'source_share':share,'inventory':inventory})
     source=save('source',{'kind':'share_root_observation','articleId':aid,'articleUrl':article['url'],'title':article['title'],'shareUrl':share,'roots':[{k:x[k] for k in ('source_id','name','is_dir','size')} for x in roots],'rootListingComplete':True,'totalRoots':len(roots),'evidenceClass':'normal_ui_dom','observedAt':o['source']['observed_at']})
-    op=j.prepare(aid,share,dest,roots,category,'pan-current-authorized-account')
+    account_ref='pan-current-authorized-account'
+    destination_ref=(approved_operation_destination(module,v4_binding,aid,share,dest,roots,account_ref)
+                     if v4_binding is not None and dest==V4_OPERATION_DESTINATION else None)
+    op=j.prepare(aid,share,dest,roots,category,account_ref,v4_destination_evidence_ref=destination_ref)
     if v4_binding is not None:
         save('v4-claim-scope',{'kind':'immutable_order_and_scope_preclaim','operation_id':op['operation_id'],'source_evidence':source.relative_to(ROOT).as_posix(),'binding':v4_binding})
     print(json.dumps(j.claim(op['operation_id']),ensure_ascii=False))

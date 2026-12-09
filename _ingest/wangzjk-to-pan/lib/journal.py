@@ -7,6 +7,7 @@ A remaining lock or uncertain submission is NEVER expired or automatically reset
 
 Evidence schemas (additional non-secret metadata, e.g. synthetic:true, is allowed):
 * target_confirmation: kind, path, confirmed:true
+* v4_operation_destination: exact approved folder, account, task, plan and source
 * transfer_receipt: kind, operation_id, destination, account_ref, source_ids,
   success:true/false
 * root_readback: kind, operation_id, destination, account_matches:true, rows
@@ -38,6 +39,7 @@ SCHEMA = "wangzjk-to-pan.journal.v1"
 STATES = frozenset({"prepared", "submission_unknown", "submitted",
                     "needs_reconcile", "blocked", "saved_root_verified"})
 MAX_JSON_BYTES = 8 * 1024 * 1024
+V4_OPERATION_DESTINATION = "/Worldanalysis"
 _SECRET_KEYS = frozenset({"cookie", "cookies", "set_cookie", "authorization",
     "proxy_authorization", "password", "passwd", "pwd", "token",
     "access_token", "refresh_token", "bdstoken", "sekey", "randsk",
@@ -324,7 +326,7 @@ class Journal:
                 raise JournalError("Operation identity does not match its checkpoint key")
             if target is None:
                 raise JournalError("Operations require a confirmed target")
-            self._within_target(operation.get("destination"), target["path"])
+            self._operation_destination(operation, target["path"])
             _roots(operation.get("roots"))
             if operation["state"] not in {"prepared", "blocked"} and not operation["ever_claimed"]:
                 raise JournalError("Unclaimed operation cannot have submission state")
@@ -386,6 +388,38 @@ class Journal:
         destination = _cloud_path(destination)
         if destination != target and not destination.startswith(target + "/"):
             raise JournalError("Destination is outside the confirmed business root")
+        return destination
+
+    def _operation_destination(self, operation: dict, target: str) -> str:
+        if "v4_destination_evidence" not in operation:
+            return self._within_target(operation.get("destination"), target)
+        record = operation["v4_destination_evidence"]
+        proof = self._check_evidence(record)
+        destination = _cloud_path(operation.get("destination"))
+        def pinned_path(field, pattern):
+            ref = proof.get(field)
+            if (not isinstance(ref, dict) or set(ref) != {"path", "sha256"}
+                    or not isinstance(ref["path"], str) or not isinstance(ref["sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])):
+                return None
+            return re.fullmatch(pattern, ref["path"])
+
+        task = pinned_path("task_ref", r"_exchange/control/tasks/(transfer-[0-9a-f]{40})\.json")
+        request = pinned_path("transfer_request_ref", r"_exchange/control/transfer-requests/(transfer-[0-9a-f]{40})\.json")
+        if (not task or not request
+                or not pinned_path("plan_ref", rf"_exchange/dsh/plans/{task[1]}\.json")
+                or not pinned_path("current_account_ref", rf"_exchange/control/decisions/{request[1]}-current-account\.json")
+                or not re.fullmatch(r"quick-v4-operation-destination-[0-9a-f]{32}\.json", Path(record["path"]).name)
+                or self._local(record["path"]).parent != self.state_dir / "evidence"
+                or proof.get("kind") != "v4_operation_destination" or proof.get("acquisition_scope") != "project_folder"
+                or destination != V4_OPERATION_DESTINATION or proof.get("destination") != destination
+                or operation.get("account_ref") != "pan-current-authorized-account"
+                or proof.get("account_ref") != operation["account_ref"]
+                or proof.get("operation_id") != operation["operation_id"]
+                or proof.get("article_id") != operation["article_ids"][0]
+                or proof.get("source_sha256") != hashlib.sha256(operation["share_url"].encode()).hexdigest()
+                or _roots(proof.get("roots")) != _roots(operation.get("roots"))):
+            raise JournalError("Invalid exact V4 operation destination evidence")
         return destination
 
     def _target(self, data: dict) -> str:
@@ -508,7 +542,8 @@ class Journal:
             return deepcopy(data["target"])
 
     def prepare(self, article_id: str, share_url: str, destination: str,
-                roots: list[dict], category: str, account_ref: str) -> dict:
+                roots: list[dict], category: str, account_ref: str, *,
+                v4_destination_evidence_ref: str | Path | None = None) -> dict:
         """Plan once per canonical share + account, globally across this journal.
 
         New article/category references may be added to an existing operation,
@@ -526,11 +561,18 @@ class Journal:
         op_id = self._key(share_url, account_ref)
         with self._locked():
             data = self._load()
-            destination = self._within_target(destination, self._target(data))
+            target = self._target(data)
+            scope = {"operation_id": op_id, "article_ids": [article_id], "share_url": share_url,
+                     "account_ref": account_ref, "destination": destination, "roots": roots}
+            if v4_destination_evidence_ref is not None:
+                _, scope["v4_destination_evidence"] = self._evidence(v4_destination_evidence_ref)
+            destination = self._operation_destination(scope, target)
             if op_id in data["operations"]:
                 operation = data["operations"][op_id]
                 if operation["destination"] != destination or operation["roots"] != roots:
                     raise IdentityConflict("Existing account/share has a different destination or source selection")
+                if operation.get("v4_destination_evidence") != scope.get("v4_destination_evidence"):
+                    raise IdentityConflict("Existing account/share has different V4 destination evidence")
                 changed = False
                 for field, value in (("article_ids", article_id), ("category_refs", category)):
                     if value not in operation[field]:
@@ -539,10 +581,8 @@ class Journal:
                 if changed:
                     self._save(data)
                 return deepcopy(operation)
-            operation = {"operation_id": op_id, "state": "prepared", "ever_claimed": False,
-                "article_ids": [article_id], "share_url": share_url,
-                "account_ref": account_ref, "destination": destination,
-                "category": category, "category_refs": [category], "roots": roots,
+            operation = {**scope, "state": "prepared", "ever_claimed": False, "destination": destination,
+                "category": category, "category_refs": [category],
                 "created_at": _now(), "receipts": [], "receipt_success": False,
                 "verification_scope": "selected_roots_only"}
             self._check_name_reservation(data, operation)
