@@ -542,6 +542,106 @@ def inactive_alias_operation(workspace, path):
         return None
 
 
+def received_reader_operation(workspace, path):
+    """Read one qualified successor; do not grant mother-folder retirement."""
+    try:
+        receipt_root = workspace / '_exchange/codex/cleanup/received-reader-media-sharing'
+
+        def small(reference):
+            target = Path(reference['path'])
+            if (not target.is_absolute() or not target.is_relative_to(workspace)
+                    or target.resolve(strict=True) != target or target.stat().st_size > 4_000_000):
+                raise ValueError('Not a bounded workspace evidence file')
+            raw = target.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != reference['sha256']:
+                raise ValueError('Evidence changed')
+            return json.loads(raw)
+
+        def digest(value):
+            return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                             separators=(',', ':')).encode('utf8')).hexdigest()
+
+        if (path.parent.parent != receipt_root or path.name != 'receipt.json'
+                or path.resolve(strict=True) != path or path.stat().st_size > 4_000_000):
+            return None
+        raw = path.read_bytes()
+        row = json.loads(raw)
+        verified_at = datetime.fromisoformat(row['verified_at'])
+        if verified_at.tzinfo is None or verified_at.utcoffset() is None:
+            return None
+        scope, source = row['scope'], row['scope']['received_source']
+        basis, pairs = scope['basis'], scope['pairs']
+        if (row['state'] != 'verified' or row.get('pending') is not None
+                or type(row.get('observed_volume_delta_bytes')) is not int
+                or scope['method'] != 'signed_received_scope_reader_video_allocation'
+                or source['method'] != scope['method'] or 'mother_receipt' in scope
+                or digest({k:v for k,v in scope.items() if k != 'scope_sha256'}) != scope['scope_sha256']
+                or digest({k:v for k,v in source.items() if k != 'scope_sha256'}) != source['scope_sha256']
+                or path.parent.name != source['scope_sha256'] or scope['source_scope_sha256'] != source['scope_sha256']
+                or basis != source['basis'] or not pairs
+                or row['removed'] != list(range(len(pairs)))
+                or row['retired_allocation_bytes'] != sum(p['candidate']['allocated_bytes'] for p in pairs)):
+            return None
+        roles = json.loads((workspace / '整理结果/生产控制/上线状态.json').read_text(encoding='utf8'))
+        review = small(row['independent_review'])
+        if (review['kind'] != 'exact_reader_video_allocation_review' or review['decision'] != '通过'
+                or review['reviewer']['thread_id'] != roles['test_thread']
+                or review['reviewer']['role'] != '测试agent'
+                or scope['scope_sha256'] not in review['approved_scope_sha256']):
+            return None
+        small(source['selection']['owner_dependency'])
+        small(source['project_manifest'])
+        if set(source['formal_proofs']) != {'publication', 'independent_review', 'reader'}:
+            return None
+        proofs = {k: small(v) for k, v in source['formal_proofs'].items()}
+        expected = proofs['reader']['checks'][0]
+        for field in ('reader_while_staged', 'reader_after_release'):
+            checked = small(row[field])['checks']
+            if (len(checked) != 1 or checked[0]['document_sha256'] != basis['current_body_sha256']
+                    or checked[0]['mode'] != 'preview' or checked[0]['reopened'] is not True
+                    or checked[0]['reachedBottom'] is not True or checked[0]['missingRawLinks']
+                    or checked[0]['horizontalOverflow'] or checked[0]['rawLinks'] != expected['rawLinks']
+                    or {p['name'] for p in checked[0]['images'] if p.get('fit') is True} !=
+                       {p['name'] for p in expected['images']}):
+                return None
+        entry = Path(basis['entry'])
+        if (not entry.is_relative_to(workspace) or entry.resolve(strict=True) != entry
+                or entry.stat().st_size > 4_000_000
+                or hashlib.sha256(entry.read_bytes()).hexdigest() != basis['current_body_sha256']):
+            return None
+        batch_path = Path(basis['batch'])
+        if (not batch_path.is_relative_to(workspace) or batch_path.resolve(strict=True) != batch_path
+                or batch_path.stat().st_size > 4_000_000):
+            return None
+        batch = json.loads(batch_path.read_text(encoding='utf8'))
+        current = [r for r in batch['projects'] if r['sequence'] == basis['sequence']]
+        if (len(current) != 1 or current[0]['id'] != basis['project_id']
+                or current[0]['status'] != basis['course_status']
+                or current[0].get('scope_status') != basis['scope_status']
+                or current[0]['source_sha256'] != basis['source_sha256']
+                or Path(current[0]['publication']['entry']) != entry
+                or current[0]['publication']['sha256'] != basis['current_body_sha256']):
+            return None
+        facts, _ = toolkit(workspace)
+        for original in source['originals']:
+            actual = facts(Path(original['path']))
+            if any(actual[k] != original[k] for k in actual):
+                return None
+        for i, pair in enumerate(pairs):
+            kept, candidate = facts(Path(pair['keeper']['path'])), facts(Path(pair['candidate']['path']))
+            if (kept != candidate or kept['hardlinks'] != pair['keeper']['hardlinks'] + 1
+                    or any(kept[k] != pair['keeper'][k] for k in ('volume_id', 'file_id', 'bytes', 'mtime_ns'))
+                    or (path.parent / f'{i}.mp4').exists()):
+                return None
+        return {'title': '已签收教材阅读副本的重复占用', 'files': len(pairs),
+                'observed_volume_delta_bytes': row['observed_volume_delta_bytes'],
+                'retired_allocation_bytes': row['retired_allocation_bytes'], 'verified_at': row['verified_at'],
+                'evidence': {'path': path.relative_to(workspace).as_posix(),
+                             'sha256': hashlib.sha256(raw).hexdigest()}}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def refresh_status(workspace):
     workspace = workspace.resolve(strict=True)
     evidence = workspace / '.runtime/v4-storage-audit'
@@ -634,6 +734,10 @@ def refresh_status(workspace):
     for path in alias_root.glob('*/inactive-source-alias-result.json'):
         completed = inactive_alias_operation(workspace, path)
         if completed is not None:
+            operations.append(completed)
+    for path in (workspace / '_exchange/codex/cleanup/received-reader-media-sharing').glob('*/receipt.json'):
+        completed = received_reader_operation(workspace, path)
+        if completed is not None and datetime.fromisoformat(completed['verified_at']) >= baseline_at:
             operations.append(completed)
     usage = shutil.disk_usage(workspace)
     report = {'schema_version':1, 'record_type':'workspace_storage_status',

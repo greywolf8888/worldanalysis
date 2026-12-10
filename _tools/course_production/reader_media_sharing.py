@@ -62,9 +62,21 @@ def mother(workspace, ref):
 
 
 def plan(workspace, selection):
-    receipt = workspace_path(workspace, selection['mother_receipt'])
-    original = reference(receipt)
-    scope = mother(workspace, original)
+    if set(selection) == {'received_scope'}:
+        from received_reader_sharing import METHOD as received_method, prepare_source
+        scope = prepare_source(workspace, selection['received_scope'])
+        source = {'received_source': scope}
+        source_digest_field = 'source_scope_sha256'
+        method = received_method
+    elif set(selection) == {'mother_receipt'}:
+        receipt = workspace_path(workspace, selection['mother_receipt'])
+        original = reference(receipt)
+        scope = mother(workspace, original)
+        source = {'mother_receipt': original}
+        source_digest_field = 'mother_scope_sha256'
+        method = METHOD
+    else:
+        raise ValueError('只允许一个明确的整目录或收到范围副本资格入口')
     b = scope['basis']
     package = workspace_path(workspace, b['package'])
     reading = workspace_path(workspace, b['entry']).parent.parent
@@ -96,17 +108,35 @@ def plan(workspace, selection):
         raise ValueError('没有满足条件的重复原片分配')
     if len({(p['keeper']['volume_id'], p['keeper']['file_id']) for p in pairs}) != len(pairs):
         raise ValueError('同一正式分配在项目中有多个候选名，需先具名核对，禁止递增加链接')
-    value = {'method': METHOD, 'executor_sha256': sha(Path(__file__)),
-             'mother_receipt': original, 'mother_scope_sha256': scope['scope_sha256'],
+    value = {'method': method, 'executor_sha256': sha(Path(__file__)),
+             **source, source_digest_field: scope['scope_sha256'],
              'basis': b, 'pairs': pairs, 'editable_companions_included': False}
     return {**value, 'scope_sha256': digest_json(value)}
 
 
 def validate_plan(scope):
-    if (scope.get('method') != METHOD or scope.get('editable_companions_included') is not False
+    from received_reader_sharing import METHOD as received_method
+    if (scope.get('method') not in (METHOD, received_method) or scope.get('editable_companions_included') is not False
             or digest_json({k: v for k, v in scope.items() if k != 'scope_sha256'}) != scope['scope_sha256']
             or not scope['pairs'] or len({p['name'] for p in scope['pairs']}) != len(scope['pairs'])):
         raise ValueError('原片共用范围摘要不符')
+
+
+def source_scope(workspace, scope):
+    if scope['method'] == METHOD:
+        return mother(workspace, scope['mother_receipt'])
+    from received_reader_sharing import validate_source
+    return validate_source(workspace, scope['received_source'])
+
+
+def selection_for(scope):
+    if scope['method'] == METHOD:
+        return {'mother_receipt': scope['mother_receipt']['path']}
+    return {'received_scope': scope['received_source']['selection']}
+
+
+def source_digest(scope):
+    return scope['mother_scope_sha256' if scope['method'] == METHOD else 'source_scope_sha256']
 
 
 def review_proof(workspace, review_ref, scope):
@@ -145,7 +175,7 @@ def location(pair, directory, index):
 
 
 def readback(workspace, scope, directory, name, executable):
-    original = mother(workspace, scope['mother_receipt'])
+    original = source_scope(workspace, scope)
     previous = checked_ref(workspace, original['isolation_evidence'])
     old_view = previous['checks'][0]
     figures = {row['name'] for row in old_view['images']}
@@ -176,8 +206,8 @@ def operate(workspace, scope, action, *, review, authorization_reference, execut
     validate_plan(scope)
     if scope['executor_sha256'] != sha(Path(__file__)):
         raise ValueError('执行代码已变化，需要重新核对当前范围')
-    original = mother(workspace, scope['mother_receipt'])
-    if original['basis'] != scope['basis'] or original['scope_sha256'] != scope['mother_scope_sha256']:
+    original = source_scope(workspace, scope)
+    if original['basis'] != scope['basis'] or original['scope_sha256'] != source_digest(scope):
         raise ValueError('原清理回执的同版身份不符')
     frozen = {p['name']: p for p in original['retained']}
     for pair in scope['pairs']:
@@ -200,7 +230,9 @@ def operate(workspace, scope, action, *, review, authorization_reference, execut
     review_proof(workspace, reviewed_ref, scope)
     if not isinstance(authorization_reference, str) or not authorization_reference.strip():
         raise ValueError('缺少当前实际授权出处')
-    directory = local_child(workspace, f"{RECEIPTS}/{scope['mother_scope_sha256']}")
+    from received_reader_sharing import RECEIPTS as received_receipts
+    receipt_root = RECEIPTS if scope['method'] == METHOD else received_receipts
+    directory = local_child(workspace, f"{receipt_root}/{source_digest(scope)}")
     directory.mkdir(parents=True, exist_ok=True)
     receipt = directory / 'receipt.json'
     b = scope['basis']
@@ -209,10 +241,10 @@ def operate(workspace, scope, action, *, review, authorization_reference, execut
         for lock in (batch.with_suffix(batch.suffix + '.lock'), package / '.course/lock',
                      vault / '.obsidian/worldanalysis-install.lock', directory / 'lock'):
             locks.enter_context(file_lock(lock, blocking=True))
-        mother(workspace, scope['mother_receipt'])
+        source_scope(workspace, scope)
         state = read(receipt) if receipt.is_file() else None
         if state is None:
-            if action != 'stage' or plan(workspace, {'mother_receipt': scope['mother_receipt']['path']}) != scope:
+            if action != 'stage' or plan(workspace, selection_for(scope)) != scope:
                 raise ValueError('暂存前物理范围发生变化')
             state = {'state': 'staging', 'scope': scope, 'independent_review': reviewed_ref,
                      'authorization_reference': authorization_reference, 'removed': [], 'pending': None,
@@ -271,7 +303,7 @@ def operate(workspace, scope, action, *, review, authorization_reference, execut
                 if location(p, directory, i) != 'linked':
                     raise ValueError('暂存项需对账')
                 checked_ref(workspace, reviewed_ref)
-                mother(workspace, scope['mother_receipt'])
+                source_scope(workspace, scope)
                 staged = {**p['candidate'], 'path': str(directory / f'{i}.mp4')}
                 keep = {**p['keeper'], 'hardlinks': p['keeper']['hardlinks'] + 1}
                 single_data_stream(Path(staged['path']))
