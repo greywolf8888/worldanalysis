@@ -683,6 +683,7 @@ def refresh_status(workspace):
         ('git-expired-object-cleanup.json', '过期且无引用的开发对象', 'refs_unchanged'),
         ('reader-snapshot-dedup-result.json', '历史阅读快照的重复占用', 'state'),
         ('model-download-cache-cleanup.json', '模型下载分块和重复文件', 'all_removed_paths_absent'),
+        ('unused-dsh-runtime-cleanup.json', '未使用的程序副本', 'all_removed_paths_absent'),
     ):
         path = evidence / name
         if not path.is_file():

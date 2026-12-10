@@ -85,6 +85,29 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(report.get('cloud_empty_test', {}).get('completed', False), expected)
                     self.assertEqual(report['current_cloud']['target'], '/Worldanalysis')
 
+    def test_unused_runtime_cleanup_is_reported_only_after_verified_removal(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '_temp', prefix='runtime-cleanup-status-') as name:
+            work = Path(name).resolve()
+            self.assertTrue(work.is_relative_to(ROOT))
+            evidence = work / '.runtime/v4-storage-audit'
+            evidence.mkdir(parents=True)
+            (evidence / 'workspace-inventory.json').write_text(json.dumps({
+                'observed_at': '2026-12-01T00:00:00+00:00', 'before': {'free': 0}}), encoding='utf8')
+            record = evidence / 'unused-dsh-runtime-cleanup.json'
+            for state, absent, delta, expected in [
+                ('staged', False, None, 0), ('removed_verified', False, 17, 0),
+                ('removed_verified', True, None, 0), ('removed_verified', True, 17, 1),
+            ]:
+                with self.subTest(state=state, absent=absent, delta=delta):
+                    record.write_text(json.dumps({'state': state, 'all_removed_paths_absent': absent,
+                        'volume_delta_bytes': delta, 'removed_objects': 73}), encoding='utf8')
+                    rows = storage.refresh_status(work)['operations']
+                    self.assertEqual(len(rows), expected)
+                    if rows:
+                        self.assertEqual(rows[0]['title'], '未使用的程序副本')
+                        self.assertEqual(rows[0]['files'], 73)
+                        self.assertEqual(rows[0]['observed_volume_delta_bytes'], 17)
+
     def test_formal_originals_are_rejected(self):
         with self.assertRaises(ValueError):
             storage.snapshot_path(ROOT, '整理结果/课程教材/课/原始资料/a.mp4')
