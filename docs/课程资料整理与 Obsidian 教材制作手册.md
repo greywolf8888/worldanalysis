@@ -461,3 +461,12 @@ python -B -X utf8 $retire handoff $workspace '<范围.json>'
 - 视频、字幕与 PDF 进入同一教材，以及真实取图和链接校验。 [vid2courseware](https://github.com/Aster925/vid2courseware) · [video-to-chapter-book](https://github.com/flyfei-cmd/video-to-chapter-book)
 - 主题、来源、章节的稳定关联，以及多份原料的归并。 [study-notebook](https://github.com/LucyGuo0422/study-notebook) · [note-organizer](https://github.com/Renakoni/note-organizer)
 - 媒体探查、Markdown 出品、字幕优先与分讲检查。 [DeepTutor](https://github.com/HKUDS/DeepTutor) · [video2book](https://github.com/LINJIANG12/video2book)
+
+
+### 历史教材的具名正文差额
+
+已经签收的旧教材只改已确认的文字、图注和出处时，沿现有 `check-historical-attachments`、`accept-historical-attachments` 接入 `text_delta`，不要求把未改内容重新制作成新版整课事实表。父版必须是原流程有双向核查记录的历史出版，旧来源范围、原图、配套、分析日期和证据类型保留；旧制作记录不改称新的整课独验。
+
+候选与具名签收项绑定完全相同的 `text_delta`：`schema: 1`、`parent_note_sha256`、`candidate_note_sha256` 和 `edits`。每项差额提供唯一 `id`、父版唯一原段 `before`、新段 `after`、`reason`，以及带 `path`、`sha256`、`locator` 的 `source_evidence`。程序从父版逐块重放，拒绝重叠、额外改动、变动的原图或配套以及来源证据变更。来源引用工作区内已读的清晰原画或有定位的小型文字证据，不为了校验整部原片重新计算哈希。
+
+原指定独验仍具名签收，项内 `review_mode: specific_text_delta`、`unchanged_evidence_reuse: reuse_existing_historical_evidence_without_new_full_course_signoff`、`no_unreviewed_changes: true`，并为每个 `edit_id` 给出 `delta_checks`，其中 `decision: 通过`、`source_checked: true`、`affected_reading_checked: true`。这些值只记录真实已做的局部来源和阅读核验。候选、正式原位采用与同版 Obsidian 读回沿原命令，未签收前保留旧版，用户手改或版本变化继续拦截。事实变化的局部验收与整课来源完整性分别保留，不通过此入口取得清理资格。

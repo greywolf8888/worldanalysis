@@ -11,7 +11,8 @@ from urllib.parse import quote, unquote
 
 from course_companions import PREVIEW_MANIFEST, companion_hashes, image_outputs
 import historical_media
-from project import ENTRY, copy_file, local_child, put, read, sha
+import historical_text_delta
+from project import ENTRY, WORKSPACE, copy_file, local_child, put, read, sha
 from scope_review import publication_scope
 from source_coverage import validate_source_coverage
 
@@ -88,6 +89,9 @@ def check_delta(parent, child, sources):
 
 def check_reviewed_delta(parent, child, revision):
     """Squash exact reviewed companion and figure edits back to the accepted teaching prose."""
+    if revision.get("text_delta"):
+        historical_text_delta.check_delta(parent, child, revision["text_delta"])
+        return
     if revision.get("historical_media"):
         historical_media.check_delta(parent, child, revision["historical_media"])
         return
@@ -197,6 +201,8 @@ def verify_revision(project, record, digest):
             or publication_scope(record)["scope_status"] is not None):
         raise ValueError("历史配套版原范围、配图、来源或分析日期已变化")
     check_reviewed_delta(parent["body"], record["body"], revision)
+    if revision.get("text_delta"):
+        historical_text_delta.check_sources(WORKSPACE, revision["text_delta"])
     approved, reader = archived_review(project, digest, revision)
     media = revision.get("historical_media")
     playback = historical_media.verify_videos(project, media, project.folder) if media else {}
@@ -229,6 +235,10 @@ def check_independent(approval, render, revision, digest, assets, figures, folde
             or datetime.fromisoformat(reviewer["reviewed_at"]).utcoffset() is None):
         raise ValueError("缺实际具名独立签收")
     signed = next(row for row in review_items(approval) if row["sequence"] == revision["sequence"])
+    if revision.get("text_delta"):
+        historical_text_delta.check_independent(signed, revision["text_delta"])
+    elif signed.get("text_delta"):
+        raise ValueError("局部正文差额未绑定到发布回执")
     if signed.get("historical_media") != revision.get("historical_media"):
         raise ValueError("裁图、内嵌原片和兼容播放须绑定当版具名签收")
     if revision.get("extra_figure") and (signed.get("extra_figure") != revision["extra_figure"]
@@ -303,6 +313,12 @@ def prepare(project, workspace, sequence, signed_path):
     sources = registry["materials"]
     expected = {}
     media = candidate.get("historical_media")
+    text_delta = candidate.get("text_delta")
+    if text_delta:
+        if (not document_edition or sources or media or candidate.get("extra_figure")
+                or candidate.get("signed_exercise")):
+            raise ValueError("局部正文修订只变更已具名文本，原图和配套沿父版")
+        historical_text_delta.check_sources(workspace, text_delta)
     if media:
         if not document_edition or sources or candidate.get("extra_figure") or candidate.get("signed_exercise"):
             raise ValueError("局部媒体候选须单独核对，保留旧正文及现有材料范围")
@@ -310,11 +326,14 @@ def prepare(project, workspace, sequence, signed_path):
     for row in sources:
         expected[row["original"]] = row["source_sha256"]
         expected[row["preview"]] = row["preview_sha256"]
-    assets = companion_hashes(candidate_course, body)
-    if expected != assets or {**hashes_in(report, candidate_course, expected),
-                              **hashes_in(report, material_file.parent, expected)} != assets:
-        raise ValueError("可达配套、原附件与已签指纹未完整一致")
     current = verify_publication(project)
+    assets = companion_hashes(candidate_course, body)
+    if text_delta:
+        if assets != current["review"]["snapshot"].get("companions", {}):
+            raise ValueError("局部正文修订不得改变既有配套文件")
+    elif expected != assets or {**hashes_in(report, candidate_course, expected),
+                                **hashes_in(report, material_file.parent, expected)} != assets:
+        raise ValueError("可达配套、原附件与已签指纹未完整一致")
     current_digest = sha(project.entry)
     if current_digest == digest:
         if current.get(FIELD, {}).get("sequence") != sequence:
@@ -334,6 +353,8 @@ def prepare(project, workspace, sequence, signed_path):
                 "signed_sha256": sha(signed_path), "reader_sha256": sha(reader_path), "materials": sources}
     if document_edition:
         revision["document_edition"] = True
+        if text_delta:
+            revision["text_delta"] = text_delta
         if media:
             revision["historical_media"] = media
         if candidate.get("extra_figure"):
@@ -342,8 +363,8 @@ def prepare(project, workspace, sequence, signed_path):
     added = figure_hashes(project, revision, candidate_course)
     if set(added) & set(current["outputs"]):
         raise ValueError("补图不得覆盖旧已签图片")
-    if media and any(sha(local_child(candidate_course, name)) != current["outputs"][name]
-                     for name in image_outputs(current)):
+    if (media or text_delta) and any(sha(local_child(candidate_course, name)) != current["outputs"][name]
+                                     for name in image_outputs(current)):
         raise ValueError("独立阅读候选的既有配图与签收父版不一致")
     check_reviewed_delta(current["body"], body, revision)
     playback = historical_media.verify_videos(project, media, candidate_course) if media else {}
