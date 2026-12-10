@@ -642,6 +642,34 @@ def received_reader_operation(workspace, path):
         return None
 
 
+def _same_cloud_test_account(current, test):
+    """Bind the empty-object test to an account, not just a reused browser."""
+    def valid_digest(value):
+        return (isinstance(value, str) and len(value) == 64
+                and value != hashlib.sha256(b'').hexdigest()
+                and all(c in '0123456789abcdef' for c in value))
+
+    current_id = current.get('account_id_sha256')
+    test_id = test.get('account_id_sha256')
+    if current_id is not None or test_id is not None:
+        return valid_digest(current_id) and valid_digest(test_id) and current_id == test_id
+
+    evidence = current.get('account_evidence')
+    current_reference = evidence.get('account_reference') if isinstance(evidence, dict) else None
+    test_reference = test.get('account_reference')
+    for reference in (current_reference, test_reference):
+        if not isinstance(reference, dict) or reference.get('kind') != 'official_username':
+            return False
+        source = reference.get('source')
+        if (not valid_digest(reference.get('sha256')) or not isinstance(source, dict)
+                or source.get('origin') != 'https://passport.baidu.com'
+                or source.get('field_label') != '用户名'):
+            return False
+    # This alternative is limited to the already authorized empty-object test;
+    # it grants no course-cleanup eligibility or immutable-ID claim.
+    return current_reference['sha256'] == test_reference['sha256']
+
+
 def refresh_status(workspace):
     workspace = workspace.resolve(strict=True)
     evidence = workspace / '.runtime/v4-storage-audit'
@@ -785,6 +813,7 @@ def refresh_status(workspace):
                     and receipt.get('state') == 'ready_for_review' and test.get('test_completed') is True
                     and test.get('target') == current.get('target')
                     and test.get('browser_binding') == current.get('browser_binding')
+                    and _same_cloud_test_account(current, test)
                     and test.get('empty_verified') is True and test.get('other_material_changed') is False
                     and test.get('permanent_delete_attempted') is False and test.get('recycle_bin_emptied') is False
                     and test.get('restored_object_id') == test.get('created_object_id')

@@ -20,6 +20,71 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             storage.peak_budget(100, [{'allocation_id': 'same', 'peak_bytes': 1}] * 2)
 
+    def test_cloud_test_is_not_carried_to_another_account_in_the_same_browser(self):
+        # Exercise the actual status projection rather than trusting browser continuity.
+        with tempfile.TemporaryDirectory(dir=ROOT / '_temp', prefix='cloud-account-') as name:
+            work = Path(name).resolve()
+            self.assertTrue(work.is_relative_to(ROOT))
+            evidence = work / '.runtime/v4-storage-audit'
+            receipts = work / '_exchange/dsh/receipts'
+            evidence.mkdir(parents=True)
+            receipts.mkdir(parents=True)
+            (evidence / 'workspace-inventory.json').write_text(json.dumps({
+                'observed_at': '2026-12-01T00:00:00+00:00', 'before': {'free': 0}}), encoding='utf8')
+            binding = {'browserSession': 'browser:fixture', 'accountTab': 'tab:fixture'}
+            reference = {'kind': 'official_username', 'sha256': 'a' * 64,
+                         'source': {'origin': 'https://passport.baidu.com', 'field_label': '用户名'}}
+            current = {'cloud_submissions': 0, 'target_verified': True, 'target': '/Worldanalysis',
+                       'browser_binding': binding, 'account_id_sha256': None, 'direct_children': [],
+                       'account_evidence': {'account_reference': reference}}
+            test = {'test_completed': True, 'target': '/Worldanalysis', 'browser_binding': binding,
+                    'account_id_sha256': None, 'account_reference': reference,
+                    'observed_at': '2026-12-09T00:00:00+00:00', 'empty_verified': True,
+                    'other_material_changed': False, 'permanent_delete_attempted': False,
+                    'recycle_bin_emptied': False, 'created_object_id': 'fixture-object',
+                    'restored_object_id': 'fixture-object',
+                    'final_parent_state': {'frozen_id_present': False},
+                    'final_recycle_bin_state': {'same_frozen_id_visible': True}}
+            def write_pointer(kind, record):
+                path = receipts / (kind + '.json')
+                raw = json.dumps(record).encode('utf8')
+                path.write_bytes(raw)
+                (evidence / (kind + '-current.json')).write_text(json.dumps({
+                    'path': path.relative_to(work).as_posix(),
+                    'sha256': storage.hashlib.sha256(raw).hexdigest()}), encoding='utf8')
+            empty_digest = storage.hashlib.sha256(b'').hexdigest()
+            cases = [
+                ('same_official_username', {}, {}, True),
+                ('sha256_of_empty_username', {'account_evidence': {'account_reference':
+                    {**reference, 'sha256': empty_digest}}}, {'account_reference':
+                    {**reference, 'sha256': empty_digest}}, False),
+                ('sha256_of_empty_uid_with_different_usernames',
+                    {'account_id_sha256': empty_digest, 'account_evidence': {'account_reference':
+                        {**reference, 'sha256': 'b' * 64}}},
+                    {'account_id_sha256': empty_digest}, False),
+                ('another_account_same_browser', {'account_evidence': {'account_reference':
+                    {**reference, 'sha256': 'b' * 64}}}, {}, False),
+                ('current_identity_missing', {'account_evidence': {}}, {}, False),
+                ('test_identity_missing', {}, {'account_reference': {}}, False),
+                ('different_stable_ids', {'account_id_sha256': 'b' * 64},
+                    {'account_id_sha256': 'c' * 64}, False),
+                ('same_stable_id', {'account_id_sha256': 'b' * 64, 'account_evidence': {}},
+                    {'account_id_sha256': 'b' * 64, 'account_reference': {}}, True),
+                ('nickname_is_not_official_username', {'account_evidence': {'account_reference':
+                    {**reference, 'source': {'origin': 'https://passport.baidu.com', 'field_label': '昵称'}}}}, {}, False),
+                ('empty_digest_is_not_identity', {'account_evidence': {'account_reference':
+                    {**reference, 'sha256': ''}}}, {'account_reference': {**reference, 'sha256': ''}}, False),
+            ]
+            for label, current_changes, test_changes, expected in cases:
+                with self.subTest(label=label):
+                    write_pointer('cloud-readback', {'result': {
+                        'dedicated_storage_readback': {**current, **current_changes}}})
+                    write_pointer('cloud-test', {'state': 'ready_for_review', 'result': {
+                        'dedicated_storage_test': {**test, **test_changes}}})
+                    report = storage.refresh_status(work)
+                    self.assertEqual(report.get('cloud_empty_test', {}).get('completed', False), expected)
+                    self.assertEqual(report['current_cloud']['target'], '/Worldanalysis')
+
     def test_formal_originals_are_rejected(self):
         with self.assertRaises(ValueError):
             storage.snapshot_path(ROOT, '整理结果/课程教材/课/原始资料/a.mp4')
