@@ -618,21 +618,34 @@ async function webTextbookPanel(params){
   const lecture=drawWebBook(box,data,book);
   if(!companion){
    const headings=[...lecture.querySelectorAll('[id^="textbook-section-"]')];
-   let furthest=0,chosen;
-   lecture.addEventListener('focusin',event=>{
-    if(headings.includes(event.target))chosen=event.target;
-   });
-   const reach=new IntersectionObserver(entries=>{
+   let furthest=0,anchored;
+   const recordReach=entries=>{
+    if(anchored)return;
     for(const entry of entries)if(entry.isIntersecting)furthest=Math.max(furthest,headings.indexOf(entry.target));
-   },{rootMargin:'0px 0px -55% 0px'});
+   };
+   const reach=new IntersectionObserver(recordReach,{rootMargin:'0px 0px -55% 0px'});
+   lecture.addEventListener('focusin',event=>{
+    const index=headings.indexOf(event.target);
+    if(index>=0){reach.takeRecords();furthest=index;anchored=event.target;}
+   });
+   lecture.addEventListener('load',event=>{
+    if(!anchored||event.target.tagName!=='IMG')return;
+    const bounds=anchored.getBoundingClientRect();
+    if(bounds.top<0||bounds.bottom>window.innerHeight)anchored.scrollIntoView({block:'start'});
+   },{capture:true,signal:reader.signal});
+   for(const name of ['wheel','touchstart','pointerdown','keydown'])window.addEventListener(name,()=>{
+    if(anchored){reach.takeRecords();anchored=null;}
+   },{capture:true,passive:true,signal:reader.signal});
    headings.forEach(heading=>reach.observe(heading));
    const previous=lastBookPosition();
    if(params.get('resume')==='1'&&previous?.book===book&&previous.edition===data.edition_sha256){
     document.getElementById(previous.section)?.focus();
    }
    window.addEventListener('pagehide',()=>{
+    recordReach(reach.takeRecords());
     reach.disconnect();
-    const section=chosen||headings[furthest];
+    anchored=null;
+    const section=headings[furthest];
     if(section)try{
      localStorage.setItem(readingPositionKey,JSON.stringify({
       book,edition:data.edition_sha256,title:data.title,section:section.id

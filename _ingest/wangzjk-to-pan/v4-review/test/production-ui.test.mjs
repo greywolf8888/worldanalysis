@@ -21,11 +21,13 @@ function harness(api, extra = {}) {
       const classes = new Set();
       this.classList = {add: key => classes.add(key), remove: key => classes.delete(key), contains: key => classes.has(key)};
     }
-    append(...children) { this.children.push(...children); }
-    prepend(...children) { this.children.unshift(...children); }
-    replaceChildren(...children) { this.children = children; }
+    append(...children) { children.forEach(child => { child.parent = this; }); this.children.push(...children); }
+    prepend(...children) { children.forEach(child => { child.parent = this; }); this.children.unshift(...children); }
+    replaceChildren(...children) { children.forEach(child => { child.parent = this; }); this.children = children; }
     remove() {}
+    focus() { for (let node = this; node; node = node.parent) node.handlers.focusin?.({target:this}); }
     querySelectorAll(selector) {
+      if (selector === '[id^="textbook-section-"]') return flatten(this).filter(node => node.id?.startsWith('textbook-section-'));
       const name = selector.includes('review-stage') ? 'reviewStage' : 'batchFolders';
       return flatten(this).filter(node => node.open && node.dataset[name]);
     }
@@ -41,8 +43,8 @@ function harness(api, extra = {}) {
   };
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
-  const document = Object.assign(new EventTarget(), {hidden: false, getElementById: () => null});
-  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,projectPageAvailable,drawWebBook})`, {
+  const document = Object.assign(new EventTarget(), {hidden: false, getElementById: id => flatten(get('workspace-body')).find(node => node.id === id) || null});
+  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,webTextbookPanel,projectPageAvailable,drawWebBook})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
     location: {pathname: '/', search: '', origin:'http://127.0.0.1:8772'}, history: {replaceState(){}}, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {},
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
@@ -64,6 +66,88 @@ const delivered = (overrides = {}) => ({
 });
 
 function texts(node) { return flatten(node).map(item => item.textContent); }
+
+async function readingSession({previous, resume=false, companion=false} = {}) {
+  const events = new Map(), storage = new Map();
+  const key = 'wa-v4-textbook-position', book = 'a'.repeat(64), edition = 'b'.repeat(64);
+  if (previous) storage.set(key, JSON.stringify({book,edition,title:'教材',section:previous}));
+  let observer;
+  class IntersectionObserver {
+    constructor(callback) { this.callback = callback; this.pending = []; observer = this; }
+    observe() {}
+    takeRecords() { return this.pending.splice(0); }
+    disconnect() { this.pending.length = 0; }
+  }
+  const {get,view} = harness(async () => ({title:'教材',edition_sha256:edition,blocks:[
+    {kind:'heading',level:1,parts:[{kind:'text',text:'第一节'}]},
+    {kind:'heading',level:2,parts:[{kind:'text',text:'第二节'}]},
+    {kind:'heading',level:2,parts:[{kind:'text',text:'第三节'}]},
+  ]}), {IntersectionObserver,window:{innerHeight:900,addEventListener:(name,fn)=>events.set(name,fn)},
+    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)}});
+  const params = new URLSearchParams({book});
+  if (resume) params.set('resume','1');
+  if (companion) { params.set('companion','c'.repeat(64)); params.set('edition',edition); }
+  await view.webTextbookPanel(params);
+  const headings = get('workspace-body').querySelectorAll('[id^="textbook-section-"]');
+  const article = flatten(get('workspace-body')).find(node => node.tag === 'article');
+  return {headings,observer,leave:()=>events.get('pagehide')?.(),saved:()=>JSON.parse(storage.get(key)||'null'),
+    input:type=>events.get(type)?.(),imageLoaded:()=>article.handlers.load?.({target:{tagName:'IMG'}}),
+    read(index) { events.get('wheel')?.(); observer.callback([{target:headings[index],isIntersecting:true}]); }};
+}
+
+for (const resume of [false,true]) test(`reading farther after ${resume?'resuming':'choosing an early chapter'} saves the later chapter`, async () => {
+  const session = await readingSession(resume?{resume:true,previous:'textbook-section-1'}:{});
+  if (!resume) session.headings[0].focus();
+  session.read(2);
+  session.leave();
+  assert.equal(session.saved().section,'textbook-section-2');
+});
+
+test('choosing an earlier chapter discards old queued observations and tracks subsequent reading', async () => {
+  const session = await readingSession();
+  session.observer.callback([{target:session.headings[2],isIntersecting:true}]);
+  session.observer.pending.push({target:session.headings[2],isIntersecting:true});
+  session.headings[0].focus();
+  session.read(1);
+  session.leave();
+  assert.equal(session.saved().section,'textbook-section-1');
+});
+
+test('leaving immediately after reaching a later chapter saves pending observations', async () => {
+  const session = await readingSession();
+  session.observer.pending.push({target:session.headings[2],isIntersecting:true});
+  session.leave();
+  assert.equal(session.saved().section,'textbook-section-2');
+});
+
+test('reading a companion preserves the main textbook position', async () => {
+  const session = await readingSession({previous:'textbook-section-1',companion:true});
+  session.leave();
+  assert.equal(session.saved().section,'textbook-section-1');
+});
+
+test('placeholder layout before any reader input does not advance the restored chapter', async () => {
+  const session = await readingSession({resume:true,previous:'textbook-section-1'});
+  session.observer.callback([{target:session.headings[2],isIntersecting:true}]);
+  session.leave();
+  assert.equal(session.saved().section,'textbook-section-1');
+});
+
+for (const type of ['wheel','touchstart','pointerdown','keydown']) test(`late images retain the restored chapter until ${type} gives the reader control`, async () => {
+  const session = await readingSession({resume:true,previous:'textbook-section-1'});
+  let top = 100;
+  session.headings[1].getBoundingClientRect = () => ({top,bottom:top+40});
+  session.headings[1].scrollIntoView = () => { top = 0; };
+  session.imageLoaded();
+  assert.equal(top,100,'an already visible chapter should stay in place');
+  top = 1200;
+  session.imageLoaded();
+  assert.equal(top,0,'a delayed image must not leave the restored chapter outside the viewport');
+  session.input(type);
+  top = -100;
+  session.imageLoaded();
+  assert.equal(top,-100,'image loading must not fight the reader after input');
+});
 
 test('folded source appendices preserve content, initial disclosure state and main reading anchors', () => {
   const {view,el}=harness();
