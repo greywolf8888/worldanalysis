@@ -110,7 +110,8 @@ def publication_assets(workspace, project, entry):
                 or any(part.startswith(".") for part in relative.parts)):
             continue
         image = relative.parts[:2] == ("课件", "原图") and relative.suffix.lower() in IMAGE_TYPES
-        companion = relative.parts[0] == "配套资料" and relative.suffix.lower() in COMPANION_TYPES
+        companion = (relative.parts[0] == "配套资料"
+                     and relative.suffix.lower() in COMPANION_TYPES | IMAGE_TYPES.keys())
         if image or companion:
             if retained is not None:
                 approved = retained.get(name)

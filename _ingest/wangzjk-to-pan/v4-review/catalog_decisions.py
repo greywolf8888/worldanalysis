@@ -14,6 +14,11 @@ MAX_OUTLINE = 160
 _OUTLINE_START = re.compile(r'^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:课程目录|课程大纲|课程核心模块|教学目录|教学大纲)\s*[:：]?$')
 _OUTLINE_END = re.compile(r'^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:适合人群|学习收获|配套资料|下载方式|网盘下载|免责声明|课程亮点)\s*[:：]?$')
 _CONDITIONS = re.compile(r'适合|适用|适配|无需.{1,12}基础|零基础|兼容|最低配置|须先|仅支持|需要自备')
+_AUDIENCE_PREFIX = re.compile(r'^(?:[-*•]\s+|(?:\d+|[零一二三四五六七八九十百千万]+)[.．、)）]\s*|'
+                              r'[(（](?:\d+|[零一二三四五六七八九十百千万]+)[)）]\s*)')
+_AUDIENCE_HEADING = re.compile(r'^(?:适[合用](?:学习)?人群|适[合用]对象|面向人群)\s*[:：]?$')
+_AUDIENCE_END = re.compile(r'^(?:课程目录|课程大纲|课程核心模块|教学目录|教学大纲|学习(?:后的)?收获|'
+                           r'课程介绍|课程内容简介|课程亮点|配套资料|下载方式|网盘下载|免责声明)\s*[:：]?$')
 _METHOD = re.compile(r'讲解|演示|实操|步骤|教程|操作|工作流|软件功能|支持将|用于.{2,16}(?:编辑|生成|制作)')
 _MONETIZATION = re.compile(r'广告分成|平台分成|带货佣金|达人佣金|流量主|挂小黄车|接单|付费咨询|订阅收费|销售商品|'
                           r'变现(?:路径|模式|方式)|收费模式|靠.{2,20}(?:获客|承接订单|变现)')
@@ -96,6 +101,26 @@ def chosen_lines(lines, pattern, maximum):
     result = []
     for line in lines:
         if pattern.search(line) and (entry := visible(line)) and entry not in result:
+            result.append(entry)
+        if len(result) == maximum:
+            break
+    return result
+
+
+def condition_lines(lines, maximum):
+    """Read concrete audience list items; headings alone do not describe a condition."""
+    result = []
+    in_audience = False
+    for raw in lines:
+        line = raw.strip().replace('\u200b', '')
+        prefix = _AUDIENCE_PREFIX.match(line)
+        label = line[prefix.end():] if prefix else line
+        if _AUDIENCE_HEADING.fullmatch(label):
+            in_audience = True
+            continue
+        if in_audience and (_AUDIENCE_END.fullmatch(label) or not prefix or not label.strip()):
+            in_audience = False
+        if (in_audience or _CONDITIONS.search(line)) and (entry := visible(line)) and entry not in result:
             result.append(entry)
         if len(result) == maximum:
             break
@@ -191,7 +216,7 @@ def summary(row, progress_fields):
         'published_at':row.get('published_at'), 'introduction':published_intro(source_coverage),
         'author':named_author(row, lines), 'objective':visible(analysis.get('goal')),
         'methods':method_lines(lines, outline),
-        'tools':list(tools.values())[:8], 'conditions':chosen_lines(lines, _CONDITIONS, 3),
+        'tools':list(tools.values())[:8], 'conditions':condition_lines(lines, 3),
         'monetization':chosen_lines(lines, _MONETIZATION, 3), 'costs':chosen_lines(lines, _COST, 3),
         'materials':material_lines(lines),
     }

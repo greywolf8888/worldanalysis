@@ -129,6 +129,13 @@ class WebReaderTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
+        guide_image_name = "配套资料/同版指南图.png"
+        guide_image = self.root / guide_image_name
+        guide_image.write_bytes(b"registered guide image")
+        self.asset.write_text(self.asset.read_text(encoding="utf-8")
+                              + "\n![指南图](同版指南图.png)\n![未登记图](未登记.png)\n", encoding="utf-8")
+        self.edition.assets.update({guide_image_name: self.digest(guide_image.read_bytes()),
+                                    self.asset_name: self.digest(self.asset.read_bytes())})
         parent_body = "# Signed parent\n"
         parent = self.digest(parent_body.encode("utf-8"))
         child = self.edition.fingerprint
@@ -147,6 +154,7 @@ class WebReaderTests(unittest.TestCase):
                         "retained": {
                             self.image_name: {"sha256": self.edition.assets[self.image_name], "role": "figure"},
                             self.asset_name: {"sha256": self.edition.assets[self.asset_name], "role": "companion"},
+                            guide_image_name: {"sha256": self.edition.assets[guide_image_name], "role": "companion"},
                         }})
         save(preserved / "install.json", {"record_type": "course_preservation_install", "entry": str(self.entry),
             "parent_body_sha256": parent, "derived_body_sha256": child, "manifest_sha256": self.digest(manifest.read_bytes())})
@@ -169,6 +177,14 @@ class WebReaderTests(unittest.TestCase):
                 "book": self.edition.book, "edition": child, "companion": self.digest(self.asset_name.encode("utf-8")),
             }))
             self.assertEqual(companion["blocks"][0]["kind"], "table")
+            image = companion["blocks"][1]
+            self.assertEqual((image["kind"], image["text"]), ("image", "指南图"))
+            raw, mime = web_read(local, self.root, "asset", image["target"].split("?", 1)[1])
+            self.assertEqual((raw, mime), (guide_image.read_bytes(), "image/png"))
+            self.assertEqual(companion["blocks"][2]["parts"][0]["kind"], "desktop_only")
+            guide_image.write_bytes(b"changed after publication")
+            with self.assertRaisesRegex(ValueError, "版本已变化"):
+                web_read(local, self.root, "asset", image["target"].split("?", 1)[1])
             with self.assertRaisesRegex(ValueError, "不属于本版"):
                 asset_content(edition, self.digest(parent_only.encode("utf-8")))
             save(manifest_path, {"projects": [{"id": "course", "package": str(package),
