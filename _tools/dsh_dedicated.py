@@ -2678,6 +2678,9 @@ def main(argv=None):
     auto_readback.add_argument('transfer_task_id')
     notify = commands.add_parser('notify-readback', help='通知专用 DSH 读取既有只读任务')
     notify.add_argument('task_id')
+    for action in ('notify-cloud-cleanup', 'check-cloud-cleanup-dispatch', 'reserve-cloud-cleanup-operation'):
+        command = commands.add_parser(action, help='核对账号、保全、确切云范围与独立授权后接续原云任务')
+        command.add_argument('task_id')
     transfer = commands.add_parser('notify-transfer', help='派发已切换且已授权的单份正式转存任务')
     transfer.add_argument('task_id')
     download = commands.add_parser('download-status', help='只读核对单项下载门禁、回执及本地文件')
@@ -2747,6 +2750,12 @@ def main(argv=None):
             record = ensure_saved_download_readback(args.transfer_task_id)
         elif args.action == 'notify-readback':
             record = notify_readback(args.task_id)
+        elif args.action in ('notify-cloud-cleanup', 'check-cloud-cleanup-dispatch', 'reserve-cloud-cleanup-operation'):
+            install_v4_import_path()
+            from cloud_cleanup_dispatch import check_dispatch, reserve_operation
+            record = (reserve_operation if args.action == 'reserve-cloud-cleanup-operation' else check_dispatch)(PROJECT, args.task_id)
+            if args.action == 'notify-cloud-cleanup':
+                record = notify_bound_task('dsh_send_dedicated_cloud_cleanup', {'taskId': args.task_id})
         elif args.action == 'notify-transfer':
             record = notify_transfer(args.task_id)
         elif args.action == 'download-status':

@@ -311,13 +311,15 @@ class CourseAutoQueue(unittest.TestCase):
         server = SimpleNamespace(course_local_enabled=True, transfer_desktop_enabled=True, transfer_worker=None,
                                  snapshot=SimpleNamespace(lock=MagicMock(),
                                                           get=lambda: (None, None, SimpleNamespace(crawl={}), True)))
-        with patch.object(queue, "start_due", tick):
+        review_tick = Mock()
+        with patch.object(queue, "start_due", tick), patch.object(queue, "start_review_due", review_tick):
             LocalServer.recover_transfer_dispatch(server)
             server.transfer_worker = Mock(poll=Mock(return_value=None))
             LocalServer.recover_transfer_dispatch(server)
             server.transfer_desktop_enabled = False
             LocalServer.recover_transfer_dispatch(server)
         self.assertEqual(3, tick.call_count)
+        self.assertEqual(3, review_tick.call_count)
 
     def test_codec_observes_the_original_queued_turn_and_its_actual_model(self):
         moment = datetime.now(timezone.utc).replace(microsecond=0)
@@ -468,6 +470,53 @@ class CourseAutoQueue(unittest.TestCase):
             self.assertEqual(proof, queue.consume_work(self.workspace, self.config, offer, ref, receipt, batch, row))
             self.assertEqual("start", course.call_args.args[1])
             spawn.assert_called_once()
+
+    def test_completed_offer_duplicate_returns_existing_result_without_old_turn_or_work(self):
+        offer = {"record_id": "offer-" + "a" * 40, "attempt_id": "attempt", "group_id": "group",
+                 "course": self.identity, "consumer": self.config}
+        ref = {"path": queue.OFFERS + offer["record_id"] + ".json", "sha256": "b" * 64}
+        package = self.workspace / "package"
+        claimed = queue.phase_record(self.workspace, offer, ref, "claimed", turn_id="old-turn",
+            package=str(package), source_sha256="c" * 64, manifest_row_sha256="d" * 64)
+        row = dict(self.row, status="已分析（核心待补）", package=str(package), source_sha256="c" * 64,
+                   last_changed="2026-12-10T20:00:00+08:00")
+        import processing_round
+        finished = processing_round.round_state("finished", "source_insufficient", "received_scope_textbook")
+        with (patch.object(queue, "course_row", return_value=(self.manifest, {}, row)),
+              patch.object(processing_round, "project_round", return_value=finished) as checked,
+              patch.object(queue, "consumer_ack", side_effect=ValueError("old turn is no longer active")) as ack,
+              patch.object(queue, "course_command") as command,
+              patch.object(queue.subprocess, "Popen") as launch):
+            result = queue.consume_claim(self.workspace, self.config, offer, ref, package)
+            self.assertEqual(result["state"], "finished")
+            self.assertEqual(result["outcome_type"], "received_scope_textbook")
+            self.assertEqual(result["source_sha256"], claimed["source_sha256"])
+            self.assertEqual(result, queue.consume_work(self.workspace, self.config, offer, ref, claimed, {}, row))
+            ack.assert_not_called(); command.assert_not_called(); launch.assert_not_called()
+            checked.assert_called()
+            with self.assertRaisesRegex(ValueError, "目录"):
+                queue.consume_claim(self.workspace, self.config, offer, ref, self.workspace / "other")
+
+    def test_completed_offer_does_not_hide_changed_intake_or_unverified_round(self):
+        offer = {"record_id": "offer-" + "a" * 40, "attempt_id": "attempt", "group_id": "group",
+                 "course": self.identity, "consumer": self.config}
+        ref = {"path": queue.OFFERS + offer["record_id"] + ".json", "sha256": "b" * 64}
+        package = self.workspace / "package"
+        queue.phase_record(self.workspace, offer, ref, "claimed", turn_id="old-turn",
+            package=str(package), source_sha256="c" * 64, manifest_row_sha256="d" * 64)
+        row = dict(self.row, status="已验收", package=str(package), source_sha256="c" * 64,
+                   last_changed="2026-12-10T20:00:00+08:00")
+        import processing_round
+        with (patch.object(queue, "course_row", return_value=(self.manifest, {}, row)) as current,
+              patch.object(processing_round, "project_round", return_value={"processing_round_status": "waiting_review"}),
+              patch.object(queue, "consumer_ack") as ack,
+              patch.object(queue, "course_command") as command):
+            with self.assertRaisesRegex(ValueError, "终态"):
+                queue.consume_claim(self.workspace, self.config, offer, ref, package)
+            current.side_effect = ValueError("同版完整实收已变化")
+            with self.assertRaisesRegex(ValueError, "实收已变化"):
+                queue.consume_claim(self.workspace, self.config, offer, ref, package)
+            ack.assert_not_called(); command.assert_not_called()
 
     def test_configuration_rejects_changed_formal_role(self):
         config = {**self.config, "enabled": True}

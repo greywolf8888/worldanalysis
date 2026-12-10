@@ -256,6 +256,23 @@ class ProductionProjection(unittest.TestCase):
             stage = display()
             self.assertEqual(stage['phase'], 'archive_pending')
             self.assertNotIn('reader_href', stage)
+            # Modern semantic identities must use their own receipt path; an old
+            # edition's late pass is history, not readiness of the new request.
+            old_review = deepcopy(review)
+            review['snapshot']['semantic_review_schema'] = 1
+            (work / '验收填写模板.json').write_bytes(compact(review))
+            review_path.write_bytes(compact(review))
+            modern = {**identity, 'semantic_review_schema': 1,
+                      'received_review_sha256': digest({key: review.get(key) for key in fields})}
+            modern_receipt = receipts / f'{digest(modern)}.json'
+            request.write_bytes(compact({**pending, **modern, 'receipt_path': str(modern_receipt)}))
+            self.assertEqual(display()['phase'], 'review')
+            modern_receipt.write_bytes(compact({**modern, 'decision': '通过',
+                                                'reviewer': {'thread_id': 'named-independent'}}))
+            self.assertEqual(display()['phase'], 'archive_pending')
+            (work / '验收填写模板.json').write_bytes(compact(old_review))
+            review_path.write_bytes(compact(old_review))
+            request.write_bytes(compact(pending))
             receipt.write_bytes(compact({**identity, 'body_sha256': digest('old body'), 'decision': '通过',
                                          'reviewer': {'thread_id': 'named-independent'}}))
             self.assertEqual(display()['phase'], 'analysis')

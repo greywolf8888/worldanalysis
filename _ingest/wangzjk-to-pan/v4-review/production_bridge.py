@@ -13,6 +13,7 @@ import sys
 from threading import Lock
 from time import monotonic
 from typing import NamedTuple
+from production_events import projection_version
 from urllib.parse import unquote
 from course_completion import checked_file, completion_fields, current_received_issue, verified_companion_install
 from course_followups import CourseFollowups
@@ -264,6 +265,7 @@ def bound_course_review_stage(workspace, project, registration, source, package,
                 or body_sha != snapshot.get('text_sha256') or body_sha != request.get('body_sha256')
                 or expected_body not in (None, '', body_sha)
                 or request.get('companions') != snapshot.get('companions')
+                or request.get('semantic_review_schema') != snapshot.get('semantic_review_schema')
                 or request.get('scope_sha256') != digest(review['source_scope'])
                 or request.get('received_review_sha256') != digest({key: review.get(key) for key in received_fields})
                 or review.get('reader_task') and request.get('reader_task_sha256') != digest(review['reader_task'])):
@@ -278,7 +280,7 @@ def bound_course_review_stage(workspace, project, registration, source, package,
                         != registration.get('content_sha256'))):
                 return None
         identity = {key: request[key] for key in ('schema', 'body_sha256', 'scope_sha256', 'facts_sha256')}
-        for key in ('companions', 'scope_review_sha256', 'received_review_sha256', 'reader_task_sha256'):
+        for key in ('companions', 'scope_review_sha256', 'received_review_sha256', 'reader_task_sha256', 'semantic_review_schema'):
             if key in request:
                 identity[key] = request[key]
         receipts = workspace / '.runtime/independent-fact-reviews'
@@ -701,6 +703,7 @@ class LocalProjection:
         self.lib=lib;self.load=load;self.guard=Lock();self.last_good=None;self.loaded_at=-10000000
         self.followups=CourseFollowups(BASE)
         self.last_result=None
+        self.last_input_version=None
         self.history_guard=Lock(); self.history_at=-float('inf'); self.history=[]
         self.history_read_at=None; self.history_observed_at=None; self.history_display={}; self.history_count_known=False
         self.textbook_guard=Lock(); self.textbook_snapshot=None; self.textbook_history_snapshot=None; self.textbook_pages={}
@@ -718,13 +721,25 @@ class LocalProjection:
         else:self.crawl={'phase':'unavailable','global_holds':[],'revision':None}
     def get(self):
         with self.guard:
-            if monotonic()-self.loaded_at<PROJECTION_CACHE_SECONDS:return self.last_result
+            inputs=projection_version(BASE,self.last_good)
+            if monotonic()-self.loaded_at<PROJECTION_CACHE_SECONDS and inputs==self.last_input_version:return self.last_result
             try:
-                d=self.load(); self.last_good=d
+                watched=self.last_good
+                d=self.load()
+                if projection_version(BASE,watched)!=inputs:
+                    raise ValueError('production inputs changed during projection')
+                expanded=projection_version(BASE,d)
+                if expanded!=inputs:
+                    # A first observation can discover additional registered
+                    # manifests. Rebuild once under those exact dependencies.
+                    watched=d;inputs=expanded;d=self.load()
+                    if projection_version(BASE,watched)!=inputs or projection_version(BASE,d)!=inputs:
+                        raise ValueError('production inputs changed during initial projection')
+                self.last_good=d
                 result={'data':d,'sync_state':'live' if d['projection_status']=='available' else 'partial','observed_at':d['observed_at']}
             except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,AssertionError):
                 result={'data':self.last_good,'sync_state':'pending_sync','observed_at':(self.last_good or {}).get('observed_at')}
-            self.last_result=result;self.loaded_at=monotonic();return result
+            self.last_result=result;self.loaded_at=monotonic();self.last_input_version=inputs;return result
     def analysis_anchor(self, project_id):
         script = BASE / '.runtime/course-production-worktree/_tools/course_production/analysis_priority_order.py'
         if script.resolve(strict=True) != script or not script.is_file():
@@ -770,10 +785,20 @@ class LocalProjection:
         if not companions_readable:
             completion['textbook'] = 'companions_unavailable'
             completion.pop('cleanup', None)
+        historical_publication = False
+        if (f and integrity == 'same_registered_bytes' and bk.get('relation') == 'own'
+                and completion.get('textbook') == 'historical_readable'
+                and ac.get('state') == 'historical_same_edition'):
+            try:
+                from web_reader import publication_assets
+                historical_publication = publication_assets(BASE, p, f) is not None
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                pass
         web_reader_id = (sha256(href.encode('utf-8')).hexdigest()
                          if href and integrity in ('same_registered_bytes', 'same_verified_independent_derivative')
                          and (integrity == 'same_registered_bytes' or preservation['formal_reader_state'] == 'verified')
-                         and completion.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')
+                         and (completion.get('textbook') in ('received_scope_usable', 'core_usable', 'documented_scope_usable')
+                              or historical_publication)
                          else None)
         return {'project_id':p.get('local_project_id'),'title':safe_text(p.get('title'),500),'category':p.get('category'),'sequence':p.get('sequence'),
                 'link_basis':basis,'receipt_status':p.get('batch_status'),'directory_present':dw.get('directory_present'),'download_complete':dw.get('download_complete'),
@@ -1167,6 +1192,8 @@ class LocalProjection:
                               'course_completion': {'textbook': 'historical_readable'},
                               'obsidian_href': obsidian_href(path),
                               'historical_readback_date': row.get('historical_readback_date') if day else None}
+            from web_reader import historical_web_book_id
+            items[identity]['web_book_id'] = historical_web_book_id(BASE, row)
         return items, unavailable
 
     def textbook_index(self, data):

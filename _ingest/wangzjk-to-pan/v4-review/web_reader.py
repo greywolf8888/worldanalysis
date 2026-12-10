@@ -122,6 +122,126 @@ def publication_assets(workspace, project, entry):
     return assets
 
 
+HISTORICAL_INDEX = Path("整理结果/.course-dispatch/历史教材关联.json")
+HISTORICAL_KIND = "worldanalysis_historical_textbook_bindings"
+HISTORICAL_STATE = "historical_same_edition_readback"
+
+
+def historical_records(workspace):
+    data = json.loads(checked_file(workspace / HISTORICAL_INDEX, workspace, 1_000_000))
+    rows = data.get("entries")
+    if (data.get("schema") != 1 or data.get("kind") != HISTORICAL_KIND
+            or not isinstance(rows, list) or len(rows) > 1024
+            or any(not isinstance(row, dict) for row in rows)):
+        raise ValueError("历史教材登记暂不可核实。")
+    return rows
+
+
+def historical_path(workspace, name):
+    if (not isinstance(name, str) or not name or "\\" in name or ":" in name
+            or any(part in (".", "..") for part in PurePosixPath(name).parts)
+            or PurePosixPath(name).as_posix() != name or PurePosixPath(name).is_absolute()):
+        raise ValueError("历史教材路径不属于登记范围。")
+    return workspace / name
+
+
+def historical_edition(workspace, row):
+    """Read an exact historical registration; it does not create an own project or a new sign-off."""
+    workspace = Path(workspace).absolute()
+    rows = historical_records(workspace)
+    if (not isinstance(row, dict) or row.get("status") != HISTORICAL_STATE
+            or sum(item.get("id") == row.get("id") for item in rows) != 1
+            or sum(item.get("entry") == row.get("entry") for item in rows) != 1
+            or row not in rows):
+        raise ValueError("历史教材身份不唯一或已经变化。")
+    edition, original, source_hash = (row[key] for key in ("edition_sha256", "original_edition_sha256", "source_sha256"))
+    if any(not isinstance(value, str) or not HEX.fullmatch(value) for value in (edition, original, source_hash, row["intake_sha256"])):
+        raise ValueError("历史教材版本依据不完整。")
+    identity = sha256(f"worldanalysis-historical-textbook-v1\0{source_hash}\0{original}".encode()).hexdigest()
+    if row.get("id") != "historical_" + identity:
+        raise ValueError("历史教材来源身份不符。")
+    entry, vault, package, source = (historical_path(workspace, row[key]) for key in ("entry", "vault", "package", "source"))
+    if (vault not in reader_roots(workspace) or not entry.is_relative_to(vault)
+            or entry.parent.name != "课件" or entry.parent.parent.name != row["title"]
+            or entry.name != row["title"] + ".md" or source != entry.parent.parent / "原始资料"
+            or package == workspace / "整理结果" or not package.is_relative_to(workspace / "整理结果")):
+        raise ValueError("历史教材不属于当前正式阅读位置。")
+    check_reader_path(entry, (vault,))
+    marker = json.loads(checked_file(package / ".course/project.json", package, 128_000))
+    intake = checked_file(package / ".course/ledger/intake.json", package, 4_000_000)
+    if marker.get("schema") != 1 or Path(marker.get("origin", ".")) != source or sha256(intake).hexdigest() != row["intake_sha256"]:
+        raise ValueError("历史教材来源与制作包不一致。")
+    pub = historical_path(workspace, row["publication_receipt"])
+    delivery_path = historical_path(workspace, row["reader_receipt"])
+    if (pub != package / ".course/ledger/publications" / (edition + ".json")
+            or delivery_path != package / ".course/ledger/obsidian-delivery.json"):
+        raise ValueError("历史教材回执不属于登记制作包。")
+    signed = json.loads(checked_file(pub, package, 4_000_000))
+    delivery = json.loads(checked_file(delivery_path, package, 128_000))
+    body = checked_file(entry, vault, BODY_LIMIT)
+    snapshot, outputs = signed["review"]["snapshot"], signed["outputs"]
+    observation = delivery.get("observation") or {}
+    if (signed.get("schema") != 1 or not isinstance(signed.get("body"), str)
+            or not isinstance(outputs, dict) or len(outputs) > 2000
+            or sha256(body).hexdigest() != edition or sha256(signed["body"].encode()).hexdigest() != edition
+            or snapshot.get("text_sha256") != edition or outputs.get("课件/00 开始学习.md") != edition
+            or Path(delivery.get("entry", ".")) != entry or delivery.get("sha256") != edition
+            or delivery.get("uri") != obsidian_href(entry) or delivery.get("installed_at") != row.get("historical_readback_timestamp")
+            or Path(observation.get("entry", ".")) != entry or observation.get("sha256") != edition
+            or observation.get("reopened") is not True or observation.get("reached_bottom") is not True
+            or observation.get("mode") != "preview"):
+        raise ValueError("历史教材正文或原同版阅读依据已经变化。")
+    images, companions = snapshot.get("images"), snapshot.get("companions") or {}
+    if not isinstance(images, dict) or not isinstance(companions, dict):
+        raise ValueError("历史教材资产许可不完整。")
+    if any(not isinstance(name, str) or not name.startswith("原图/")
+           or outputs.get("课件/" + name) != digest for name, digest in images.items()):
+        raise ValueError("历史教材配图清单与出版不一致。")
+    assets = {}
+    for name, digest in outputs.items():
+        relative = PurePosixPath(name)
+        if (relative.is_absolute() or relative.as_posix() != name or "\\" in name or ":" in name
+                or any(part.startswith(".") for part in relative.parts)
+                or not isinstance(digest, str) or not HEX.fullmatch(digest)):
+            raise ValueError("历史教材资产路径或版本无效。")
+        image = relative.parts[:2] == ("课件", "原图") and relative.suffix.lower() in IMAGE_TYPES
+        companion = relative.parts[0] == "配套资料" and relative.suffix.lower() in COMPANION_TYPES | IMAGE_TYPES.keys()
+        if not (image or companion):
+            continue
+        approved = images.get(name.removeprefix("课件/")) if image else companions.get(name)
+        path = entry.parent.parent / name
+        if (approved != digest or path.resolve(strict=True) != path or not path.is_file()
+                or path.stat().st_size > ASSET_LIMIT):
+            raise ValueError("历史教材配图或配套暂不可核实。")
+        assets[name] = digest
+    href = obsidian_href(entry)
+    return Edition(entry, row["title"], href, web_book_id(href), edition, body.decode("utf-8-sig"), assets)
+
+
+def historical_web_book_id(workspace, row):
+    try:
+        return historical_edition(workspace, row).book
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return None
+
+
+def resolve_historical_edition(workspace, book_id):
+    try:
+        candidates = []
+        for row in historical_records(workspace):
+            try:
+                href = obsidian_href(historical_path(workspace, row.get("entry")))
+            except (ValueError, TypeError):
+                continue
+            if web_book_id(href) == book_id:
+                candidates.append(row)
+        if len(candidates) == 1:
+            return historical_edition(workspace, candidates[0])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        pass
+    raise ValueError("历史教材尚未核实或已经变化。")
+
+
 def resolve_edition(local, workspace, book_id):
     data = local.reader_data()
     candidates = []
@@ -129,6 +249,8 @@ def resolve_edition(local, workspace, book_id):
         value = (project.get("textbook") or {}).get("entry")
         if isinstance(value, str) and web_book_id(obsidian_href(Path(value))) == book_id:
             candidates.append((Path(value), project))
+    if not candidates:
+        return resolve_historical_edition(workspace, book_id)
     owners = [(path, project) for path, project in candidates if project["textbook"].get("relation") == "own"]
     if len(owners) != 1:
         raise ValueError("教材尚未核实或已变化。")

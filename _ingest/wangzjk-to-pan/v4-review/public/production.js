@@ -163,6 +163,44 @@ function localProjects(summary,projects){
  }
  return section;
 }
+function cloudCleanupProgress(cleanup){
+ const result=cleanup?.cloud_cleanup,workflow=result?.workflow;
+ if(cleanup?.sync_state!=='live'||cleanup.cloud_basis_current===false||!result||!workflow||!Array.isArray(workflow.entries)||typeof workflow.state!=='string'
+   ||!counted(result.evaluated_mothers)||!counted(result.local_candidate_count)||!counted(result.needs_identity_count)
+   ||typeof result.account_readback?.path!=='string'||!webBookId.test(result.account_readback?.sha256||'')
+   ||typeof workflow.candidate_evaluation_complete!=='boolean')return null;
+ const states={not_calculated:'尚未计算',needs_identity:'身份待核',retain:'保留',awaiting_dsh:'待网盘核对',
+  awaiting_dsh_scope:'待核对网盘范围',awaiting_fresh_scope:'待更新网盘核对',awaiting_authorization:'待授权',executable:'可执行',
+  result_unknown:'结果待核',needs_reconcile:'结果待核',dispatch_rejected:'执行受限',recycled:'已回收',
+  no_qualified_objects:'当前无合格对象'};
+ const explanations={
+  needs_identity:'需要核对当前账号、项目及资料版本。',retain:'当前资料继续保留。',
+  awaiting_dsh:'等待网盘助手核对当前账号与具体对象。',
+  awaiting_dsh_scope:'等待核对当前母目录范围与保全依据。',
+  awaiting_fresh_scope:'上次范围核对已过期，等待当前账号的新读回后接续。',
+  awaiting_authorization:'确切对象已核对，等待适用于本次清理的授权。',
+  executable:'已核对本次范围与有效授权，等待执行结果。',
+  result_unknown:'先核对原操作和网盘结果，再决定后续处理。',
+  needs_reconcile:'先核对原操作和网盘结果，再决定后续处理。',
+  dispatch_rejected:'当前任务未获接收，需核对执行限制。',recycled:'已核实同一对象的回收结果。'
+ };
+ const view=el('section',null,'cloud-cleanup-progress');view.append(el('h4','云端清理进度'));
+ const state=el('p',states[workflow.state]||'待核实','status-note');state.setAttribute('role','status');view.append(state);
+ const count=value=>counted(value)?fmt(value):'待核实';
+ const deletable=cleanup.sync_state==='live'&&workflow.candidate_evaluation_complete===true?workflow.new_delete_candidates:null;
+ view.append(factTable([['本次检查对象',count(result.evaluated_mothers)],['本地可移交',count(result.local_candidate_count)],
+  ['身份待核',count(result.needs_identity_count)],['当前可清理项目',count(deletable)],
+  ['已具备执行条件',count(workflow.executable_count)],['本轮已回收项目',count(workflow.recycled_count)]]));
+ for(const entry of workflow.entries){
+  if(!entry||typeof entry!=='object')continue;
+  const title=typeof entry.title==='string'&&entry.title.trim()&&entry.title.trim()!==String(entry.cloud_root_id||'')&&!/[a-f0-9]{32,}/i.test(entry.title)
+   ?entry.title.trim().slice(0,500):'网盘项目';
+  const item=el('details',null,'local-project');item.append(el('summary',title+' · '+(states[entry.state]||'待核实')));
+  const explanation=explanations[entry.state];if(explanation)item.append(el('p',explanation,'status-note'));
+  view.append(item);
+ }
+ return view;
+}
 function preservationStatus(preservation,cleanup){
  const known=value=>counted(value)?fmt(value):'待核实';
  const bytes=value=>counted(value)?showSize(value):'待核实';
@@ -242,24 +280,31 @@ function preservationStatus(preservation,cleanup){
  ]));
  appendObjects(copies,'redundant_copies');
  const cloud=progressSection('百度网盘');
- const currentCloud=maintenance?.current_cloud;
+ const workflowView=cloudCleanupProgress(cleanup);
+ const currentCloud=cleanup?.cloud_basis_current===false?null:maintenance?.current_cloud;
  if(currentCloud){
   cloud.append(factTable([
    ['本次核对目录',currentCloud.target],
    ['官网已用 / 总容量',currentCloud.capacity?.raw_display],
    ['直属项目',counted(currentCloud.direct_child_count)?fmt(currentCloud.direct_child_count):null],
-   ['课程资料',currentCloud.cloud_submissions===0?'本轮未清理':null]
+   ['课程资料',!workflowView&&currentCloud.cloud_submissions===0?'本轮未清理':null]
   ]));
   if(maintenance.cloud_empty_test?.completed)cloud.append(factTable([
    ['专门空目录验证','删除、恢复和再次回收均已确认'],['测试目录现状','已移入回收站']
   ]));
  }
- cloud.append(factTable([
-  ['新增可清理候选',known(cleanup?.sync_state==='live'&&cleanup.candidate_evaluation_complete===true?cleanup.new_delete_candidates:null)],
-  ['历史账号回收记录',known(cleanup?.historic_exact_recycled)],
-  ['本轮课程资料回收',currentCloud?.cloud_submissions===0?'未执行':bytes(cleanup?.actual_cloud_recycle_bytes)]
+ if(!currentCloud&&maintenance?.cloud_empty_test?.completed)cloud.append(factTable([
+  ['专门空目录历史验证','已有删除、恢复及再次回收记录']
  ]));
- appendObjects(cloud,'cloud_roots');
+ if(workflowView)cloud.append(workflowView);
+ cloud.append(factTable([
+  ...(!workflowView?[
+   ['新增可清理候选',cleanup?.cloud_basis_current===false?'待核实':cleanup?.cloud_candidate_state==='not_calculated'?'尚未计算':known(cleanup?.sync_state==='live'&&cleanup.candidate_evaluation_complete===true?cleanup.new_delete_candidates:null)],
+   ['本轮课程资料回收',currentCloud?.cloud_submissions===0?'未执行':bytes(cleanup?.actual_cloud_recycle_bytes)]
+  ]:[]),
+  ['历史账号回收记录',known(cleanup?.historic_exact_recycled)]
+ ]));
+ if(!workflowView&&cleanup?.cloud_basis_current!==false)appendObjects(cloud,'cloud_roots');
  const settings=el('a','保存位置','detail-link');
  settings.href='/control#control-paths';
  const hasCopies=Boolean(groups?.redundant_copies?.length||preservation?.cleanup_states?.candidate_present>0
@@ -292,6 +337,37 @@ function visibleProgressPoll(signal,isActive,refresh){
  signal.addEventListener('abort',cancel,{once:true});
  document.addEventListener('visibilitychange',()=>schedule(0),{signal});
  return {cancel,schedule};
+}
+function watchProductionVersion(reader,refresh){
+ if(typeof fetch!=='function')return {ready:Promise.resolve(),start(){}};
+ let timer,request,version,reading=false,started=false,stopped=false,failures=0;
+ const cancel=()=>clearTimeout(timer);
+ function schedule(delay=1500*Math.pow(2,Math.min(failures,4))){
+  cancel();
+  if(started&&!stopped&&!reader.signal.aborted&&!document.hidden)timer=setTimeout(read,delay);
+ }
+ async function read(){
+  cancel();
+  if(stopped||reading||reader.signal.aborted||document.hidden)return;
+  reading=true;request=new AbortController();
+  const timeout=setTimeout(()=>request?.abort(),1500);
+  try{
+   const response=await fetch('/api/production-version',{cache:'no-store',credentials:'omit',signal:request.signal});
+   if(response.status===404||response.status===405){stopped=true;return;}
+   if(!response.ok)throw new Error('Version unavailable');
+   const data=await response.json();
+   if(data?.state!=='observed'||!webBookId.test(data.version||'')||!Number.isFinite(Date.parse(data.observed_at)))throw new Error('Version unavailable');
+   if(reader.signal.aborted||document.hidden)return;
+   if(started&&data.version!==version){
+    if(await refresh()===false)throw new Error('View unavailable');
+   }
+   version=data.version;failures=0;
+  }catch{failures+=1;}
+  finally{clearTimeout(timeout);request=null;reading=false;schedule();}
+ }
+ reader.signal.addEventListener('abort',()=>{stopped=true;cancel();request?.abort();},{once:true});
+ document.addEventListener('visibilitychange',()=>{cancel();if(!document.hidden)schedule(0);},{signal:reader.signal});
+ return {ready:read(),start(initialReady=true){started=true;if(initialReady===false)version=undefined;schedule();}};
 }
 function retryNotice(text,retry){
  const notice=el('div',null,'panel-notice');
@@ -404,7 +480,7 @@ function groupInProgress(report){
  }
  return Boolean(report&&(report.processing_round_status?report.processing_round_status!=='finished':report.state!=='projects_delivered'));
 }
-function localPanel(){
+async function localPanel(){
  const reader=readProductionPanel('进行中');
  const notice=el('div'),current=el('div'),batches=el('div'),directory=el('div');
  notice.append(el('p','加载中…','status-note'));
@@ -461,7 +537,7 @@ function localPanel(){
   return {...previous,items:previous.items.map(report=>updates.get(report?.group_id)||report)};
  }
  async function refresh(includeDirectory=false,reloadGroups=includeDirectory){
-  if(reading||!canRenderProduction(reader))return;
+  if(reading||!canRenderProduction(reader))return false;
   poll.cancel();
   reading=true;
   const requests=[api('/api/local-status',undefined,{signal:reader.signal}),readGroups(reloadGroups)];
@@ -485,18 +561,44 @@ function localPanel(){
   notice.replaceChildren(...(partial?[retryNotice(anyVisible?'部分记录暂不可核实。':'处理记录暂不可读。',
    ()=>void refresh(localReady!=='live',true))]:[]));
   poll.schedule();
+  return summaryReady&&groupsReady;
  }
- return refresh(true);
+ const changes=watchProductionVersion(reader,()=>refresh(false,true));
+ await changes.ready;
+ const ready=await refresh(true);
+ changes.start(ready);
+ return ready;
 }
 async function cleanupPanel(){
  const reader=readProductionPanel('资料与空间'),box=$('workspace-body');
- const reads=await Promise.allSettled(['/api/local-status','/api/cleanup-readiness']
-  .map(path=>api(path,undefined,{signal:reader.signal})));
- if(!canRenderProduction(reader))return;
- const [summary,cleanup]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
- const notices=summary?.sync_state==='live'&&cleanup?.sync_state==='live'?[]:
-  [retryNotice('部分空间记录暂无法核实。',()=>void cleanupPanel())];
- box.replaceChildren(...notices,...preservationStatus(summary?.local_preservation,cleanup));
+ let lastSummary,lastCleanup;
+ async function refresh(){
+  const reads=await Promise.allSettled(['/api/local-status','/api/cleanup-readiness']
+   .map(path=>api(path,undefined,{signal:reader.signal})));
+  if(!canRenderProduction(reader))return false;
+  const [summary,cleanup]=reads.map(reply=>reply.status==='fulfilled'?reply.value:null);
+  if(['live','partial'].includes(summary?.sync_state))lastSummary=summary;
+  if(['live','partial'].includes(cleanup?.sync_state))lastCleanup=cleanup;
+  const ready=summary?.sync_state==='live'&&cleanup?.sync_state==='live'&&cleanup.cloud_basis_current!==false;
+  const notices=ready?[]:[retryNotice('部分空间记录暂无法核实。',()=>void refresh())];
+  const scroll=window.scrollY;
+  const expanded=new Set(Array.from(box.querySelectorAll('details[open]'),node=>node.querySelector('summary')?.textContent));
+  const displayCleanup=cleanup?.sync_state==='live'&&cleanup.cloud_basis_current!==false?cleanup:lastCleanup&&{
+   ...lastCleanup,sync_state:cleanup?.sync_state==='live'?'live':'pending_sync',cloud_basis_current:false,cloud_cleanup:null,cloud_candidate_state:'refresh_pending',
+   candidate_evaluation_complete:false,new_delete_candidates:null,actual_cloud_recycle_bytes:null,
+   object_groups:{...lastCleanup.object_groups,cloud_roots:[]},
+   maintenance:{...lastCleanup.maintenance,current_cloud:null}
+  };
+  box.replaceChildren(...notices,...preservationStatus(lastSummary?.local_preservation,displayCleanup));
+  for(const node of box.querySelectorAll('details'))if(expanded.has(node.querySelector('summary')?.textContent))node.open=true;
+  if(Number.isFinite(scroll))window.scrollTo({top:scroll});
+  return ready;
+ }
+ const changes=watchProductionVersion(reader,refresh);
+ await changes.ready;
+ const ready=await refresh();
+ changes.start(ready);
+ return ready;
 }
 let lastTextbookPage;
 const textbookScopes=[
@@ -663,6 +765,7 @@ function textbookPath(page,filters){
  return '/api/textbooks?'+values;
 }
 const textbookBrowseKey='wa-v4-textbook-browse';
+const textbookBrowsePositionKey='wa-v4-textbook-browse-position';
 function textbookBrowseURL(){
  try{
   const saved=new URL(localStorage.getItem(textbookBrowseKey)||'/?panel=textbooks',location.origin);
@@ -767,12 +870,20 @@ async function textbookPanel(){
  const resume=previous?bookLink(previous.book,'继续阅读 · '+previous.title):null;
  if(resume)resume.href+='&resume=1';
  box.replaceChildren(...[resume,views,fields,results].filter(Boolean));
- let sequence=0,request,filterKey,visiblePage=1;
- async function search(page=1){
+ let sequence=0,request,filterKey,visiblePage=1,browseURL,initialRender=true,appliedFilters,searching=false;
+ const saveBrowsePosition=()=>{
+  if(!browseURL||!Number.isFinite(window.scrollY)||window.scrollY<0)return;
+  try{localStorage.setItem(textbookBrowsePositionKey,JSON.stringify({url:browseURL,scroll:window.scrollY}));}catch{}
+ };
+ window.addEventListener('pagehide',saveBrowsePosition,{once:true,signal:reader.signal});
+ reader.signal.addEventListener('abort',saveBrowsePosition,{once:true});
+ async function search(page=1,refreshOnly=false){
+  if(refreshOnly&&searching)return false;
+  searching=true;
   request?.abort();
   request=new AbortController();
   const resultSignal=request.signal,token=++sequence;
-  const filters={q:query.value.trim(),scope:scope.value,topic:topic.value||browseParams.get('book_topic')||'',order:order.value};
+  const filters=refreshOnly&&appliedFilters?appliedFilters:{q:query.value.trim(),scope:scope.value,topic:topic.value||browseParams.get('book_topic')||'',order:order.value};
   const path=textbookPath(page,filters);
   const filterSignature=textbookPath(1,filters);
   if(filterSignature!==filterKey){
@@ -784,20 +895,32 @@ async function textbookPanel(){
    if(textbookPageAvailable(data)){
     visiblePage=Number.isSafeInteger(data.page)?data.page:page;
     lastTextbookPage={filterKey,data};
+    appliedFilters=filters;
     const locationState=new URLSearchParams({panel:'textbooks',book_page:visiblePage,book_order:filters.order,book_view:view});
     for(const [key,value] of Object.entries(filters))if(value&&key!=='order')locationState.set('book_'+key,value);
     const saved='/?'+locationState;
+    browseURL=saved;
     history.replaceState(history.state,'',saved);try{localStorage.setItem(textbookBrowseKey,saved);}catch{}
    }
+   const scroll=window.scrollY;
    renderTextbookPage(results,data,{
     filters,retry:()=>void search(visiblePage),onPage:render,view
    });
+   if(refreshOnly&&Number.isFinite(scroll))window.scrollTo({top:scroll});
+   if(initialRender&&textbookPageAvailable(data)){
+    initialRender=false;
+    try{
+     const position=JSON.parse(localStorage.getItem(textbookBrowsePositionKey));
+     if(position?.url===browseURL&&Number.isFinite(position.scroll)&&position.scroll>=0)window.scrollTo({top:position.scroll});
+    }catch{}
+   }
+   return textbookPageAvailable(data)&&data.sync_state!=='pending_sync';
   }
   const fallback=()=>filterKey===lastTextbookPage?.filterKey?readonlyTextbookPage(lastTextbookPage.data):null;
   try{
    const data=await api(path,undefined,{signal:resultSignal});
    if(!canRenderProduction(reader)||token!==sequence)return;
-   if(Array.isArray(data?.topics)){
+   if(!refreshOnly&&Array.isArray(data?.topics)){
     const options=data.topics.filter(row=>typeof row?.value==='string'&&typeof row.label==='string').map(row=>{
      const item=el('option',row.label);item.value=row.value;return item;
     });
@@ -805,16 +928,20 @@ async function textbookPanel(){
     topic.value=filters.topic;
     browseParams.delete('book_topic');
    }
-   render(textbookPageAvailable(data)?data:fallback());
+   return render(textbookPageAvailable(data)?data:fallback());
   }catch{
    if(canRenderProduction(reader)&&token===sequence)render(fallback());
-  }
+   return false;
+  }finally{if(token===sequence)searching=false;}
  }
  reader.signal.addEventListener('abort',()=>request?.abort(),{once:true});
  fields.addEventListener('submit',event=>{event.preventDefault();void search();});
  cardsView.addEventListener('click',()=>{chooseView('cards');void search(visiblePage);});
  timelineView.addEventListener('click',()=>{chooseView('timeline');void search(1);});
- await search(Math.max(1,Number.parseInt(browseParams.get('book_page')||'1',10)||1));
+ const changes=watchProductionVersion(reader,()=>search(visiblePage,true));
+ await changes.ready;
+ const ready=await search(Math.max(1,Number.parseInt(browseParams.get('book_page')||'1',10)||1));
+ changes.start(ready);
 }
 function localPage(area,page,pathForPage=page=>'/api/local-projects?page='+page,onPage,options={}){
  const body=el('div',null),controls=el('div',null,'actions local-project-controls');

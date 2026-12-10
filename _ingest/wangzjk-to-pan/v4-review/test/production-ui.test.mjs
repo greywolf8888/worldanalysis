@@ -44,9 +44,9 @@ function harness(api, extra = {}) {
   const el = (tag, text, className) => new Element(tag, text, className);
   const button = (text, className) => el('button', text, className);
   const document = Object.assign(new EventTarget(), {hidden: false, getElementById: id => flatten(get('workspace-body')).find(node => node.id === id) || null});
-  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,webTextbookPanel,projectPageAvailable,drawWebBook})`, {
+  const view = runInNewContext(`${script}\n${priorityScript}\n({renderTransferRequest,renderAcquisitionGroup,localPanel,cleanupPanel,acquisitionGroupPanel,preconfirmPanel,projectState,textbook,textbookPanel,webTextbookPanel,projectPageAvailable,drawWebBook,watchProductionVersion})`, {
     $: get, el, button, api, openDialog: id => { get(id).open = true; },
-    location: {pathname: '/', search: '', origin:'http://127.0.0.1:8772'}, history: {replaceState(){}}, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {},
+    location: {pathname: '/', search: '', origin:'http://127.0.0.1:8772'}, history: {replaceState(){}}, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, document, window: {addEventListener(){},scrollTo(){},scrollY:0},
     fmt: value => String(value), shortDate: () => '', showSize: bytes => `${bytes} 字节`,
     ...extra,
   });
@@ -1090,4 +1090,214 @@ test('group shows verified work in progress and preserves repair, interruption a
     .includes('分析中断，等待核对'));
   assert.ok(projectLabels({processing_round_status: 'repair_required'}).includes('需要修复'));
   assert.ok(projectLabels({processing_round_status: 'finished', outcome_type: 'complete_textbook'}).includes('完整教材'));
+});
+
+
+test('textbook list restores the same filters and page scroll and saves the next position', async () => {
+  const url='/?panel=textbooks&book_page=2&book_order=analysis&book_view=timeline&book_q=demo';
+  const storage=new Map([['wa-v4-textbook-browse-position',JSON.stringify({url,scroll:732})]]);
+  const events=new Map(),positions=[];
+  const win={scrollY:0,addEventListener:(name,handler)=>events.set(name,handler),scrollTo:position=>positions.push(position.top)};
+  const {view}=harness(async ()=>books({page:2}),{
+    location:{search:url.slice(1),origin:'http://127.0.0.1:8772'},window:win,
+    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
+  });
+  await view.textbookPanel();
+  assert.deepEqual(positions,[732]);
+  win.scrollY=1084;events.get('pagehide')();
+  assert.deepEqual(JSON.parse(storage.get('wa-v4-textbook-browse-position')),{url,scroll:1084});
+});
+
+test('textbook list scroll never restores a different query or page', async () => {
+  const storage=new Map([['wa-v4-textbook-browse-position',JSON.stringify({url:'/?panel=textbooks&book_page=2&book_order=analysis&book_view=cards&book_q=other',scroll:732})]]);
+  const positions=[];
+  const {view}=harness(async ()=>books(),{
+    window:{scrollY:0,addEventListener(){},scrollTo:position=>positions.push(position.top)},
+    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
+  });
+  await view.textbookPanel();
+  assert.deepEqual(positions,[]);
+});
+
+
+function versionHarness(fetch, extra={}) {
+  const timers=new Map();let timerId=0;
+  const base=harness(async ()=>books(),{fetch,...extra,
+    setTimeout:(fn,delay)=>{timers.set(++timerId,{fn,delay});return timerId;},
+    clearTimeout:id=>timers.delete(id),
+  });
+  return {...base,timers,async tick(){
+    const next=[...timers.entries()].sort((a,b)=>a[1].delay-b[1].delay)[0];
+    assert.ok(next,'a lightweight version probe must be scheduled');
+    timers.delete(next[0]);await next[1].fn();
+  }};
+}
+const observedVersion = version => ({ok:true,status:200,json:async()=>({
+  state:'observed',version:version.repeat(64),observed_at:'2026-12-10T22:00:00+08:00',
+})});
+
+test('production version changes refresh once; unchanged versions keep heavy business reads quiet', async () => {
+  let version='a',reads=0,refreshes=0;
+  const h=versionHarness(async path=>{assert.equal(path,'/api/production-version');reads++;return observedVersion(version);});
+  const reader=new AbortController();
+  const watch=h.view.watchProductionVersion(reader,async()=>{refreshes++;});
+  await watch.ready;watch.start();
+  assert.equal(refreshes,0);
+  await h.tick();assert.equal(refreshes,0);
+  version='b';await h.tick();assert.equal(refreshes,1);
+  await h.tick();assert.equal(refreshes,1);assert.equal(reads,4);
+  reader.abort();assert.equal(h.timers.size,0);
+});
+
+test('production version compatibility stops after one missing endpoint and never retries business writes', async () => {
+  let reads=0,refreshes=0;
+  const h=versionHarness(async()=>{reads++;return {ok:false,status:404};});
+  const reader=new AbortController();const watch=h.view.watchProductionVersion(reader,()=>{refreshes++;});
+  await watch.ready;watch.start();
+  assert.equal(reads,1);assert.equal(refreshes,0);assert.equal(h.timers.size,0);
+});
+
+test('production version probes stop while hidden and retry only metadata after a network failure', async () => {
+  let version='a',offline=false,reads=0,refreshes=0;
+  const h=versionHarness(async()=>{reads++;if(offline)throw new Error('offline');return observedVersion(version);});
+  const reader=new AbortController();const watch=h.view.watchProductionVersion(reader,async()=>{refreshes++;});
+  await watch.ready;watch.start();
+  offline=true;await h.tick();assert.equal(refreshes,0);
+  assert.equal([...h.timers.values()][0].delay,3000);
+  h.document.hidden=true;h.document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(h.timers.size,0);const stoppedAt=reads;
+  offline=false;version='b';h.document.hidden=false;h.document.dispatchEvent(new Event('visibilitychange'));
+  await h.tick();assert.equal(reads,stoppedAt+1);assert.equal(refreshes,1);
+  reader.abort();assert.equal(h.timers.size,0);
+});
+
+test('production version refresh retains the submitted textbook query, draft input and current list scroll', async () => {
+  let version='a';const reads=[],storage=new Map(),positions=[];
+  const win={scrollY:0,addEventListener(){},scrollTo:position=>positions.push(position.top)};
+  const h=versionHarness(async()=>observedVersion(version),{
+    api:async path=>{reads.push(path);return books();},window:win,
+    location:{search:'?panel=textbooks&book_q=demo',origin:'http://127.0.0.1:8772'},
+    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
+  });
+  await h.view.textbookPanel();
+  const input=flatten(h.get('workspace-body')).find(node=>node.id==='textbook-search');
+  input.value='unfinished input';win.scrollY=628;version='b';
+  await h.tick();
+  assert.equal(reads.length,2);assert.equal(reads[1],reads[0]);
+  assert.match(reads[1],/q=demo/);assert.equal(input.value,'unfinished input');
+  assert.equal(positions.at(-1),628);
+  await h.tick();assert.equal(reads.length,2);
+});
+
+
+const cloudFlowResult = (workflow={},result={}) => ({
+  evaluated_mothers:1,local_candidate_count:0,needs_identity_count:1,
+  account_readback:{path:'_exchange/dsh/receipts/current.json',sha256:'a'.repeat(64)},
+  workflow:{state:'needs_identity',entries:[{cloud_root_id:'123456789',project_id:'b'.repeat(64),
+    resource_version_id:'rv_'+'c'.repeat(64),state:'needs_identity',local_candidate:false,
+    reason:'private G:/Worldanalysis/.runtime/secret '+ 'd'.repeat(64)}],
+    new_delete_candidates:null,candidate_evaluation_complete:false,executable_count:0,recycled_count:0,
+    ...workflow},...result,
+});
+async function cloudFlowSpace(cloud_cleanup,extra={}) {
+  const {get,view}=harness(async path=>path==='/api/cleanup-readiness'?{
+    sync_state:'live',new_delete_candidates:0,candidate_evaluation_complete:false,cloud_cleanup,...extra,
+  }:{sync_state:'live'});
+  await view.cleanupPanel();return get('workspace-body');
+}
+function factValue(node,label) {
+  return flatten(node).find(row=>row.children[0]?.tag==='dt'&&row.children[0].textContent===label)?.children[1].textContent;
+}
+
+test('cloud workflow shows account-scoped identity and local handoff counts while deletion stays unknown', async () => {
+  const box=await cloudFlowSpace(cloudFlowResult());
+  assert.ok(texts(box).includes('云端清理进度'));
+  assert.equal(factValue(box,'本次检查对象'),'1');
+  assert.equal(factValue(box,'本地可移交'),'0');
+  assert.equal(factValue(box,'身份待核'),'1');
+  assert.equal(factValue(box,'当前可清理项目'),'待核实');
+  assert.ok(texts(box).some(value=>value==='网盘项目 · 身份待核'));
+  assert.ok(!texts(box).includes('新增可清理候选'));
+  assert.doesNotMatch(texts(box).join(' '),/123456789|rv_|[a-f0-9]{64}|\.runtime|private/);
+  assert.equal(flatten(box).filter(node=>node.tag==='button').length,0);
+});
+
+test('cloud workflow separates retained, reviewing, authorization, unknown, executable and recycled states', async () => {
+  const labels={retain:'保留',awaiting_dsh:'待网盘核对',awaiting_dsh_scope:'待核对网盘范围',
+    awaiting_authorization:'待授权',result_unknown:'结果待核',needs_reconcile:'结果待核',
+    dispatch_rejected:'执行受限',executable:'可执行',recycled:'已回收'};
+  const entries=Object.keys(labels).map((state,index)=>({cloud_root_id:String(index+1),state,local_candidate:true}));
+  const box=await cloudFlowSpace(cloudFlowResult({state:'awaiting_dsh',entries}));
+  for(const label of Object.values(labels))assert.ok(texts(box).includes('网盘项目 · '+label),label);
+  assert.equal(factValue(box,'当前可清理项目'),'待核实');
+  const empty=await cloudFlowSpace(cloudFlowResult({state:'no_qualified_objects',entries:[],
+    candidate_evaluation_complete:true,new_delete_candidates:0},{needs_identity_count:0}));
+  assert.ok(texts(empty).includes('当前无合格对象'));
+  assert.equal(factValue(empty,'当前可清理项目'),'0');
+});
+
+test('cloud workflow recycled result replaces older no-cleanup copy without hiding historical totals', async () => {
+  const box=await cloudFlowSpace(cloudFlowResult({state:'recycled',entries:[{state:'recycled'}],
+    recycled_count:1,candidate_evaluation_complete:true,new_delete_candidates:0},{needs_identity_count:0}),{
+    historic_exact_recycled:163,maintenance:{current_cloud:{cloud_submissions:0}},
+  });
+  assert.equal(factValue(box,'本轮已回收项目'),'1');
+  assert.equal(factValue(box,'历史账号回收记录'),'163');
+  assert.ok(!texts(box).includes('本轮未清理'));
+  assert.ok(!texts(box).includes('本轮课程资料回收'));
+});
+
+test('incomplete cloud workflow keeps the existing unknown display without duplicate pending blocks', async () => {
+  const box=await cloudFlowSpace(cloudFlowResult({}, {account_readback:null}));
+  assert.ok(!texts(box).includes('云端清理进度'));
+  assert.equal(factValue(box,'新增可清理候选'),'待核实');
+});
+
+
+for (const failMode of ['network','partial']) test(`cloud candidate is withdrawn when a newer version cannot verify it (${failMode})`, async () => {
+  let version='a',failed=false;
+  const cloud=cloudFlowResult({state:'executable',entries:[{title:'旧账号候选',state:'executable'}],
+    candidate_evaluation_complete:true,new_delete_candidates:1,executable_count:1},{needs_identity_count:0});
+  const h=versionHarness(async()=>observedVersion(version),{api:async path=>{
+    if(path==='/api/local-status')return {sync_state:'live'};
+    if(failed&&failMode==='network')throw new Error('offline');
+    return {sync_state:failed?'partial':'live',cloud_cleanup:cloud,
+      local_volume:{root:'G:/Worldanalysis',free_bytes:12345,observed_at:'2026-12-10T22:00:00+08:00'},
+      maintenance:{current_cloud:{target:'/old-account',capacity:{raw_display:'旧账号空间'}}},
+      object_groups:{cloud_roots:[{title:'旧云对象',state:'candidate'}]}};
+  }});
+  await h.view.cleanupPanel();
+  assert.equal(factValue(h.get('workspace-body'),'当前可清理项目'),'1');
+  failed=true;version='b';await h.tick();
+  const result=h.get('workspace-body');
+  assert.doesNotMatch(texts(result).join(' '),/旧账号候选|旧云对象|旧账号空间|可执行/);
+  assert.equal(factValue(result,'当前可清理项目'),undefined);
+  assert.equal(factValue(result,'新增可清理候选'),'待核实');
+  assert.ok(texts(result).includes('部分空间记录暂无法核实。'));
+  assert.equal(factValue(result,'保存位置'),'G:/Worldanalysis');
+});
+
+
+test('explicit stale cloud basis withdraws prior account facts even when the local endpoint stays live', async () => {
+  let version='a',stale=false;
+  const cloud=cloudFlowResult({state:'executable',entries:[{title:'旧账号候选',state:'executable'}],
+    candidate_evaluation_complete:true,new_delete_candidates:1,executable_count:1},{needs_identity_count:0});
+  const h=versionHarness(async()=>observedVersion(version),{api:async path=>{
+    if(path==='/api/local-status')return {sync_state:'live'};
+    return {sync_state:'live',cloud_basis_current:!stale,cloud_cleanup:stale?null:cloud,
+      new_delete_candidates:1,candidate_evaluation_complete:true,historic_exact_recycled:163,
+      local_volume:{root:'G:/Worldanalysis',free_bytes:stale?45678:12345,observed_at:'2026-12-10T22:00:00+08:00'},
+      maintenance:{current_cloud:{target:'/old-account',capacity:{raw_display:'旧账号空间'}},cloud_empty_test:{completed:true}},
+      object_groups:{cloud_roots:[{title:'旧云对象',state:'candidate'}]}};
+  }});
+  await h.view.cleanupPanel();
+  assert.equal(factValue(h.get('workspace-body'),'当前可清理项目'),'1');
+  stale=true;version='b';await h.tick();
+  const result=h.get('workspace-body');
+  assert.doesNotMatch(texts(result).join(' '),/旧账号候选|旧云对象|旧账号空间|old-account|可执行/);
+  assert.equal(factValue(result,'新增可清理候选'),'待核实');
+  assert.equal(factValue(result,'可用'),'45678 字节');
+  assert.equal(factValue(result,'保存位置'),'G:/Worldanalysis');
+  assert.equal(factValue(result,'历史账号回收记录'),'163');
+  assert.ok(texts(result).includes('专门空目录历史验证'));
 });

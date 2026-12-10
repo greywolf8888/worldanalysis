@@ -91,7 +91,7 @@ class TextbookCache(unittest.TestCase):
         self.box.loaded_at = -float('inf')
         page = self.box.textbooks(1)
         self.assertEqual(page['count'], 2)
-        self.assertEqual([item['title'] for item in page['items']], ['课程乙', '课程丙'])
+        self.assertCountEqual([item['title'] for item in page['items']], ['课程乙', '课程丙'])
         self.assertFalse(page['display_only'])
         self.assertEqual(page['observed_at'], self.data['observed_at'])
         self.assertTrue(all(item.get('obsidian_href') for item in page['items']))

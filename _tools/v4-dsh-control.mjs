@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { validateStorageAudit, storageReadbackPrompt } from './dsh-storage-readback.mjs';
 import { validateStorageTest, validateStorageTestResume, storageTestPrompt } from './dsh-cloud-storage-test.mjs';
+import { cloudCleanupPrompt } from './dsh-cloud-cleanup.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -99,6 +100,11 @@ const TOOLS = [
   {
     name: 'dsh_send_dedicated_download',
     description: 'Notify the dedicated desktop of one checked, independently authorized and prepared download.',
+    inputSchema: schema({ taskId: { type: 'string', pattern: TASK_ID.source } }, ['taskId']),
+  },
+  {
+    name: 'dsh_send_dedicated_cloud_cleanup',
+    description: 'Send one exact, current-account cloud scope check or separately authorized mother-folder recycle task.',
     inputSchema: schema({ taskId: { type: 'string', pattern: TASK_ID.source } }, ['taskId']),
   },
   {
@@ -801,10 +807,25 @@ async function reserve(location, value) {
   }
 }
 
+async function loadCloudCleanupTask(taskId, sessionId) {
+  if (!/^cloud-cleanup-[a-f0-9]{40}-(review(?:-[a-f0-9]{12})?|recycle)$/.test(taskId)) throw new ControlError('Invalid cloud cleanup task ID.');
+  try {
+    const { stdout } = await runFile('python', ['-B', '-X', 'utf8', path.join(ROOT, '_tools', 'dsh_dedicated.py'),
+      'check-cloud-cleanup-dispatch', taskId], { cwd: ROOT, windowsHide: true, timeout: 30000, maxBuffer: 16384 });
+    const checked = JSON.parse(stdout);
+    if (checked.task_id !== taskId || checked.session_id !== sessionId
+        || !/^[a-f0-9]{64}$/.test(checked.sha256)
+        || !['dedicated_cloud_cleanup_review', 'dedicated_cloud_cleanup_recycle'].includes(checked.kind)
+        || checked.execution_allowed !== (checked.kind === 'dedicated_cloud_cleanup_recycle')) throw new Error();
+    return checked;
+  } catch { throw new ControlError('The cloud candidate, current account, preservation, exact scope or independent delete authorization is unverified.'); }
+}
+
 async function dispatch(args, mode = 'transfer') {
   const readOnly = mode === 'readback';
   const storageTest = mode === 'storage_test';
-  const bounded = readOnly || storageTest;
+  const cloudCleanup = mode === 'cloud_cleanup';
+  const bounded = readOnly || storageTest || cloudCleanup;
   const download = mode === 'download';
   onlyKeys(args, bounded || download ? ['taskId'] : ['sessionId', 'taskId', 'taskPath']);
   const route = await dispatchRoute();
@@ -816,7 +837,8 @@ async function dispatch(args, mode = 'transfer') {
   const binding = bounded || route.mode === 'dedicated' ? await dedicatedBinding() : { sessionId: MAIN_SESSION, home: DISCOVERY_HOME };
   if (bounded || download) args = { ...args, sessionId: binding.sessionId, taskPath: `_exchange/control/tasks/${args.taskId}.json` };
   if (args.sessionId !== binding.sessionId) throw new ControlError('Dispatch is restricted to the active transfer session.');
-  const load = () => storageTest ? loadStorageTestTask(args.taskId, binding.sessionId)
+  const load = () => cloudCleanup ? loadCloudCleanupTask(args.taskId, binding.sessionId)
+    : storageTest ? loadStorageTestTask(args.taskId, binding.sessionId)
     : download ? loadDownloadTask(args.taskId, binding.sessionId) : loadTask(args, readOnly);
   const task = await load();
   if (!bounded && !download && route.mode === 'dedicated' && (route.session_id !== binding.sessionId
@@ -874,7 +896,8 @@ async function dispatch(args, mode = 'transfer') {
     if (download) await checkDownloadDispatch(args.taskId, task, binding);
     const receipt = await upstream('dsh_send_message', {
       sessionId: binding.sessionId,
-      text: (storageTest ? storageTestPrompt(task.storageTest, args.taskId, binding.sessionId, task.storageTestResume)
+      text: (cloudCleanup ? cloudCleanupPrompt(task, args.taskId, binding.sessionId)
+        : storageTest ? storageTestPrompt(task.storageTest, args.taskId, binding.sessionId, task.storageTestResume)
         : download && task.provider === 'baidu_windows_client' ? [
         `Worldanalysis 专用 DSH 母文件夹整项下载 ${args.taskId}`,
         `读取 ${task.relative}，核对 SHA-256 ${task.sha256}、原正式转存对象、已核的同一账号和收件路径。任务禁止进入或枚举云端子文件夹。`,
@@ -1041,6 +1064,7 @@ async function dispatch(args, mode = 'transfer') {
 }
 
 async function callTool(name, args = {}) {
+  if (name === 'dsh_send_dedicated_cloud_cleanup') return dispatch(args, 'cloud_cleanup');
   if (name === 'dsh_send_dedicated_storage_test') return dispatch(args, 'storage_test');
   if (name === 'dsh_send_message') return dispatch(args);
   if (name === 'dsh_send_dedicated_readback') return dispatch(args, 'readback');

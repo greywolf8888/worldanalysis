@@ -80,3 +80,25 @@ V4 转存以 `_exchange/control/tasks/<任务>.json` 的指纹绑定任务。该
 首次回收后若回收站不显示原路径，冻结创建证据和同一稳定ID的回收记录可组成原路径依据；续作须验签原检查点和回执、重新核当前账号及同一精确回收行，仅恢复原对象，核原父层和空目录后再回收。不重新创建、不重复已知成功的动作、不清空回收站或永久删除。任何身份不符、已出现额外资料或动作结果未知，都先对账并保存原尝试。测试完成只证明本次限定能力，不授予课程清理资格。
 
 本地候选准备使用 `python -B _ingest/wangzjk-to-pan/v4-review/cloud_cleanup_candidates.py <工作区>`，读取现有 8772 正式保全投影与当前 DSH 只读回证，按账号分别保存到 `_exchange/codex/cleanup/cloud-candidates/<账号命名空间>/current.json`。只用唯一版本、官方母项 ID 和实收绑定，不按名称关联；历史运输账号没有可比身份时保持待核，运输或本地清理授权不继承为云端删除授权。本工具不操作网盘、不提交任务，不将本地保全候选冒称云端可删；课程全母项的当前账号、实际范围、独立云端授权和执行后读回仍由专用 DSH 核实。此准备工具可直接运行，尚未宣称未来课程自动回收全链已启用。
+
+
+## 课程母项云回收的协调器接线
+
+`cloud_cleanup_candidates.py` 的R3计算保持只读。现有服务协调器通过 `cloud_cleanup_dispatch.advance_cloud_cleanup(workspace, result)` 消费计算结果；普通GET只读已完成的投影，不能发起候选重算或云操作。协调器固定保存小型保全投影到原账号候选根的 `local-<SHA>.json`，附 `local_projection_ref` 和实际字节SHA；完整媒体不会因此再复制或全量哈希。
+
+有唯一同账号、同母项、同来源版本的本地保全候选，才生成原 `_exchange/control/tasks` 下的 `cloud-cleanup-<身份>-review` 只读任务。任务核心绑定该项目自身的保全版本，其他项目更新不会生成同对象的新操作。程序复用现有整母目录保全校验器，核当前批次、同版正文、保留件物理身份、清理后阅读和原授权；无合格对象不创建任务。历史账号不明仍是待核，不能改成确认零。
+
+DSH仅在批准父层核确切母项，禁止进入或列读云子层。无法证明当前全母项与保全版本相同、没有新未保全内容，返回 `needs_followup`，同样输入不重复唤醒。只读任务不带云删除授权。范围证据须绑定任务和实际原始官方读回，Agent自述、同名、大小、计数或空对象测试不能替代完整范围证明。
+
+具名范围合格后，沿原 `_exchange/control/decisions/cloud-cleanup-<身份>.json` 读取 `course_cloud_cleanup_authorization`：actor=user、decision=approve、operation=recycle_one_exact_course_mother、确切 candidate_identity、原授权人类消息引用以及当前专用会话；permanent_delete和empty_recycle_bin均为false。相同对象、账号、版本、保全范围及目的已有有效授权就直接复用，不因后继回执重复索要。运输和本地清理授权均不充当云删除授权。
+
+正常通知入口为 `python -B -X utf8 _tools/dsh_dedicated.py notify-cloud-cleanup <原任务编号>`；只读前核为同入口的 `check-cloud-cleanup-dispatch`。桥在既有专用会话/权限检查、空闲检查和独占派发锁内再次读回确切任务、当前账号及保全，使用 `dsh_send_dedicated_cloud_cleanup`。执行任务与只读候选的execution_allowed分开；不能把R3的false改成true。当前范围读回超过15分钟、账号或保全变化时不执行旧范围。
+
+一次回收后必须同时读回原父层同ID不在、官方回收站同ID存在，保留原DSH回执。协调器消费同任务、同会话、同版回执，写入原账号候选目录下的永久 `processed-<身份>.json`，保留项目/版本和真实处理依据。新父层清单先移除母项也不能吞掉原执行结果；其他账号不继承该结果。发送未知先查attempt/accepted和原回执，不重发回收；明确或原因不明的通知拒绝按原返回冻结，不改命令或换执行端。明确的发送前会话忙只等待原会话。
+
+代码、隔离协议验证、当前无合格对象检查与真实课程回收分别验收。没有合格课程时不制造对象、不下载课程或放松范围条件；没有真实回收样本不得宣称已完成课程云回收实盘全链。
+
+
+范围读回过期时，后来到达的有效同对象授权不要求用户重说一次。协调器沿原core，按“授权引用＋当前真实账号读回引用”生成唯一 `review-<依据>` 只读后继；旧通过及时间不改，相同授权和依据重复到达保持安静。后继也过期时显示等待新的真实账号读回，新依据到达才产生对应一次只读接续，回收操作ID仍保持原值。已有执行尝试、单次预留或回执优先对账，不能因范围过期另开回收操作。
+
+永久回收结果也参与读取：协调器同core重复先返回原结果，不再唤醒资格核对；`processed_cloud_identity(workspace, account_namespace=..., target=..., cloud_root_id=..., resource_version_id=..., project_id=...)` 为已有取得/身份去重提供唯一确切处理结果。它仅核小型原任务、通知、授权、预留与回收读回，不读媒体；账号、母项、版本不符或结果歧义就返回空，不能按名称跳过。永久记录不是第二套业务状态机，原真实回执仍是事实依据。

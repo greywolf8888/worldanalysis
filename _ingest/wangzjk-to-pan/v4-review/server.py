@@ -37,6 +37,8 @@ from catalog_topics import valid_browse_topic
 from intro_inputs import intro_revision
 from catalog_model import SEMANTIC_DB
 from workspace_paths import BASE
+from production_events import ProductionVersion
+from cloud_cleanup_bridge import CloudCleanupCoordinator
 from transfer_requests import (DECISIONS, DESKTOP_ACTIONS, MAX_BATCH, MAX_LOCAL_INTAKE_BYTES, ORDER_MODES,
                                READBACK_ACTIONS, REQUEST_ID, REQUESTS,
                                SCOPE_ID, SOURCE_FIELDS,
@@ -691,6 +693,7 @@ class Handler(BaseHTTPRequestHandler):
         if consumer is None or digest(consumer) != body['expected_analysis']:
             raise RequestError(409, '分析设置已变化或暂不可用，请重新核对。', reason='analysis_setup_changed')
         frozen = destination(workspace)
+        self.check_processed_versions(ids)
         selection = {'revision': body['revision'], 'order_mode': 'strict'}
         reviews = [draft.freeze(selection, single_resource=key) for key in ids]
         try:
@@ -699,6 +702,16 @@ class Handler(BaseHTTPRequestHandler):
                                          analysis_consumer=consumer, website_submission=True)
         except ValueError as error:
             raise RequestError(422, str(error)) from None
+
+    def check_processed_versions(self, ids):
+        try:
+            local = self.server.snapshot.get()[2]
+            blocked = self.server.cloud_cleanup.blocked_reacquisitions(ids, local)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise RequestError(409, '保全状态暂不可核对，请保留清单并稍后重试。', reason='preservation_refresh_pending') from None
+        if blocked:
+            raise RequestError(409, '所选版本已有保全教材并完成回收，请从“我的教材”阅读，无需重复取得。',
+                               reason='already_preserved')
 
     def request_transfer_confirmation(self):
         body = self.transfer_body()
@@ -788,6 +801,7 @@ class Handler(BaseHTTPRequestHandler):
                         if expected_analysis != (preview['proof'] if preview else None):
                             raise RequestError(409, '分析设置已变化，请重新打开确认页。',
                                                reason='analysis_setup_changed')
+                        self.check_processed_versions(ids)
                         reviews = [draft.freeze(selection, single_resource=key) for key in ids]
                         result = submit_group(workspace, reviews, lib.snapshot_id, confirmed_destination=destination,
                                               draft_tail=window['draft_tail'], analysis_consumer=consumer)
@@ -807,6 +821,7 @@ class Handler(BaseHTTPRequestHandler):
                     if window['saved'] or active_group_for(workspace, ids) is not None:
                         raise RequestError(409, '清单中有资料正在按组办理，请先查看原组进度。')
                     destination = current_destination(workspace)
+                    self.check_processed_versions(ids)
                     frozen = draft.freeze(selection)
                     result = submit_transfer(workspace, frozen, lib.snapshot_id, transport_first=transport_first,
                                              confirmed_destination=destination)
@@ -1001,6 +1016,11 @@ class Handler(BaseHTTPRequestHandler):
             if p=='/api/analysis-priority' and not u.query:
                 return self.send(200, {**analysis.read(lib, local),
                                        'analysis_setup': approved_analysis_setup(self.server.path_workspace)})
+            if p=='/api/production-version' and not u.query:
+                return self.send(200,self.server.production_version.read(getattr(local,'last_good',None),
+                                  extra=self.server.cloud_cleanup.result_ref))
+            if p=='/api/runtime-version' and not u.query:
+                return self.send(200,self.server.runtime_version)
             if p=='/api/local-status' and not u.query:return self.send(200,local.overview())
             if p in ('/api/textbook/content', '/api/textbook/asset'):
                 if self.headers.get('Sec-Fetch-Site', 'same-origin') not in ('same-origin', 'none'):
@@ -1154,7 +1174,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as error:
                     raise RequestError(404, str(error)) from None
             if p=='/api/cleanup-readiness' and not u.query:
-                return self.send(200,local.cleanup_preparation(self.server.path_workspace))
+                return self.send(200,{**local.cleanup_preparation(self.server.path_workspace),
+                                     **self.server.cloud_cleanup.view(local)})
             if p=='/api/discovery-readiness' and not u.query:return self.send(200,{**local.discovery(),'public_checkpoint_pending_sync':pending})
             if p.startswith('/api/resource/') and ID.fullmatch(x:=p[len('/api/resource/'):]) and x in lib.by_id:
                 query=parse_qs(u.query,keep_blank_values=True,max_num_fields=1)
@@ -1452,11 +1473,12 @@ class LocalServer(ThreadingHTTPServer):
 
     def recover_transfer_dispatch(self):
         """Advance untouched handoffs. Recorded attempts are resolved by their original evidence."""
-        from course_auto_queue import start_due
+        from course_auto_queue import start_due, start_review_due
         from grouped_acquisition import recover_groups
 
         if self.course_local_enabled:
             start_due(self)
+            start_review_due(self)
         with self.snapshot.lock:
             if not self.transfer_desktop_enabled or (self.transfer_worker and self.transfer_worker.poll() is None):
                 return
@@ -1490,11 +1512,18 @@ class LocalServer(ThreadingHTTPServer):
                             self.storage_sampler = run_path(str(storage_tool))['sample_pressure']
                         self.storage_sampler(self.path_workspace)
                     self.storage_sample_at = monotonic()
-                self.recover_transfer_dispatch()
+                if monotonic() - getattr(self, 'transfer_dispatch_at', -float('inf')) >= 20:
+                    self.recover_transfer_dispatch()
+                    self.transfer_dispatch_at = monotonic()
+                elif self.course_local_enabled:
+                    from course_auto_queue import start_review_due
+                    start_review_due(self)
+                if self.course_local_enabled:
+                    self.cloud_cleanup.schedule(self.snapshot.get()[2])
             except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
                 # No side effect is inferred from a failed tick. The next tick reads the persisted attempt first.
                 pass
-            stop.wait(20)
+            stop.wait(1)
 
 
 def make_server(library,db_path,port,*,local=None,watch=None,enable_control=False,catalog_db=None,path_workspace=None,
@@ -1503,6 +1532,22 @@ def make_server(library,db_path,port,*,local=None,watch=None,enable_control=Fals
     http=LocalServer(('127.0.0.1',port),Handler)
     http.snapshot=LiveSnapshot(library,draft,state,watch,catalog_db);http.authority='127.0.0.1:'+str(http.server_port)
     http.path_workspace = BASE if path_workspace is None else path_workspace
+    http.production_version = ProductionVersion(http.path_workspace)
+    http.cloud_cleanup = CloudCleanupCoordinator(http.path_workspace)
+    from runtime_version import capture
+    import production_bridge, web_reader, catalog_decisions, course_auto_queue, cloud_cleanup_dispatch, processing_round
+    http.runtime_version = capture([
+        (globals(), ('LocalServer.run_transfer_dispatch',)),
+        (vars(production_bridge), ('LocalProjection.get', 'LocalProjection.project_view', 'LocalProjection.cleanup_preparation', 'LocalProjection.verified_historical_items')),
+        (vars(web_reader), ('publication_assets', 'resolve_edition', 'historical_edition')),
+        (vars(catalog_decisions), ('condition_lines',)),
+        (vars(course_auto_queue), ('start_review_due', 'review_ready_candidate', 'completed_offer')),
+        (vars(cloud_cleanup_dispatch), ('advance_cloud_cleanup',)),
+        (vars(processing_round), ('project_round', 'retired_project_round')),
+        (vars(sys.modules[CloudCleanupCoordinator.__module__]), ('CloudCleanupCoordinator.refresh', 'CloudCleanupCoordinator.blocked_reacquisitions')),
+        (vars(sys.modules[ProductionVersion.__module__]), ('ProductionVersion.read',)),
+        (vars(sys.modules['runtime_version']), ('capture',)),
+    ])
     http.confirmation_enabled = enable_confirmation
     http.transfer_desktop_enabled = bool(enable_control and enable_confirmation and os.name == 'nt' and http.path_workspace == BASE)
     http.course_local_enabled = bool(enable_control and http.path_workspace == BASE)
