@@ -527,9 +527,22 @@ class ProductionProjection(unittest.TestCase):
     def test_duplicate_double_key_and_title_not_used(self):
         row={'site_id':SITE,'article_id':'33','cloud_root_id':'123','local_project_id':'project1','title':'unrelated name','basis':'historical_exact_root_and_source_sha256','evidence':{'path':'_ingest/wangzjk-to-pan/state/evidence/a.json','sha256':'a'*64}}
         self.assertEqual(exact_map([row]),{('33','123'):'project1'});self.assertEqual(exact_map([row,{**row,'local_project_id':'other'}]),{});self.assertEqual(exact_map([{**row,'article_id':None}]),{})
+    def test_cleanup_count_is_unknown_until_current_cloud_evaluation_exists(self):
+        box = LocalProjection(SimpleNamespace(by_id={}), load=lambda: {
+            'projection_status': 'available', 'observed_at': '2026-12-10T00:00:00Z',
+            'projects': [], 'legacy_links': [],
+        })
+        with patch('production_bridge.cleanup_objects', return_value={}):
+            result = box.cleanup_preparation()
+        self.assertIsNone(result['new_delete_candidates'])
+        self.assertIsNone(result['A_verified_current'])
+        self.assertIsNone(result['B_verified_current'])
+        self.assertIs(result['candidate_evaluation_complete'], False)
+        self.assertIs(result['execution_allowed'], False)
+
     def test_real_bridge_and_cleanup_do_not_infer_current_completeness(self):
         lib=open_index();box=LocalProjection(lib); o=box.overview();self.assertIn(o['sync_state'],('live','partial'));self.assertGreaterEqual(o['legacy_exact_identity_links'],100);self.assertFalse(o['cloud_deletion_allowed']);self.assertGreaterEqual(o['counts']['registered_projects'],160)
-        r=box.cleanup_preparation();self.assertEqual(r['historic_exact_recycled'],163);self.assertEqual(r['new_delete_candidates'],0)
+        r=box.cleanup_preparation();self.assertEqual(r['historic_exact_recycled'],163);self.assertIsNone(r['new_delete_candidates']);self.assertIs(r['candidate_evaluation_complete'],False)
         for p in list(lib.by_id.values())[:16]:
             v=box.detail(p);self.assertIsNone(v['scope_download_complete']);self.assertIsNone(v['current_cloud_presence'])
     def test_pending_sync_retains_observed_time_and_draft_remains_inert(self):

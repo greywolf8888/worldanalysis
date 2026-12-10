@@ -414,9 +414,9 @@ test('one unavailable progress projection leaves current and local results visib
 });
 
 test('cloud cleanup counts only new candidates and distinguishes unknown from zero', async () => {
-  async function readSpace(sync_state) {
+  async function readSpace(sync_state, assessment = {}) {
     const {get, view} = harness(async path => path === '/api/cleanup-readiness' ? {
-      sync_state, new_delete_candidates: 0, object_groups: {cloud_roots: [
+      sync_state, new_delete_candidates: 0, ...assessment, object_groups: {cloud_roots: [
         {title:'待核网盘甲', state:'needs_evidence'}, {title:'待核网盘乙', state:'needs_evidence'},
       ]},
     } : {sync_state:'live'});
@@ -427,8 +427,15 @@ test('cloud cleanup counts only new candidates and distinguishes unknown from ze
     return {count:row?.children[1].textContent, checking:texts(workspace).filter(label=>label.endsWith(' · 需先核对'))};
   }
   const checking = ['待核网盘甲 · 需先核对','待核网盘乙 · 需先核对'];
-  assert.deepEqual(await readSpace('live'), {count:'0',checking});
-  assert.deepEqual(await readSpace('partial'), {count:'待核实',checking});
+  // A synchronized local index does not prove that cloud qualification ran.
+  assert.deepEqual(await readSpace('live'), {count:'待核实',checking});
+  assert.deepEqual(await readSpace('live', {candidate_evaluation_complete:false}), {count:'待核实',checking});
+  assert.deepEqual(await readSpace('live', {candidate_evaluation_complete:'true'}), {count:'待核实',checking});
+  assert.deepEqual(await readSpace('live', {candidate_evaluation_complete:true}), {count:'0',checking});
+  assert.deepEqual(await readSpace('live', {candidate_evaluation_complete:true,new_delete_candidates:2}), {count:'2',checking});
+  assert.deepEqual(await readSpace('partial', {candidate_evaluation_complete:true}), {count:'待核实',checking});
+  assert.deepEqual(await readSpace('live', {candidate_evaluation_complete:true,new_delete_candidates:-1}), {count:'待核实',checking});
+  assert.deepEqual(await readSpace('live', {candidate_evaluation_complete:true,new_delete_candidates:'0'}), {count:'待核实',checking});
 });
 
 test('the current project shows archive pending only after the edition-bound review and keeps its reader closed', async () => {

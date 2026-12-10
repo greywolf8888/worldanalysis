@@ -255,7 +255,7 @@ function preservationStatus(preservation,cleanup){
   ]));
  }
  cloud.append(factTable([
-  ['新增可清理候选',known(cleanup?.sync_state==='live'?cleanup.new_delete_candidates:null)],
+  ['新增可清理候选',known(cleanup?.sync_state==='live'&&cleanup.candidate_evaluation_complete===true?cleanup.new_delete_candidates:null)],
   ['历史账号回收记录',known(cleanup?.historic_exact_recycled)],
   ['本轮课程资料回收',currentCloud?.cloud_submissions===0?'未执行':bytes(cleanup?.actual_cloud_recycle_bytes)]
  ]));

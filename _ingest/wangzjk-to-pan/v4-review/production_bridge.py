@@ -1315,7 +1315,8 @@ class LocalProjection:
                       'state':'needs_live_self_owned_id_and_exact_file_scope','A':'current exact local files, completeness and availability unverified',
                       'B':'current signed textbook coverage for every cloud child unverified','cloud_only_children':None,'deletion_authorized':False})
         return {'observed_at':s['observed_at'],'sync_state':s['sync_state'],'historic_exact_recycled':len(prior),'prior_recycled_linked_to_current_local_registration':mapped,
-                'A_verified_current':0,'B_verified_current':0,'new_delete_candidates':0,'needs_evidence_examples':blocks,
+                'A_verified_current':None,'B_verified_current':None,'new_delete_candidates':None,
+                'candidate_evaluation_complete':False,'needs_evidence_examples':blocks,
                 'execution_allowed':False,**cleanup_objects(workspace,s,self.lib.by_id)}
     def discovery(self):
         return {'catalog_observed_at':self.lib.observed_at,'existing_discovery_control':self.crawl,'public_checkpoint':getattr(self.lib,'discovery',None),
